@@ -41,7 +41,7 @@ use datafusion_expr::{
 };
 
 use sqlparser::ast::{
-    Expr as SQLExpr, Ident, ObjectName, SetOperator, TableAlias, TableFactor,
+    Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName, SetOperator, TableAlias, TableFactor,
     UnaryOperator, Value,
 };
 
@@ -566,8 +566,44 @@ pub trait ContextProvider {
         Ok(None)
     }
 
+    /// Lower a typed literal before the default value-and-cast conversion.
+    /// Unlike an explicit CAST, the original literal retains its source type
+    /// and provenance. Returning `None` preserves ordinary typed literals,
+    /// including typed parameter placeholders.
+    fn plan_typed_literal(
+        &self,
+        _literal: &sqlparser::ast::TypedString,
+    ) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+
     /// Return the scalar function with a given name, if any
     fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>>;
+
+    /// Bind embedding-owned member call syntax before ordinary overload,
+    /// named-argument and default resolution. An explicit receiver is supplied
+    /// for a method step in a compound expression, otherwise it is absent.
+    fn rewrite_function_call(
+        &self,
+        _function: &SQLFunction,
+        _receiver: Option<&SQLExpr>,
+        _schema: &DFSchema,
+        _resolve: &mut dyn FnMut(&SQLExpr) -> Result<Expr>,
+    ) -> Result<Option<SQLFunction>> {
+        Ok(None)
+    }
+
+    /// Preserve a single-evaluation null-matching selection when an embedding's
+    /// nominal values require a prepared comparison rather than scalar equality.
+    fn plan_null_matching_case(
+        &self,
+        _subject: &Expr,
+        _pairs: &[(Expr, Expr)],
+        _otherwise: Option<&Expr>,
+        _schema: &DFSchema,
+    ) -> Result<Option<Expr>> {
+        Ok(None)
+    }
 
     /// Shape a missing-function error after scalar, aggregate, window and
     /// set-returning resolution have failed. Arguments retain their written

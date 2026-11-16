@@ -270,6 +270,18 @@ impl<'a> FunctionArgs<'a> {
                         "Calling {name}: Oracle JSON PASSING not supported in function arguments: {passing:?}"
                     );
                 }
+                FunctionArgumentClause::UsingNcharCs
+                | FunctionArgumentClause::JsonPretty
+                | FunctionArgumentClause::JsonAscii
+                | FunctionArgumentClause::JsonTruncate
+                | FunctionArgumentClause::VectorReturning { .. }
+                | FunctionArgumentClause::JsonScalarNullPolicy(_)
+                | FunctionArgumentClause::JsonOrdered
+                | FunctionArgumentClause::JsonExtended => {
+                    return not_impl_err!(
+                        "Calling {name}: Oracle clause requires dialect expression lowering: {clause}"
+                    );
+                }
             }
         }
 
@@ -483,6 +495,15 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        if let Some(rewritten) = self.context_provider.rewrite_function_call(
+            function,
+            None,
+            schema,
+            &mut |expression| self.sql_expr_to_logical_expr(expression, schema, planner_context),
+        )? {
+            return self.sql_function_to_expr(&rewritten, schema, planner_context);
+        }
+
         if let Some(arguments) = function
             .oracle_decode_arguments()
             .map_err(|error| plan_datafusion_err!("{error}"))?
@@ -492,30 +513,28 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             )?;
-            let when_then_expr = arguments
-                .pairs
-                .into_iter()
-                .map(|(search, result)| {
-                    let search =
-                        self.sql_expr_to_logical_expr(search, schema, planner_context)?;
-                    let result =
-                        self.sql_expr_to_logical_expr(result, schema, planner_context)?;
-                    let condition = Expr::BinaryExpr(BinaryExpr::new(
-                        Box::new(expression.clone()),
-                        Operator::IsNotDistinctFrom,
-                        Box::new(search),
-                    ));
-                    Ok((Box::new(condition), Box::new(result)))
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let pairs = arguments.pairs.into_iter().map(|(search, result)| {
+                Ok((
+                    self.sql_expr_to_logical_expr(search, schema, planner_context)?,
+                    self.sql_expr_to_logical_expr(result, schema, planner_context)?,
+                ))
+            }).collect::<Result<Vec<_>>>()?;
             let else_expr = arguments
                 .default
-                .map(|default| {
-                    self.sql_expr_to_logical_expr(default, schema, planner_context)
-                        .map(Box::new)
-                })
+                .map(|default| self.sql_expr_to_logical_expr(default, schema, planner_context))
                 .transpose()?;
-            return Ok(Expr::Case(Case::new(None, when_then_expr, else_expr)));
+            if let Some(planned) = self.context_provider.plan_null_matching_case(
+                &expression, &pairs, else_expr.as_ref(), schema,
+            )? {
+                return Ok(planned);
+            }
+            let when_then_expr = pairs.into_iter().map(|(search, result)| {
+                let condition = Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(expression.clone()), Operator::IsNotDistinctFrom, Box::new(search),
+                ));
+                (Box::new(condition), Box::new(result))
+            }).collect();
+            return Ok(Expr::Case(Case::new(None, when_then_expr, else_expr.map(Box::new))));
         }
 
         // Handle ARRAY subquery constructor (SQL:2016 S095)
@@ -2161,7 +2180,7 @@ fn written_argument_positions(
 mod scalar_subquery_aggregate_tests {
     use super::*;
     use crate::parser::{DFParser, Statement};
-    use crate::planner::ExprPlanner;
+    use crate::planner::{ExprPlanner, TypePlanner};
     use arrow::datatypes::{Field, Schema};
     use datafusion_common::TableReference;
     use datafusion_common::config::ConfigOptions;
@@ -2170,7 +2189,8 @@ mod scalar_subquery_aggregate_tests {
     use datafusion_expr::logical_plan::builder::LogicalTableSource;
     use datafusion_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
     use datafusion_functions_aggregate::array_agg::array_agg_udaf;
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::ast::{DataType as SQLDataType, TypedString};
+    use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -2179,7 +2199,9 @@ mod scalar_subquery_aggregate_tests {
         options: ConfigOptions,
         owns_missing_functions: bool,
         owns_national_literals: bool,
+        owns_typed_literals: bool,
         planners: Vec<Arc<dyn ExprPlanner>>,
+        type_planner: Option<Arc<dyn TypePlanner>>,
     }
 
     /// Records every call form it is asked to check, refusing each with
@@ -2204,6 +2226,9 @@ mod scalar_subquery_aggregate_tests {
         fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
             &self.planners
         }
+        fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
+            self.type_planner.clone()
+        }
         fn get_table_source(&self, _: TableReference) -> Result<Arc<dyn TableSource>> {
             Ok(Arc::new(LogicalTableSource::new(Arc::new(Schema::new(
                 vec![
@@ -2221,6 +2246,20 @@ mod scalar_subquery_aggregate_tests {
                     Some(FieldMetadata::from(HashMap::from([(
                         "owner_type".to_owned(),
                         "owned_text".to_owned(),
+                    )]))),
+                )));
+            }
+            Ok(None)
+        }
+        fn plan_typed_literal(&self, literal: &TypedString) -> Result<Option<Expr>> {
+            if self.owns_typed_literals
+                && let Value::SingleQuotedString(text) = &literal.value.value
+            {
+                return Ok(Some(Expr::Literal(
+                    ScalarValue::Binary(Some(text.as_bytes().to_vec())),
+                    Some(FieldMetadata::from(HashMap::from([(
+                        "literal_origin".to_owned(),
+                        "typed".to_owned(),
                     )]))),
                 )));
             }
@@ -2320,6 +2359,134 @@ mod scalar_subquery_aggregate_tests {
                 .to_string()
                 .contains("Unsupported Value 'NationalStringLiteral")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn typed_literal_owner_preserves_bytes_and_metadata_through_subqueries() -> Result<()> {
+        let context = ArrayContext {
+            owns_typed_literals: true,
+            ..Default::default()
+        };
+        let plan = plan_with_context(
+            "SELECT x AS result FROM (SELECT TIMESTAMP '9999-12-31 23:59:59.123456789' AS x) q",
+            &context,
+        )?;
+        let field = plan.schema().field(0);
+        assert_eq!(field.name(), "result");
+        assert_eq!(field.data_type(), &DataType::Binary);
+        assert_eq!(field.metadata().get("literal_origin").map(String::as_str), Some("typed"));
+        let LogicalPlan::Projection(outer) = plan else {
+            panic!("outer projection")
+        };
+        let LogicalPlan::SubqueryAlias(alias) = outer.input.as_ref() else {
+            panic!("derived table alias")
+        };
+        let LogicalPlan::Projection(inner) = alias.input.as_ref() else {
+            panic!("inner projection")
+        };
+        assert!(matches!(
+            inner.expr[0].clone().unalias(),
+            Expr::Literal(ScalarValue::Binary(Some(bytes)), _)
+                if bytes == b"9999-12-31 23:59:59.123456789"
+        ));
+        let cast = plan_with_context("SELECT CAST('2026-01-02' AS DATE)", &context)?;
+        assert_eq!(cast.schema().field(0).data_type(), &DataType::Date32);
+        assert!(!cast.schema().field(0).metadata().contains_key("literal_origin"));
+        Ok(())
+    }
+
+    #[test]
+    fn declined_typed_literal_preserves_postgres_date_and_parameter_planning() -> Result<()> {
+        let context = ArrayContext::default();
+        let plan = plan_with_context(
+            "PREPARE typed_date(DATE) AS SELECT DATE '2026-01-02', DATE $1",
+            &context,
+        )?;
+        assert_eq!(plan.get_parameter_types()?.get("$1"), Some(&Some(DataType::Date32)));
+        Ok(())
+    }
+
+    #[test]
+    fn oracle_only_clauses_require_native_dialect_lowering() -> Result<()> {
+        let context = ArrayContext::default();
+        for sql in [
+            "SELECT CHR(65 USING NCHAR_CS)",
+            "SELECT JSON_SERIALIZE('{}' PRETTY)",
+            "SELECT JSON_SERIALIZE('{}' ASCII)",
+            "SELECT JSON_SERIALIZE('{}' TRUNCATE)",
+            "SELECT JSON_SERIALIZE('{}' ORDERED)",
+            "SELECT JSON('{}' EXTENDED)",
+            "SELECT JSON_SCALAR(NULL SQL NULL ON NULL)",
+            "SELECT FROM_VECTOR('[1]' RETURNING CLOB FORMAT DENSE)",
+            "SELECT '{}' IS JSON FORMAT JSON",
+            "SELECT '{}' IS JSON STRICT",
+            "SELECT '{}' IS JSON DISALLOW SCALARS",
+        ] {
+            let statement = DFParser::parse_sql_with_dialect(sql, &OracleDialect {})?
+                .pop_front()
+                .expect("one statement");
+            let error = SqlToRel::new(&context).statement_to_plan(statement).unwrap_err();
+            assert!(
+                error.to_string().contains("requires dialect expression lowering"),
+                "{sql}: {error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct OracleTypeFields;
+
+    impl TypePlanner for OracleTypeFields {
+        fn plan_type(&self, sql_type: &SQLDataType) -> Result<Option<DataType>> {
+            Ok(match sql_type {
+                SQLDataType::OracleInterval { .. } => Some(DataType::FixedSizeBinary(16)),
+                SQLDataType::Ref(_) => Some(DataType::FixedSizeBinary(24)),
+                _ => None,
+            })
+        }
+
+        fn plan_field_metadata(
+            &self,
+            sql_type: &SQLDataType,
+        ) -> Result<Option<HashMap<String, String>>> {
+            Ok(match sql_type {
+                SQLDataType::OracleInterval {
+                    leading_precision: Some(leading),
+                    fractional_seconds_precision: Some(fractional),
+                    ..
+                } => Some(HashMap::from([
+                    ("leading".into(), leading.to_string()),
+                    ("fractional".into(), fractional.to_string()),
+                ])),
+                SQLDataType::Ref(name) => Some(HashMap::from([
+                    ("schema".into(), name.0[0].as_ident().unwrap().value.clone()),
+                    ("type".into(), name.0[1].as_ident().unwrap().value.clone()),
+                ])),
+                _ => None,
+            })
+        }
+    }
+
+    #[test]
+    fn oracle_interval_facets_and_ref_identity_reach_the_type_owner() -> Result<()> {
+        let context = ArrayContext {
+            type_planner: Some(Arc::new(OracleTypeFields)),
+            ..Default::default()
+        };
+        let statement = DFParser::parse_sql_with_dialect(
+            "SELECT CAST(NULL AS INTERVAL DAY(9) TO SECOND(7)) AS duration, \
+             CAST(NULL AS REF hr.\"Person\") AS person",
+            &OracleDialect {},
+        )?.pop_front().expect("one statement");
+        let plan = SqlToRel::new(&context).statement_to_plan(statement)?;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::FixedSizeBinary(16));
+        assert_eq!(plan.schema().field(0).metadata().get("leading").map(String::as_str), Some("9"));
+        assert_eq!(plan.schema().field(0).metadata().get("fractional").map(String::as_str), Some("7"));
+        assert_eq!(plan.schema().field(1).data_type(), &DataType::FixedSizeBinary(24));
+        assert_eq!(plan.schema().field(1).metadata().get("schema").map(String::as_str), Some("HR"));
+        assert_eq!(plan.schema().field(1).metadata().get("type").map(String::as_str), Some("Person"));
         Ok(())
     }
 

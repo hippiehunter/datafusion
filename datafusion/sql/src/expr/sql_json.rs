@@ -71,7 +71,7 @@ struct SqlJsonClauses {
 }
 
 impl SqlJsonClauses {
-    fn collect(clauses: &[FunctionArgumentClause]) -> Self {
+    fn collect(clauses: &[FunctionArgumentClause]) -> Result<Self> {
         let mut collected = Self::default();
         for clause in clauses {
             match clause {
@@ -110,10 +110,22 @@ impl SqlJsonClauses {
                 FunctionArgumentClause::OrderBy(order_by) => {
                     collected.order_by = order_by.clone();
                 }
+                FunctionArgumentClause::UsingNcharCs
+                | FunctionArgumentClause::JsonPretty
+                | FunctionArgumentClause::JsonAscii
+                | FunctionArgumentClause::JsonTruncate
+                | FunctionArgumentClause::VectorReturning { .. }
+                | FunctionArgumentClause::JsonScalarNullPolicy(_)
+                | FunctionArgumentClause::JsonOrdered
+                | FunctionArgumentClause::JsonExtended => {
+                    return not_impl_err!(
+                        "Oracle SQL/JSON clause requires dialect expression lowering: {clause}"
+                    );
+                }
                 _ => {}
             }
         }
-        collected
+        Ok(collected)
     }
 }
 
@@ -268,7 +280,7 @@ impl SqlToRel<'_> {
         let FunctionArguments::List(list) = &function.args else {
             return Ok(None);
         };
-        let clauses = SqlJsonClauses::collect(&list.clauses);
+        let clauses = SqlJsonClauses::collect(&list.clauses)?;
         // `json_object(text[])` is a distinct PostgreSQL function sharing the
         // constructor's name; only the SQL/JSON spelling is planned here.
         if name == "json_object"

@@ -1472,6 +1472,7 @@ impl<'a> SqlToRel<'a> {
             | SQLDataType::MacAddr8
             | SQLDataType::SetOf(_)
             | SQLDataType::TypeOf(_)
+            | SQLDataType::Ref(_)
             => {
                 not_impl_err!("Unsupported SQL type {sql_type}")
             }

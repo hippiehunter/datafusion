@@ -576,11 +576,14 @@ impl SqlToRel<'_> {
                 planner_context,
             ),
 
-            SQLExpr::TypedString(TypedString {
+            SQLExpr::TypedString(literal @ TypedString {
                 data_type,
                 value,
                 uses_odbc_syntax: _,
             }) => {
+                if let Some(expr) = self.context_provider.plan_typed_literal(literal)? {
+                    return Ok(expr);
+                }
                 // `TypedString::value` is not necessarily a string literal. For
                 // example, PostgreSQL clients can produce `DATE $1`, which
                 // sqlparser represents as a typed string containing a
@@ -653,7 +656,15 @@ impl SqlToRel<'_> {
                 negated,
                 json_predicate_type,
                 unique_keys,
+                format_json,
+                json_mode,
+                scalar_policy,
             } => {
+                if *format_json || json_mode.is_some() || scalar_policy.is_some() {
+                    return not_impl_err!(
+                        "Oracle IS JSON options require dialect expression lowering"
+                    );
+                }
                 let inner_expr = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
                     schema,
@@ -2206,6 +2217,33 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        if let Some(index) = access_chain.iter().position(|access| {
+            matches!(access, AccessExpr::Dot(SQLExpr::Function(_)))
+        }) {
+            let receiver = if index == 0 {
+                root.clone()
+            } else {
+                SQLExpr::CompoundFieldAccess {
+                    root: Box::new(root.clone()),
+                    access_chain: access_chain[..index].to_vec(),
+                }
+            };
+            if let AccessExpr::Dot(SQLExpr::Function(function)) = &access_chain[index]
+                && let Some(rewritten) = self.context_provider.rewrite_function_call(
+                    function,
+                    Some(&receiver),
+                    schema,
+                    &mut |expression| self.sql_expr_to_logical_expr(expression, schema, planner_context),
+                )?
+            {
+                return self.sql_compound_field_access_to_expr(
+                    &SQLExpr::Function(rewritten),
+                    &access_chain[index + 1..],
+                    schema,
+                    planner_context,
+                );
+            }
+        }
         let (root, access_chain) = self.extract_root_and_access_chain(
             root,
             access_chain,
