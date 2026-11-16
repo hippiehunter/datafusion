@@ -2224,7 +2224,7 @@ impl SqlToRel<'_> {
                 root.clone()
             } else {
                 SQLExpr::CompoundFieldAccess {
-                    root: Box::new(root.clone()),
+                    root: SQLBox::new(root.clone()),
                     access_chain: access_chain[..index].to_vec(),
                 }
             };
