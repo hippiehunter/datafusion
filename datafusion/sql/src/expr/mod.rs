@@ -1872,11 +1872,9 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        if let Some(format) = format {
-            return not_impl_err!("CAST with format is not supported: {format}");
-        }
-
-        if Self::is_regclass_sql_type(data_type) {
+        // A FORMAT reaches the expression planners, which may claim it; an
+        // unclaimed one is refused by `RawCastExpr::into_unclaimed_cast`.
+        if format.is_none() && Self::is_regclass_sql_type(data_type) {
             return self.sql_regclass_cast_to_expr(expr, schema, planner_context);
         }
 
