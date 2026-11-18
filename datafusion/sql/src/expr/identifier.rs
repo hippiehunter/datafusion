@@ -120,21 +120,13 @@ impl SqlToRel<'_> {
             // Postgres whole-row reference: a bare identifier that names a
             // relation in scope (rather than a column) resolves to a record of
             // that relation's columns, e.g. `row_to_json(t)` over a subquery
-            // aliased `t`.
+            // aliased `t`. A relation of an enclosing query is in scope the
+            // same way, from the innermost outwards.
             let relation = TableReference::bare(normalize_ident.clone());
             if let Some(record) =
                 self.try_plan_whole_row_reference(&relation, schema, planner_context)?
             {
                 return Ok(record);
-            }
-            // A relation of an enclosing query is in scope the same way, from
-            // the innermost outwards; its columns are outer references.
-            for outer in planner_context.outer_query_schema_stack().iter().rev() {
-                if let Some(record) =
-                    self.whole_row_reference(&relation, outer, planner_context, true)?
-                {
-                    return Ok(record);
-                }
             }
 
             // Default case
@@ -151,9 +143,13 @@ impl SqlToRel<'_> {
     /// Expand a bare relation name used in value position into a record of all
     /// that relation's columns: `named_struct('c1', rel.c1, 'c2', rel.c2, ...)`.
     /// The field names become the record's attribute names (json keys for
-    /// `row_to_json`). Returns `None` when the name matches no relation in the
-    /// schema or when the context provides no `named_struct` implementation, so
-    /// the caller falls back to plain column resolution.
+    /// `row_to_json`). The relation is looked up in `schema`, then in the
+    /// enclosing queries' FROM clauses, innermost first, as PostgreSQL looks a
+    /// relation name up once no column of any level has the name; a relation
+    /// of an enclosing query gives a record of outer references. Returns `None`
+    /// when the name matches no relation in scope or when the context provides
+    /// no `named_struct` implementation, so the caller falls back to plain
+    /// column resolution.
     ///
     /// A function relation that returns a scalar is read whole as that
     /// scalar, the value of its one column, as PostgreSQL reads `x` over
@@ -164,7 +160,102 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<Option<Expr>> {
-        self.whole_row_reference(relation, schema, planner_context, false)
+        let Some((scope, outer, (qualifier, members))) =
+            Self::relation_in_scope(relation, schema, planner_context)?
+        else {
+            return Ok(None);
+        };
+        if let [(field_qualifier, field)] = members.as_slice()
+            && planner_context.is_scalar_function_relation(qualifier, field.name(), outer)
+        {
+            return Ok(Some(scope_column(*field_qualifier, field, outer)));
+        }
+        let Some(named_struct) = self.context_provider.get_function_meta("named_struct")
+        else {
+            return Ok(None);
+        };
+        let args = members
+            .into_iter()
+            .flat_map(|(field_qualifier, field)| {
+                [
+                    Expr::Literal(ScalarValue::Utf8(Some(field.name().clone())), None),
+                    scope_column(field_qualifier, field, outer),
+                ]
+            })
+            .collect();
+        let record = Expr::ScalarFunction(ScalarFunction::new_udf(named_struct, args));
+        // An outer join leaves the relation's row-presence column NULL on
+        // exactly the rows it null-extends, where the whole-row value is
+        // NULL rather than a record of NULL fields.
+        let record = match row_presence_field(scope, qualifier) {
+            Some((field_qualifier, field)) if field.is_nullable() => {
+                Expr::Case(Case::new(
+                    None,
+                    vec![(
+                        Box::new(scope_column(field_qualifier, field, outer).is_not_null()),
+                        Box::new(record),
+                    )],
+                    None,
+                ))
+            }
+            _ => record,
+        };
+        self.context_provider
+            .plan_whole_row_reference(
+                qualifier,
+                planner_context.whole_row_source(qualifier),
+                record,
+                scope,
+            )
+            .map(Some)
+    }
+
+    /// The columns `relation.*` contributes where it expands in place, as in
+    /// a VALUES row or a ROW constructor: each column of the FROM item
+    /// `relation` names in this query's `schema` or, failing one, in an
+    /// enclosing query's, innermost first, whose columns are outer
+    /// references. `None` when no FROM item in scope has the name.
+    pub(crate) fn relation_columns(
+        &self,
+        relation: &TableReference,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Vec<Expr>>> {
+        let Some((_, outer, (_, members))) =
+            Self::relation_in_scope(relation, schema, planner_context)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            members
+                .into_iter()
+                .map(|(field_qualifier, field)| {
+                    scope_column(field_qualifier, field, outer)
+                })
+                .collect(),
+        ))
+    }
+
+    /// The FROM item `relation` names, looked up in `schema`, then in the
+    /// enclosing queries' FROM clauses, innermost first: the schema of the
+    /// scope that holds it, whether that scope is an enclosing query's, and
+    /// the columns its whole-row value holds. `None` when no FROM item in
+    /// scope has the name.
+    fn relation_in_scope<'a>(
+        relation: &TableReference,
+        schema: &'a DFSchema,
+        planner_context: &'a PlannerContext,
+    ) -> Result<Option<(&'a DFSchema, bool, WholeRowMembers<'a>)>> {
+        if let Some(members) = Self::whole_row_members(relation, schema)? {
+            return Ok(Some((schema, false, members)));
+        }
+        for outer in planner_context.outer_query_schema_stack().iter().rev() {
+            let outer: &DFSchema = outer;
+            if let Some(members) = Self::whole_row_members(relation, outer)? {
+                return Ok(Some((outer, true, members)));
+            }
+        }
+        Ok(None)
     }
 
     /// The relation of `schema` that `relation` names, with the columns its
@@ -204,110 +295,6 @@ impl SqlToRel<'_> {
             })
             .collect();
         Ok(Some((qualifier, members)))
-    }
-
-    /// The columns `relation.*` contributes where it expands in place, as
-    /// in a ROW constructor: each column of the relation, found in this
-    /// query's `schema` or else in an enclosing query, whose columns are
-    /// outer references. `None` when the name matches no relation in scope.
-    pub(super) fn relation_columns(
-        &self,
-        relation: &TableReference,
-        schema: &DFSchema,
-        planner_context: &PlannerContext,
-    ) -> Result<Option<Vec<Expr>>> {
-        if let Some((_, members)) = Self::whole_row_members(relation, schema)? {
-            return Ok(Some(
-                members
-                    .into_iter()
-                    .map(|(qualifier, field)| {
-                        Expr::Column(Column::from((qualifier, field)))
-                    })
-                    .collect(),
-            ));
-        }
-        for outer in planner_context.outer_query_schema_stack().iter().rev() {
-            if let Some((_, members)) = Self::whole_row_members(relation, outer)? {
-                return Ok(Some(
-                    members
-                        .into_iter()
-                        .map(|(qualifier, field)| {
-                            Expr::OuterReferenceColumn(
-                                Arc::clone(field),
-                                Column::from((qualifier, field)),
-                            )
-                        })
-                        .collect(),
-                ));
-            }
-        }
-        Ok(None)
-    }
-
-    /// [`Self::try_plan_whole_row_reference`] over `schema`, the relations of
-    /// this query or, with `outer`, of an enclosing one, whose columns are
-    /// then outer references.
-    fn whole_row_reference(
-        &self,
-        relation: &TableReference,
-        schema: &DFSchema,
-        planner_context: &PlannerContext,
-        outer: bool,
-    ) -> Result<Option<Expr>> {
-        let named_struct = self.context_provider.get_function_meta("named_struct");
-        let Some((qualifier, members)) = Self::whole_row_members(relation, schema)?
-        else {
-            return Ok(None);
-        };
-        let member = |field_qualifier: Option<&TableReference>, field: &FieldRef| {
-            let column = Column::from((field_qualifier, field));
-            if outer {
-                Expr::OuterReferenceColumn(Arc::clone(field), column)
-            } else {
-                Expr::Column(column)
-            }
-        };
-        if let [(field_qualifier, field)] = members.as_slice()
-            && planner_context.is_scalar_function_relation(qualifier, field.name(), outer)
-        {
-            return Ok(Some(member(*field_qualifier, *field)));
-        }
-        let Some(named_struct) = named_struct else {
-            return Ok(None);
-        };
-        let mut args: Vec<Expr> = Vec::new();
-        for (field_qualifier, field) in members {
-            args.push(Expr::Literal(
-                ScalarValue::Utf8(Some(field.name().clone())),
-                None,
-            ));
-            args.push(member(field_qualifier, field));
-        }
-        let record = Expr::ScalarFunction(ScalarFunction::new_udf(named_struct, args));
-        // An outer join leaves the relation's row-presence column NULL on
-        // exactly the rows it null-extends, where the whole-row value is
-        // NULL rather than a record of NULL fields.
-        let record = match row_presence_field(schema, qualifier) {
-            Some((field_qualifier, field)) if field.is_nullable() => {
-                Expr::Case(Case::new(
-                    None,
-                    vec![(
-                        Box::new(member(field_qualifier, field).is_not_null()),
-                        Box::new(record),
-                    )],
-                    None,
-                ))
-            }
-            _ => record,
-        };
-        self.context_provider
-            .plan_whole_row_reference(
-                qualifier,
-                planner_context.whole_row_source(qualifier),
-                record,
-                schema,
-            )
-            .map(Some)
     }
 
     pub(crate) fn sql_compound_identifier_to_expr(
@@ -629,6 +616,21 @@ fn generate_schema_search_terms(
         let (relation, column_name) = form_identifier(qualifier_and_column).unwrap();
         (relation, column_name, &ids[nested_names_index..])
     })
+}
+
+/// The column `field` of a FROM item in scope, read as a reference to the
+/// enclosing query when `outer`.
+fn scope_column(
+    qualifier: Option<&TableReference>,
+    field: &FieldRef,
+    outer: bool,
+) -> Expr {
+    let column = Column::from((qualifier, field));
+    if outer {
+        Expr::OuterReferenceColumn(Arc::clone(field), column)
+    } else {
+        Expr::Column(column)
+    }
 }
 
 #[cfg(test)]

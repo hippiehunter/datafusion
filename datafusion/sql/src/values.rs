@@ -84,11 +84,30 @@ impl SqlToRel<'_> {
                     )));
                     continue;
                 }
+                // A VALUES row is a target list: `relation.*` there is the
+                // relation's columns, each a value of the row.
+                if let SQLExpr::QualifiedWildcard(object_name, _) = value {
+                    let relation =
+                        self.object_name_to_table_reference(object_name.clone())?;
+                    let columns = self
+                        .relation_columns(&relation, &row_schema, planner_context)?
+                        .ok_or_else(|| {
+                            datafusion_common::sqlstate_datafusion_err(
+                                "42P01",
+                                format!(
+                                    "missing FROM-clause entry for table \"{}\"",
+                                    relation.table()
+                                ),
+                            )
+                        })?;
+                    exprs.extend(columns);
+                    continue;
+                }
                 if let (Some(defaults), SQLExpr::Identifier(ident)) =
                     (defaults.as_ref().map(|defaults| &defaults.slots), value)
                     && is_default_identifier(ident)
                 {
-                    exprs.push(match defaults.get(idx) {
+                    exprs.push(match defaults.get(exprs.len()) {
                         Some(ValuesDefault::Refused(message)) => {
                             return not_impl_err!("{message}");
                         }
@@ -349,6 +368,19 @@ impl SqlToRel<'_> {
         schema: &DFSchemaRef,
         targets: &[FieldRef],
     ) -> Result<LogicalPlan> {
+        // Rows that read no scan are typed against no input, as literal rows
+        // are, and their columns take their common types the same way before
+        // each row is cast to the first row's carrier.
+        let rows = if targets.is_empty() && rows.iter().all(|row| row.input.is_none())
+        {
+            self.context_provider
+                .plan_values_coercion(rows.into_iter().map(|row| row.exprs).collect())?
+                .into_iter()
+                .map(|exprs| ValuesRow { input: None, exprs })
+                .collect()
+        } else {
+            rows
+        };
         let mut columns: Vec<(String, DataType)> = schema
             .fields()
             .iter()
