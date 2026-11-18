@@ -70,9 +70,13 @@ const PG_TYPE_MODIFIER_METADATA_KEYS: [&str; 2] = ["pg_type_modifier", "pg_char_
 /// its metadata, which carries an identity such as `money` that the Arrow
 /// type alone does not. A domain is not part of that identity: PostgreSQL
 /// resolves `min(d)` over the domain's base type, which is the result type.
-/// PostgreSQL declares neither aggregate over `varchar` or `name`: both
-/// reach `min(text)` and `max(text)` through their implicit casts, so the
-/// result is `text`, which has no modifier. The result is NULL over no
+/// Neither is a type modifier: an aggregate's result has its declared
+/// result type, which carries none (`-1`), so `max` over `numeric(12,2)` is
+/// a `numeric`, over `timestamp(2)` a `timestamp` and over `char(3)` a
+/// `bpchar`. A `bpchar` value keeps the blank padding it was stored with,
+/// whose width output still reads. PostgreSQL declares neither aggregate
+/// over `varchar` or `name`: both reach `min(text)` and `max(text)` through
+/// their implicit casts, so the result is `text`. The result is NULL over no
 /// rows, so it is nullable.
 fn min_max_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef> {
     let [input] = arg_fields else {
@@ -84,13 +88,21 @@ fn min_max_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef>
         .filter(|(key, _)| !key.starts_with(DOMAIN_METADATA_KEY_PREFIX))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    if metadata
-        .get(PG_TYPE_METADATA_KEY)
-        .is_some_and(|pg_type| pg_type == "varchar" || pg_type == "name")
-    {
-        metadata.insert(PG_TYPE_METADATA_KEY.to_string(), "text".to_string());
-        for key in PG_TYPE_MODIFIER_METADATA_KEYS {
-            metadata.remove(key);
+    let [type_modifier, char_len] = PG_TYPE_MODIFIER_METADATA_KEYS;
+    match metadata.get(PG_TYPE_METADATA_KEY).map(String::as_str) {
+        Some("varchar" | "name") => {
+            metadata.insert(PG_TYPE_METADATA_KEY.to_string(), "text".to_string());
+            metadata.remove(type_modifier);
+            metadata.remove(char_len);
+        }
+        Some("bpchar") => {
+            metadata.insert(type_modifier.to_string(), "-1".to_string());
+        }
+        _ => {
+            metadata.remove(char_len);
+            if !metadata.is_empty() || matches!(input.data_type(), DataType::Decimal128(..)) {
+                metadata.insert(type_modifier.to_string(), "-1".to_string());
+            }
         }
     }
     Ok(Arc::new(
@@ -1093,10 +1105,13 @@ mod tests {
 
     #[test]
     fn min_max_return_the_base_type_of_a_domain() {
-        let base = HashMap::from([("pg_type".to_string(), "money".to_string())]);
-        let mut domain = base.clone();
+        let mut domain = HashMap::from([("pg_type".to_string(), "money".to_string())]);
         domain.insert("pg_domain_name".to_string(), "cash".to_string());
         domain.insert("pg_domain_type_oid".to_string(), "16384".to_string());
+        let base = HashMap::from([
+            ("pg_type".to_string(), "money".to_string()),
+            ("pg_type_modifier".to_string(), "-1".to_string()),
+        ]);
         let input: FieldRef =
             Arc::new(Field::new("cash", DataType::Int64, true).with_metadata(domain));
         for udaf in [
@@ -1128,14 +1143,48 @@ mod tests {
                 assert_eq!(field.metadata(), &text);
             }
         }
+        // A `bpchar` result has no modifier, while its values keep the
+        // padding of the column they came from.
         let bpchar = HashMap::from([
             ("pg_type".to_string(), "bpchar".to_string()),
+            ("pg_type_modifier".to_string(), "9".to_string()),
             ("pg_char_len".to_string(), "5".to_string()),
         ]);
         let input: FieldRef =
-            Arc::new(Field::new("b", DataType::Utf8, true).with_metadata(bpchar.clone()));
+            Arc::new(Field::new("b", DataType::Utf8, true).with_metadata(bpchar));
         let field = Max::new().return_field(&[input]).unwrap();
-        assert_eq!(field.metadata(), &bpchar);
+        assert_eq!(
+            field.metadata(),
+            &HashMap::from([
+                ("pg_type".to_string(), "bpchar".to_string()),
+                ("pg_type_modifier".to_string(), "-1".to_string()),
+                ("pg_char_len".to_string(), "5".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn min_max_results_declare_no_type_modifier() {
+        let numeric = HashMap::from([
+            ("pg_type".to_string(), "numeric".to_string()),
+            ("pg_type_modifier".to_string(), (((12_i32 << 16) | 2) + 4).to_string()),
+        ]);
+        let input: FieldRef = Arc::new(
+            Field::new("n", DataType::Decimal128(12, 2), true).with_metadata(numeric),
+        );
+        for udaf in [
+            &Max::new() as &dyn AggregateUDFImpl,
+            &Min::new() as &dyn AggregateUDFImpl,
+        ] {
+            let field = udaf.return_field(&[Arc::clone(&input)]).unwrap();
+            assert_eq!(
+                field.metadata(),
+                &HashMap::from([
+                    ("pg_type".to_string(), "numeric".to_string()),
+                    ("pg_type_modifier".to_string(), "-1".to_string()),
+                ])
+            );
+        }
     }
 
     #[test]
