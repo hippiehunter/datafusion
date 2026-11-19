@@ -4929,6 +4929,106 @@ impl SqlToRel<'_> {
         Ok(plan)
     }
 
+    /// An OraDB object table takes a VALUES row of one value of its object
+    /// type as the whole row. The source is then a query over those VALUES
+    /// that projects each attribute of the value, so every column takes its
+    /// attribute and each row's value is evaluated once. `None` for any other
+    /// INSERT source.
+    fn object_table_row_source(
+        &self,
+        table_schema: &Schema,
+        columns: &[Ident],
+        column_targets: Option<&[ColumnTarget]>,
+        source: &Query,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Query>> {
+        let SetExpr::Values(values) = source.body.as_ref() else {
+            return Ok(None);
+        };
+        if !columns.is_empty()
+            || column_targets.is_some()
+            || values.rows.iter().any(|row| row.len() != 1)
+        {
+            return Ok(None);
+        }
+        let Some([first]) = values.rows.first().map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        if matches!(first, SQLExpr::Identifier(ident) if is_default_identifier(ident)) {
+            return Ok(None);
+        }
+        let empty = DFSchema::empty();
+        let value =
+            self.sql_to_expr(first.clone(), &empty, &mut planner_context.clone())?;
+        let Some(attributes) = self
+            .context_provider
+            .object_table_row_attributes(table_schema, &value.get_type(&empty)?)
+        else {
+            return Ok(None);
+        };
+        let row = Ident::with_quote('"', "__object_row");
+        let value_column = Ident::with_quote('"', "__object_value");
+        let projection = attributes
+            .into_iter()
+            .map(|attribute| {
+                SelectItem::UnnamedExpr(SQLExpr::CompoundIdentifier(vec![
+                    row.clone(),
+                    value_column.clone(),
+                    Ident::with_quote('"', attribute),
+                ]))
+            })
+            .collect();
+        let values_query = Query {
+            with: None,
+            body: SQLBox::new(SetExpr::Values(values.clone())),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+        };
+        let select = ast::Select {
+            hints: Vec::new(),
+            select_token: ast::AttachedToken::empty(),
+            distinct: None,
+            top: None,
+            top_before_distinct: false,
+            projection,
+            into: None,
+            from: vec![TableWithJoins {
+                relation: TableFactor::Derived {
+                    lateral: false,
+                    subquery: SQLBox::new(values_query),
+                    alias: Some(ast::TableAlias::new(
+                        row,
+                        vec![ast::TableAliasColumnDef {
+                            name: value_column,
+                            data_type: None,
+                            collation: None,
+                        }],
+                    )),
+                },
+                joins: Vec::new(),
+            }],
+            selection: None,
+            group_by: ast::GroupByExpr::Expressions(Vec::new(), Vec::new()),
+            having: None,
+            qualify: None,
+            named_window: Vec::new(),
+            connect_by: None,
+            flavor: ast::SelectFlavor::Standard,
+        };
+        Ok(Some(Query {
+            with: source.with.clone(),
+            body: SQLBox::new(SetExpr::Select(SQLBox::new(select))),
+            order_by: None,
+            limit_clause: None,
+            fetch: None,
+            locks: Vec::new(),
+            for_clause: None,
+        }))
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn insert_to_plan_ref(
         &self,
@@ -5019,6 +5119,14 @@ impl SqlToRel<'_> {
             .filter(|field| !is_system_column(field))
             .map(|field| field.name().clone())
             .collect();
+        let object_row_source = self.object_table_row_source(
+            table_source.schema().as_ref(),
+            columns,
+            column_targets,
+            source,
+            outer_planner_context,
+        )?;
+        let source = object_row_source.as_ref().unwrap_or(source);
         // A positional VALUES list shorter than the table writes its leading
         // columns and leaves the rest to their defaults, exactly as a column
         // list naming those columns would, so it is planned as that list.

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
@@ -529,6 +529,19 @@ pub trait ContextProvider {
         } else {
             format!("column \"{column}\" can only be updated to DEFAULT")
         })
+    }
+
+    /// Gantry: the attribute names of the object type of `value`, in order,
+    /// when the INSERT target whose schema is `table_schema` is an object
+    /// table of that type. A VALUES row of one such value then supplies the
+    /// whole row, each attribute writing the column of its name. `None` when
+    /// the target is no object table of the value's type.
+    fn object_table_row_attributes(
+        &self,
+        _table_schema: &Schema,
+        _value: &DataType,
+    ) -> Option<Vec<String>> {
+        None
     }
 
     /// Gantry: adapt one INSERT source value for its target column before
