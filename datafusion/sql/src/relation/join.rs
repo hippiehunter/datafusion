@@ -23,7 +23,7 @@ use datafusion_common::{
 use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::type_coercion::binary::comparison_coercion;
 use datafusion_expr::utils::is_system_column;
-use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder};
+use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, lit};
 use sqlparser::ast::{
     Join, JoinConstraint, JoinOperator, ObjectName, TableFactor, TableWithJoins,
 };
@@ -101,13 +101,12 @@ impl SqlToRel<'_> {
             JoinOperator::FullOuter(constraint) => {
                 self.parse_join(left, right, constraint, JoinType::Full, planner_context)
             }
-            JoinOperator::OuterApply => self.parse_join(
-                left,
-                right,
-                &JoinConstraint::None,
-                JoinType::Left,
-                planner_context,
-            ),
+            // OUTER APPLY is a lateral left join that pairs each left row with
+            // every row its right side produces for it: its condition is TRUE,
+            // as `LEFT JOIN LATERAL ... ON TRUE` writes it.
+            JoinOperator::OuterApply => LogicalPlanBuilder::from(left)
+                .join_on(right, JoinType::Left, [lit(true)])?
+                .build(),
             JoinOperator::CrossApply | JoinOperator::CrossJoin(JoinConstraint::None) => {
                 self.parse_cross_join(left, right)
             }
