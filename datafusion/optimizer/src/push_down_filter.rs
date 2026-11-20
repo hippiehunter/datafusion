@@ -1368,10 +1368,13 @@ fn rewrite_projection(
     predicates: Vec<Expr>,
     mut projection: Projection,
 ) -> Result<(Transformed<LogicalPlan>, Option<Expr>)> {
-    // A projection is filter-commutable if it do not contain volatile predicates or contain volatile
-    // predicates that are not used in the filter. However, we should re-writes all predicate expressions.
-    // collect projection.
-    let (volatile_map, non_volatile_map): (HashMap<_, _>, HashMap<_, _>) = projection
+    // A predicate moves below the projection with each column it reads
+    // replaced by the expression the projection computes that column with, so
+    // the expression is then evaluated a second time. A predicate stays above
+    // when it reads a column whose expression must not be: a volatile one, or
+    // one holding a subquery, which PostgreSQL computes once per statement
+    // (an initplan) or once per row (a subplan) and never again for a filter.
+    let (kept_map, substituted_map): (HashMap<_, _>, HashMap<_, _>) = projection
         .schema
         .iter()
         .zip(projection.expr.iter())
@@ -1381,12 +1384,12 @@ fn rewrite_projection(
 
             (qualified_name(qualifier, field.name()), expr)
         })
-        .partition(|(_, value)| value.is_volatile());
+        .partition(|(_, value)| value.is_volatile() || holds_subquery(value));
 
     let mut push_predicates = vec![];
     let mut keep_predicates = vec![];
     for expr in predicates {
-        if contain(&expr, &volatile_map) {
+        if contain(&expr, &kept_map) {
             keep_predicates.push(expr);
         } else {
             push_predicates.push(expr);
@@ -1398,7 +1401,7 @@ fn rewrite_projection(
             // re-write all filters based on this projection
             // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
             let new_filter = LogicalPlan::Filter(Filter::try_new(
-                replace_cols_by_name(expr, &non_volatile_map)?,
+                replace_cols_by_name(expr, &substituted_map)?,
                 std::mem::take(&mut projection.input),
             )?);
 
@@ -1411,6 +1414,12 @@ fn rewrite_projection(
         }
         None => Ok((Transformed::no(LogicalPlan::Projection(projection)), None)),
     }
+}
+
+/// Whether a subquery sits anywhere in `expr`.
+fn holds_subquery(expr: &Expr) -> bool {
+    expr.exists(|node| Ok(node.subquery().is_some()))
+        .expect("exists closure is infallible")
 }
 
 /// Creates a new LogicalPlan::Filter node.
@@ -1511,7 +1520,7 @@ mod tests {
     use datafusion_expr::{
         ColumnarValue, Extension, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF,
         ScalarUDFImpl, Signature, TableSource, TableType, UserDefinedLogicalNodeCore,
-        Volatility, col, in_list, in_subquery, lit,
+        Volatility, col, in_list, in_subquery, lit, scalar_subquery,
     };
 
     use crate::OptimizerContext;
@@ -1582,6 +1591,38 @@ mod tests {
         assert!(
             position("Filter: ordinality") < position("Unnest:")
                 && position("Unnest:") < position("full_filters=[t.a > UInt32(1)]"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// A predicate reading a column a projection computes with a subquery
+    /// stays above the projection, so the subquery is computed once; a
+    /// predicate on the projection's other columns still moves below it.
+    #[test]
+    fn filter_on_a_projected_subquery_stays_above_the_projection() -> Result<()> {
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+            .project(vec![col("sq.c")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![
+                col("test.a"),
+                scalar_subquery(Arc::new(subquery)).alias("s"),
+            ])?
+            .filter(col("a").gt(lit(1u32)).and(col("s").eq(col("a"))))?
+            .build()?;
+        let optimizer = Optimizer::with_rules(vec![Arc::new(PushDownFilter::new())]);
+        let optimized = optimizer.optimize(plan, &OptimizerContext::new(), observe)?;
+        let text = format!("{}", optimized.display_indent());
+        let position = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("no `{needle}` in\n{text}"))
+        };
+        assert_eq!(text.matches("<subquery>").count(), 1, "{text}");
+        assert!(
+            position("Filter: s = test.a") < position("Projection: test.a")
+                && position("Projection: test.a")
+                    < position("full_filters=[test.a > UInt32(1)]"),
             "{text}"
         );
         Ok(())
