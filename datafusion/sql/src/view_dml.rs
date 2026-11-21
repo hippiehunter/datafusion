@@ -186,9 +186,13 @@ pub(crate) fn rewrite_insert(
     columns: &[Ident],
     source: Option<&Query>,
     returning: Option<&[SelectItem]>,
+    pads_narrow_rows: bool,
 ) -> Result<RewrittenInsert, RewriteFailure> {
+    // A host whose INSERT targets every column writes every view column,
+    // and the width check refuses a narrower source.
     let width = source
         .and_then(insert_source_width)
+        .filter(|_| pads_narrow_rows)
         .unwrap_or(target.columns.len());
     let rewritten_columns = base_insert_columns(target, columns, width, "insert into")?;
 

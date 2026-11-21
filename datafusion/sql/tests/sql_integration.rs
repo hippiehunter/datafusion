@@ -1461,6 +1461,58 @@ fn created_relations_reject_a_column_named_twice() {
     }
 }
 
+/// `sql` planned for a host whose INSERT targets every column of its
+/// relation when it writes no column list.
+fn every_column_insert_plan(sql: &str) -> Result<LogicalPlan> {
+    let mut state = MockSessionState::default();
+    state.insert_targets_every_column = true;
+    let context = MockContextProvider { state };
+    let planner = SqlToRel::new(&context);
+    let mut ast = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {})?;
+    planner.statement_to_plan(ast.pop_front().unwrap())
+}
+
+/// A host whose INSERT targets every column refuses a positional source
+/// narrower than the relation, VALUES or a query, which PostgreSQL's INSERT
+/// pads with the remaining columns' defaults; an exact source plans, and a
+/// wider one or a mismatched column list is refused as before.
+#[test]
+fn an_insert_targeting_every_column_refuses_a_narrower_source() {
+    for sql in [
+        "INSERT INTO column_defaults VALUES (1)",
+        "INSERT INTO column_defaults VALUES (1, 'a')",
+        "INSERT INTO column_defaults SELECT 1",
+        "INSERT INTO column_defaults SELECT 1, 'a'",
+    ] {
+        logical_plan(sql).unwrap();
+        let error = every_column_insert_plan(sql).unwrap_err();
+        assert_contains!(
+            error.strip_backtrace(),
+            "INSERT has more target columns than expressions"
+        );
+    }
+    for sql in [
+        "INSERT INTO column_defaults VALUES (1, 'a', 2)",
+        "INSERT INTO column_defaults SELECT 1, 'a', 2",
+        "INSERT INTO column_defaults (id) VALUES (1)",
+    ] {
+        every_column_insert_plan(sql).unwrap();
+    }
+    for (sql, message) in [
+        (
+            "INSERT INTO column_defaults VALUES (1, 'a', 2, 3)",
+            "INSERT has more expressions than target columns",
+        ),
+        (
+            "INSERT INTO column_defaults (id, tag) VALUES (1)",
+            "INSERT has more target columns than expressions",
+        ),
+    ] {
+        let error = every_column_insert_plan(sql).unwrap_err();
+        assert_contains!(error.strip_backtrace(), message);
+    }
+}
+
 fn definition_plan(sql: &str) -> LogicalPlan {
     let mut state = MockSessionState::default();
     state.plans_definitions_as_written = true;

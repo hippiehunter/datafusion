@@ -74,6 +74,7 @@ pub(crate) struct MockSessionState {
     pub literal_planner: Option<fn(Expr, sqlparser::tokenizer::Span) -> Result<Expr>>,
     pub row_stream_function: Option<Arc<ScalarUDF>>,
     pub plans_definitions_as_written: bool,
+    pub insert_targets_every_column: bool,
     pub implicit_output_names: Option<fn(&sqlparser::ast::Expr) -> Option<String>>,
 }
 
@@ -259,6 +260,10 @@ impl ContextProvider for MockContextProvider {
 
     fn plans_definitions_as_written(&self) -> bool {
         self.state.plans_definitions_as_written
+    }
+
+    fn insert_targets_every_column(&self) -> bool {
+        self.state.insert_targets_every_column
     }
 
     fn implicit_output_column_name(&self, expr: &sqlparser::ast::Expr) -> Option<String> {

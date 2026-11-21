@@ -22,7 +22,6 @@ use sqlparser::ast::{
     CreateTableLikeDefaults, CreateTableLikeOption, TableLikeOptionKind,
 };
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -36,7 +35,7 @@ use crate::parser::{
     ExplainStatement, LexOrdering, Statement as DFStatement,
 };
 use crate::planner::{
-    AssignmentStep, CreateTableLikeOptions, DmlGeneratedColumns, DmlViewEvent,
+    AssignmentStep, ContextProvider, CreateTableLikeOptions, DmlGeneratedColumns, DmlViewEvent,
     IdentNormalizer, MergeRowAction, MergeRowActions, PlannerContext, PlannerResult,
     RawAssignmentTarget, SqlToRel, ValuesAssembly, ValuesDefault, ViewDmlTarget,
     object_name_to_qualifier,
@@ -3498,11 +3497,11 @@ impl SqlToRel<'_> {
         value_schema: &DFSchema,
     ) -> Result<Vec<Expr>> {
         let positions: HashMap<&str, usize> = if named_columns.is_empty() {
-            if values.len() > target_schema.fields().len() {
-                return Err(sqlstate_datafusion_err(
-                    "42601",
-                    "INSERT has more expressions than target columns",
-                ));
+            let width = target_schema.fields().len();
+            if values.len() > width
+                || (values.len() < width && self.context_provider.insert_targets_every_column())
+            {
+                return Err(self.context_provider.insert_width_error(values.len(), width));
             }
             // A positional row covers the leading columns of the target in
             // its own order and the rest come from their defaults; an empty
@@ -3516,11 +3515,9 @@ impl SqlToRel<'_> {
                 .collect()
         } else {
             if named_columns.len() != values.len() {
-                return plan_err!(
-                    "MERGE INSERT has {} target columns but {} values",
-                    named_columns.len(),
-                    values.len()
-                );
+                return Err(self
+                    .context_provider
+                    .insert_width_error(values.len(), named_columns.len()));
             }
             let mut positions = HashMap::with_capacity(named_columns.len());
             for (index, column) in named_columns.iter().enumerate() {
@@ -5070,6 +5067,7 @@ impl SqlToRel<'_> {
                 columns,
                 Some(source),
                 returning,
+                !self.context_provider.insert_targets_every_column(),
             )
             .map_err(|failure| {
                 self.context_provider
@@ -5140,10 +5138,15 @@ impl SqlToRel<'_> {
         let source = object_row_source.as_ref().unwrap_or(source);
         // A positional VALUES list shorter than the table writes its leading
         // columns and leaves the rest to their defaults, exactly as a column
-        // list naming those columns would, so it is planned as that list.
-        // Rows of unequal width are refused by the values relation itself.
+        // list naming those columns would, so it is planned as that list,
+        // unless the host's INSERT targets every column, when the width
+        // check below refuses it. Rows of unequal width are refused by the
+        // values relation itself.
+        let pads_narrow_rows = !self.context_provider.insert_targets_every_column();
         let implied_columns: Vec<Ident> = match source.body.as_ref() {
-            SetExpr::Values(values) if columns.is_empty() && column_targets.is_none() => {
+            SetExpr::Values(values)
+                if pads_narrow_rows && columns.is_empty() && column_targets.is_none() =>
+            {
                 values
                     .rows
                     .first()
@@ -5337,7 +5340,7 @@ impl SqlToRel<'_> {
                     "VALUES lists must all be the same length",
                 ));
             }
-            check_insert_width(first.len(), fields.len())?;
+            check_insert_width(self.context_provider, first.len(), fields.len())?;
         }
         // Adapt source literals to their target columns — canonicalizing a
         // flexible timestamp text literal, or wrapping a value in a dialect
@@ -5519,10 +5522,13 @@ impl SqlToRel<'_> {
         // A query narrower than the table, written with no column list,
         // writes the table's leading columns and leaves the rest to their
         // defaults, as a VALUES list does: PostgreSQL pairs the query's
-        // columns with the table's in order.
+        // columns with the table's in order. A host whose INSERT targets
+        // every column refuses it below instead.
         let source_width = source.schema().fields().len();
-        let implied_by_source =
-            columns.is_empty() && column_targets.is_none() && source_width < fields.len();
+        let implied_by_source = pads_narrow_rows
+            && columns.is_empty()
+            && column_targets.is_none()
+            && source_width < fields.len();
         let (fields, value_sources, target_col_names, records_target_columns) =
             if implied_by_source {
                 let implied = positional_columns[..source_width]
@@ -5555,7 +5561,7 @@ impl SqlToRel<'_> {
                     records_target_columns,
                 )
             };
-        check_insert_width(source_width, fields.len())?;
+        check_insert_width(self.context_provider, source_width, fields.len())?;
         let source =
             self.assign_selected_literals(source, &value_sources, &table_schema)?;
 
@@ -6636,20 +6642,17 @@ fn unknown_insert_column(column: &str, table: &TableReference) -> DataFusionErro
     )
 }
 
-/// PostgreSQL's refusal of an INSERT whose source row, `source_width` wide,
-/// does not pair with its `target_width` target columns.
-fn check_insert_width(source_width: usize, target_width: usize) -> Result<()> {
-    match source_width.cmp(&target_width) {
-        Ordering::Greater => Err(sqlstate_datafusion_err(
-            "42601",
-            "INSERT has more expressions than target columns",
-        )),
-        Ordering::Less => Err(sqlstate_datafusion_err(
-            "42601",
-            "INSERT has more target columns than expressions",
-        )),
-        Ordering::Equal => Ok(()),
+/// The refusal of an INSERT whose source row, `source_width` wide, does not
+/// pair with its `target_width` target columns, as the host reports it.
+fn check_insert_width(
+    provider: &dyn ContextProvider,
+    source_width: usize,
+    target_width: usize,
+) -> Result<()> {
+    if source_width == target_width {
+        return Ok(());
     }
+    Err(provider.insert_width_error(source_width, target_width))
 }
 
 /// `(a, b) = (SELECT x, y ...)` assigns one scalar sub-select per target

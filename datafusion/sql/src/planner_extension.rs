@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use datafusion_common::datatype::DataTypeExt;
+use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Constraints, DFSchema, DataFusionError, Result, Span, TableReference,
@@ -499,6 +500,29 @@ pub trait ContextProvider {
         right: LogicalPlan,
     ) -> Result<(LogicalPlan, LogicalPlan)> {
         Ok((left, right))
+    }
+
+    /// Gantry: whether an INSERT (or a MERGE's INSERT) written without a
+    /// column list targets every column of its relation whatever its
+    /// source's width, as Oracle's does: a narrower source row is then
+    /// refused ([`Self::insert_width_error`]). `false` lets a narrower row
+    /// write the leading columns and leave the rest their defaults, as
+    /// PostgreSQL's does.
+    fn insert_targets_every_column(&self) -> bool {
+        false
+    }
+
+    /// Gantry: the refusal of an INSERT whose source rows are `source_width`
+    /// values wide for its `target_width` target columns.
+    fn insert_width_error(&self, source_width: usize, target_width: usize) -> DataFusionError {
+        sqlstate_datafusion_err(
+            "42601",
+            if source_width > target_width {
+                "INSERT has more expressions than target columns"
+            } else {
+                "INSERT has more target columns than expressions"
+            },
+        )
     }
 
     /// Gantry: construct the host's error for a statement that supplies a
