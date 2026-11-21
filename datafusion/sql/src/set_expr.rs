@@ -212,6 +212,11 @@ impl SqlToRel<'_> {
         right_plan: LogicalPlan,
         set_quantifier: SetQuantifier,
     ) -> Result<LogicalPlan> {
+        // Oracle's MINUS is EXCEPT, with or without ALL.
+        let op = match op {
+            SetOperator::Minus => SetOperator::Except,
+            op => op,
+        };
         // INTERSECT and EXCEPT match their inputs by position. BY NAME lines
         // the inputs up by column name first, as UNION BY NAME does, and is
         // the positional operation from there on.

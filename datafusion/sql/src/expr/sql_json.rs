@@ -46,9 +46,9 @@ use datafusion_expr::{Expr, ExprSchemable, WindowFunctionDefinition, lit};
 use sqlparser::ast::{
     CastKind, DataType as SQLDataType, DuplicateTreatment, Expr as SQLExpr,
     ExprWithAlias, Function as SQLFunction, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, JsonEncoding, JsonFormatClause,
-    JsonNullClause, JsonOnBehavior, JsonPredicateUniqueKeyConstraint, JsonQueryWrapper,
-    JsonQuotesBehavior, JsonQuotesClause, OrderByExpr, Spanned,
+    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, JsonEncoding,
+    JsonFormatClause, JsonNullClause, JsonOnBehavior, JsonPredicateUniqueKeyConstraint,
+    JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause, OrderByExpr, Spanned,
 };
 
 use crate::planner::{PlannerContext, RawWindowExpr, SqlToRel};
@@ -183,38 +183,31 @@ fn without_declared_length(data_type: &SQLDataType) -> SQLDataType {
     }
 }
 
-/// One SQL/JSON call's arguments, split by the shape the form takes.
+/// One SQL/JSON call's arguments, split by the shape the form takes. Each
+/// value is as written, with the `FORMAT JSON` clause it carries.
 struct SqlJsonArguments {
     values: Vec<SQLExpr>,
     pairs: Vec<(SQLExpr, SQLExpr)>,
     subquery: Option<SQLExpr>,
-    /// Whether an argument carried `FORMAT JSON ENCODING ...`, which no
-    /// constructor accepts.
-    encoding: bool,
 }
 
 impl SqlJsonArguments {
-    fn collect(args: &[FunctionArg]) -> Self {
+    fn collect(args: &[FunctionArg]) -> Result<Self> {
         let mut collected = Self {
             values: Vec::new(),
             pairs: Vec::new(),
             subquery: None,
-            encoding: false,
         };
         for arg in args {
             match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(value)) => {
-                    collected
-                        .values
-                        .push(strip_format(value, &mut collected.encoding));
+                    collected.values.push(value.clone());
                 }
                 FunctionArg::ExprNamed {
                     name,
                     arg: FunctionArgExpr::Expr(value),
                     ..
-                } => collected
-                    .pairs
-                    .push((name.clone(), strip_format(value, &mut collected.encoding))),
+                } => collected.pairs.push((name.clone(), value.clone())),
                 FunctionArg::Named {
                     name,
                     arg: FunctionArgExpr::Expr(value),
@@ -224,29 +217,46 @@ impl SqlJsonArguments {
                         sqlparser::ast::Value::SingleQuotedString(name.value.clone())
                             .into(),
                     ),
-                    strip_format(value, &mut collected.encoding),
+                    value.clone(),
                 )),
                 FunctionArg::Unnamed(FunctionArgExpr::Query(query)) => {
                     collected.subquery = Some(SQLExpr::Subquery(query.clone()));
                 }
-                _ => {}
+                other => {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        format!("syntax error at or near \"{other}\""),
+                    ));
+                }
             }
         }
-        collected
+        Ok(collected)
+    }
+
+    /// Whether the first value carries `FORMAT JSON ENCODING ...`.
+    fn first_value_has_encoding(&self) -> bool {
+        matches!(
+            self.values.first(),
+            Some(SQLExpr::JsonFormatted(formatted)) if formatted.format.encoding.is_some()
+        )
     }
 }
 
-/// `expr FORMAT JSON [ENCODING ...]` carries no value of its own; the encoding
-/// is recorded so the constructor can reject it.
-fn strip_format(expr: &SQLExpr, encoding: &mut bool) -> SQLExpr {
+/// The expression `expr FORMAT JSON [ENCODING ...]` qualifies, or `expr`.
+fn without_format(expr: &SQLExpr) -> &SQLExpr {
     match expr {
-        SQLExpr::JsonFormatted(formatted) => {
-            if formatted.format.encoding.is_some() {
-                *encoding = true;
-            }
-            formatted.expr.as_ref().clone()
-        }
-        other => other.clone(),
+        SQLExpr::JsonFormatted(formatted) => formatted.expr.as_ref(),
+        other => other,
+    }
+}
+
+/// The PostgreSQL name of a JSON encoding: the standard ones in upper case, a
+/// quoted name as written and an unquoted one folded to lower case.
+fn json_encoding_name(encoding: &JsonEncoding) -> String {
+    match encoding {
+        JsonEncoding::Custom(name) if name.quote_style.is_some() => name.value.clone(),
+        JsonEncoding::Custom(name) => name.value.to_lowercase(),
+        standard => standard.to_string(),
     }
 }
 
@@ -274,12 +284,26 @@ impl SqlToRel<'_> {
                 | "json_value"
                 | "json_query"
                 | "json_exists"
+                | "json_equal"
         ) {
+            return Ok(None);
+        }
+        // The SQL/JSON forms are grammar: only the unquoted, unqualified
+        // keyword is one. `"json_arrayagg"(x)` and
+        // `pg_catalog.json_arrayagg(x)` call whatever function the name
+        // resolves to, as PostgreSQL reads them.
+        let [part] = function.name.0.as_slice() else {
+            return Ok(None);
+        };
+        if part.as_ident().is_none_or(|ident| ident.quote_style.is_some()) {
             return Ok(None);
         }
         let FunctionArguments::List(list) = &function.args else {
             return Ok(None);
         };
+        if name == "json_equal" {
+            return self.plan_json_equal(list, schema, planner_context);
+        }
         let clauses = SqlJsonClauses::collect(&list.clauses)?;
         // `json_object(text[])` is a distinct PostgreSQL function sharing the
         // constructor's name; only the SQL/JSON spelling is planned here.
@@ -308,7 +332,7 @@ impl SqlToRel<'_> {
                 "syntax error at or near \"DISTINCT\"",
             ));
         }
-        let arguments = SqlJsonArguments::collect(&list.args);
+        let arguments = SqlJsonArguments::collect(&list.args)?;
 
         let (planned, constructor_jsonb) = match name.as_str() {
             "json_value" | "json_query" | "json_exists" => (
@@ -415,15 +439,10 @@ impl SqlToRel<'_> {
         let Some(encoding) = &format.encoding else {
             return Ok(());
         };
-        if let JsonEncoding::Custom(name) = encoding {
-            let name = if name.quote_style.is_some() {
-                name.value.clone()
-            } else {
-                name.value.to_lowercase()
-            };
+        if let JsonEncoding::Custom(_) = encoding {
             return Err(sqlstate_datafusion_err(
                 "22023",
-                format!("unrecognized JSON encoding: {name}"),
+                format!("unrecognized JSON encoding: {}", json_encoding_name(encoding)),
             ));
         }
         if !self.is_bytea_type(returning)? {
@@ -611,6 +630,129 @@ impl SqlToRel<'_> {
                 .all(|(key, value)| field.metadata().get(key) == Some(value)))
     }
 
+    /// A member value of a SQL/JSON constructor or aggregate. Written
+    /// `value FORMAT JSON [ENCODING UTF8]` it is the JSON document its
+    /// character string spells, or its `bytea`'s UTF8 bytes spell, embedded as
+    /// JSON; written without the clause it is the value, rendered as JSON by
+    /// its type. As in PostgreSQL, the clause takes only a string type, an
+    /// encoding only `bytea`, and the encoding only UTF8.
+    fn plan_json_member(
+        &self,
+        value: &SQLExpr,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let SQLExpr::JsonFormatted(formatted) = value else {
+            return self.sql_expr_to_logical_expr(value, schema, planner_context);
+        };
+        let value = self.sql_expr_to_logical_expr(
+            formatted.expr.as_ref(),
+            schema,
+            planner_context,
+        )?;
+        if self.is_jsonb_expr(&value, schema)? {
+            return Ok(value);
+        }
+        let (_, field) = value.to_field(schema)?;
+        let text = match field.data_type() {
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                match &formatted.format.encoding {
+                    None | Some(JsonEncoding::Utf8) => {}
+                    Some(encoding @ JsonEncoding::Custom(_)) => {
+                        return Err(sqlstate_datafusion_err(
+                            "22023",
+                            format!(
+                                "unrecognized JSON encoding: {}",
+                                json_encoding_name(encoding)
+                            ),
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(sqlstate_datafusion_err_with_hint(
+                            "0A000",
+                            "unsupported JSON encoding",
+                            "Only UTF8 JSON encoding is supported.",
+                        ));
+                    }
+                }
+                self.sql_json_function_call("convert_from", vec![value, lit("UTF8")])?
+            }
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
+                if formatted.format.encoding.is_some() {
+                    return Err(sqlstate_datafusion_err(
+                        "42804",
+                        "JSON ENCODING clause is only allowed for bytea input type",
+                    ));
+                }
+                value
+            }
+            _ => {
+                return Err(sqlstate_datafusion_err(
+                    "42804",
+                    "cannot use non-string types with explicit FORMAT JSON clause",
+                ));
+            }
+        };
+        self.finish_cast_expr(text, &SQLDataType::JSON, CastKind::Cast, None, schema)
+    }
+
+    /// Oracle's condition `JSON_EQUAL(a, b [TRUE | FALSE | ERROR ON ERROR])`:
+    /// the function the context provider registers as `json_equal`, with the
+    /// `ON ERROR` behaviour, when the SQL writes one, as its third argument
+    /// (`'true'`, `'false'` or `'error'`). Without one a document that does
+    /// not parse makes the condition false. `None` when no such function is
+    /// registered: the call is then an ordinary one.
+    fn plan_json_equal(
+        &self,
+        list: &FunctionArgumentList,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Option<Expr>> {
+        let Some(json_equal) = self.context_provider.get_function_meta("json_equal")
+        else {
+            return Ok(None);
+        };
+        let mut on_error = None;
+        for clause in &list.clauses {
+            match clause {
+                FunctionArgumentClause::JsonOnError(
+                    behavior @ (JsonOnBehavior::True
+                    | JsonOnBehavior::False
+                    | JsonOnBehavior::Error),
+                ) if on_error.is_none() => on_error = Some(behavior_name(behavior)),
+                other => {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        format!("JSON_EQUAL does not take the clause {other}"),
+                    ));
+                }
+            }
+        }
+        if list.duplicate_treatment.is_some() {
+            return Err(sqlstate_datafusion_err(
+                "42601",
+                "JSON_EQUAL takes no DISTINCT or ALL",
+            ));
+        }
+        let [
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(left)),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(right)),
+        ] = list.args.as_slice()
+        else {
+            return plan_err!("JSON_EQUAL takes two expressions");
+        };
+        let mut args = vec![
+            self.sql_expr_to_logical_expr(left, schema, planner_context)?,
+            self.sql_expr_to_logical_expr(right, schema, planner_context)?,
+        ];
+        if let Some(behavior) = on_error {
+            args.push(lit(behavior));
+        }
+        Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+            json_equal, args,
+        ))))
+    }
+
     fn plan_sql_json_query_function(
         &self,
         name: &str,
@@ -623,7 +765,11 @@ impl SqlToRel<'_> {
             return plan_err!("{name} takes a context item and a path expression");
         };
         let mut args = vec![
-            self.sql_expr_to_logical_expr(context_item, schema, planner_context)?,
+            self.sql_expr_to_logical_expr(
+                without_format(context_item),
+                schema,
+                planner_context,
+            )?,
             self.sql_expr_to_logical_expr(path, schema, planner_context)?,
             self.plan_passing_variables(&clauses.passing, schema, planner_context)?,
         ];
@@ -680,9 +826,11 @@ impl SqlToRel<'_> {
                 .values
                 .first()
             {
-                Some(value) => {
-                    this.sql_expr_to_logical_expr(value, schema, planner_context)
-                }
+                Some(value) => this.sql_expr_to_logical_expr(
+                    without_format(value),
+                    schema,
+                    planner_context,
+                ),
                 None => Ok(null_text()),
             };
         // `JSON_ARRAY` omits nulls unless told otherwise; `JSON_OBJECT` keeps
@@ -694,7 +842,11 @@ impl SqlToRel<'_> {
                 let jsonb = self.is_jsonb_expr(&value, schema)?;
                 self.sql_json_function_call(
                     "json_constructor",
-                    vec![value, lit(clauses.unique_keys), lit(arguments.encoding)],
+                    vec![
+                        value,
+                        lit(clauses.unique_keys),
+                        lit(arguments.first_value_has_encoding()),
+                    ],
                 )
                 .map(|expr| (expr, jsonb))
             }
@@ -722,8 +874,7 @@ impl SqlToRel<'_> {
                 for (key, value) in &arguments.pairs {
                     let key =
                         self.sql_expr_to_logical_expr(key, schema, planner_context)?;
-                    let value =
-                        self.sql_expr_to_logical_expr(value, schema, planner_context)?;
+                    let value = self.plan_json_member(value, schema, planner_context)?;
                     jsonb |= self.is_jsonb_expr(&key, schema)?
                         || self.is_jsonb_expr(&value, schema)?;
                     args.extend([key, value]);
@@ -744,8 +895,7 @@ impl SqlToRel<'_> {
                 let mut args = vec![lit(absent_on_null)];
                 let mut jsonb = false;
                 for value in &arguments.values {
-                    let value =
-                        self.sql_expr_to_logical_expr(value, schema, planner_context)?;
+                    let value = self.plan_json_member(value, schema, planner_context)?;
                     jsonb |= self.is_jsonb_expr(&value, schema)?;
                     args.push(value);
                 }
@@ -813,10 +963,10 @@ impl SqlToRel<'_> {
         // before it reaches the aggregate keeps the accumulator a plain
         // concatenation of `json` fragments.
         let (args, jsonb) = if name == "json_arrayagg" {
-            let Some(value) = arguments.values.first() else {
+            let [value] = arguments.values.as_slice() else {
                 return plan_err!("JSON_ARRAYAGG takes one value expression");
             };
-            let value = self.sql_expr_to_logical_expr(value, schema, planner_context)?;
+            let value = self.plan_json_member(value, schema, planner_context)?;
             let jsonb = self.is_jsonb_expr(&value, schema)?;
             (
                 vec![
@@ -826,11 +976,11 @@ impl SqlToRel<'_> {
                 jsonb,
             )
         } else {
-            let Some((key, value)) = arguments.pairs.first() else {
+            let [(key, value)] = arguments.pairs.as_slice() else {
                 return plan_err!("JSON_OBJECTAGG takes a key and a value expression");
             };
             let key = self.sql_expr_to_logical_expr(key, schema, planner_context)?;
-            let value = self.sql_expr_to_logical_expr(value, schema, planner_context)?;
+            let value = self.plan_json_member(value, schema, planner_context)?;
             let jsonb = self.is_jsonb_expr(&key, schema)?
                 || self.is_jsonb_expr(&value, schema)?;
             (

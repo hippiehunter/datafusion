@@ -33,8 +33,8 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, TableReference, internal_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, TableReference,
+    internal_err, plan_err,
 };
 
 use indexmap::IndexSet;
@@ -312,6 +312,7 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
             | Expr::ScalarSubquery(_)
             | Expr::Wildcard { .. }
             | Expr::Placeholder(_)
+            | Expr::QuantifiedOperand(_)
             | Expr::OuterReferenceColumn { .. } => {}
         }
         Ok(TreeNodeRecursion::Continue)
@@ -348,6 +349,44 @@ fn get_excluded_columns(
 /// name, but never produced by a wildcard. PostgreSQL treats `ctid`,
 /// `tableoid` and its other system columns this way.
 pub const SYSTEM_COLUMN_METADATA_KEY: &str = "datafusion.system_column";
+
+/// Field metadata of a `Utf8` literal argument that is a keyword of Oracle's
+/// vector functions rather than a string the SQL wrote: the metric of
+/// `VECTOR_DISTANCE(a, b, COSINE)` and of the distance operators `<->`,
+/// `<=>` and `<#>`, and the element format and storage of
+/// `TO_VECTOR(x, 2, FLOAT32, DENSE)` and `VECTOR(...)`, and the `*` of
+/// `TO_VECTOR(x, *, *)` that leaves the dimension count or the element format
+/// unconstrained. The literal's value is the keyword in upper case, or `*`;
+/// the metadata value names its position, one of [`ORACLE_VECTOR_METRIC`],
+/// [`ORACLE_VECTOR_DIMENSION_COUNT`], [`ORACLE_VECTOR_ELEMENT_FORMAT`] or
+/// [`ORACLE_VECTOR_STORAGE`].
+pub const ORACLE_VECTOR_KEYWORD_METADATA_KEY: &str = "datafusion.oracle_vector_keyword";
+
+/// [`ORACLE_VECTOR_KEYWORD_METADATA_KEY`] of a distance metric keyword.
+pub const ORACLE_VECTOR_METRIC: &str = "metric";
+
+/// [`ORACLE_VECTOR_KEYWORD_METADATA_KEY`] of the `*` written as a dimension
+/// count.
+pub const ORACLE_VECTOR_DIMENSION_COUNT: &str = "dimension_count";
+
+/// [`ORACLE_VECTOR_KEYWORD_METADATA_KEY`] of an element format keyword.
+pub const ORACLE_VECTOR_ELEMENT_FORMAT: &str = "element_format";
+
+/// [`ORACLE_VECTOR_KEYWORD_METADATA_KEY`] of a storage keyword.
+pub const ORACLE_VECTOR_STORAGE: &str = "storage";
+
+/// The keyword position a literal stands for when it is an Oracle vector
+/// function's keyword argument ([`ORACLE_VECTOR_KEYWORD_METADATA_KEY`]), with
+/// the keyword.
+pub fn oracle_vector_keyword(expr: &Expr) -> Option<(&str, &str)> {
+    let Expr::Literal(ScalarValue::Utf8(Some(keyword)), Some(metadata)) = expr else {
+        return None;
+    };
+    metadata
+        .inner()
+        .get(ORACLE_VECTOR_KEYWORD_METADATA_KEY)
+        .map(|position| (position.as_str(), keyword.as_str()))
+}
 
 /// Whether `field` is a system column ([`SYSTEM_COLUMN_METADATA_KEY`]): a
 /// column a statement may read but no statement writes.

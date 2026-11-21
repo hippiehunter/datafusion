@@ -105,6 +105,21 @@ impl SqlToRel<'_> {
             Value::DollarQuotedString(s) => Ok(lit(s.value)),
             Value::EscapedStringLiteral(s) | Value::UnicodeStringLiteral(s) => Ok(lit(s)),
             Value::AlternativeQuotedString(s) => Ok(lit(s.value)),
+            // Oracle's `1.25f` and `6.022d`, and the constants
+            // BINARY_FLOAT_NAN, BINARY_DOUBLE_INFINITY and their kin, whose
+            // text the parser gives as `NaN` and `Infinity`.
+            Value::OracleBinaryFloat(text) => match text.parse::<f32>() {
+                Ok(value) => Ok(lit(ScalarValue::Float32(Some(value)))),
+                Err(_) => Err(literal_syntax_error(&format!(
+                    "invalid BINARY_FLOAT literal {text}"
+                ))),
+            },
+            Value::OracleBinaryDouble(text) => match text.parse::<f64>() {
+                Ok(value) => Ok(lit(ScalarValue::Float64(Some(value)))),
+                Err(_) => Err(literal_syntax_error(&format!(
+                    "invalid BINARY_DOUBLE literal {text}"
+                ))),
+            },
             _ => plan_err!("Unsupported Value '{value:?}'"),
         }
     }

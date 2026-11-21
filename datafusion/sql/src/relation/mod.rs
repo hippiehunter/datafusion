@@ -551,6 +551,7 @@ impl SqlToRel<'_> {
                         )
                     },
                 );
+                planner_context.set_relation_alias(qualifier.clone(), alias.is_some());
                 planner_context.set_whole_row_source(
                     qualifier,
                     (!is_cte).then(|| resolved_table_ref.clone()),
@@ -912,6 +913,7 @@ impl SqlToRel<'_> {
                         )
                     },
                 );
+                planner_context.set_relation_alias(qualifier.clone(), alias.is_some());
                 planner_context.set_whole_row_source(
                     qualifier,
                     (!is_cte).then(|| resolved_table_ref.clone()),

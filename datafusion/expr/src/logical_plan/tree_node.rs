@@ -160,12 +160,14 @@ impl TreeNode for LogicalPlan {
                 skip,
                 fetch,
                 with_ties,
+                approximate,
                 input,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::Limit(Limit {
                     skip,
                     fetch,
                     with_ties,
+                    approximate,
                     input,
                 })
             }),
@@ -854,12 +856,14 @@ impl LogicalPlan {
                 skip,
                 fetch,
                 with_ties,
+                approximate,
                 input,
             }) => (skip, fetch).map_elements(f)?.update_data(|(skip, fetch)| {
                 LogicalPlan::Limit(Limit {
                     skip,
                     fetch,
                     with_ties,
+                    approximate,
                     input,
                 })
             }),

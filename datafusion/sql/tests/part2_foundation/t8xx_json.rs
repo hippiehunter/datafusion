@@ -789,3 +789,258 @@ fn t8xx_summary_json_features() {
     WHERE JSON_VALUE(event_data, '$.type') = 'order'"
     );
 }
+
+// ============================================================================
+// SQL/JSON clauses are planned by the forms that own them
+// (astrm/ora/W0D/03_pg_json_agg A1-A10, FACTS F-22 J1)
+// ============================================================================
+
+mod typed_clauses {
+    use arrow::datatypes::DataType;
+    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_common::{DataFusionError, DataFusionSqlStateError, Result};
+    use datafusion_expr::expr::ScalarFunction;
+    use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, col};
+    use datafusion_sql::planner::ParserOptions;
+    use sqlparser::dialect::OracleDialect;
+
+    fn plan(sql: &str) -> LogicalPlan {
+        crate::logical_plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    fn oracle_plan(sql: &str) -> Result<LogicalPlan> {
+        crate::logical_plan_with_dialect_and_options(
+            sql,
+            &OracleDialect {},
+            ParserOptions::default(),
+        )
+    }
+
+    fn sqlstate(error: &DataFusionError) -> Option<String> {
+        match error.find_root() {
+            DataFusionError::External(external) => external
+                .downcast_ref::<DataFusionSqlStateError>()
+                .map(|error| error.sqlstate.clone()),
+            _ => None,
+        }
+    }
+
+    fn refused_with(sql: &str, state: &str) {
+        let error = crate::logical_plan(sql).expect_err(sql);
+        assert_eq!(sqlstate(&error).as_deref(), Some(state), "{sql}: {error}");
+    }
+
+    /// The arguments of the plan's one aggregate call, with the schema they
+    /// are planned over.
+    fn aggregate_arguments(plan: &LogicalPlan) -> (Vec<Expr>, LogicalPlan) {
+        let mut found = None;
+        plan.apply(|node| {
+            if let LogicalPlan::Aggregate(aggregate) = node {
+                for expr in &aggregate.aggr_expr {
+                    if let Expr::AggregateFunction(call) = expr.clone().unalias() {
+                        found = Some((
+                            call.params.args.clone(),
+                            aggregate.input.as_ref().clone(),
+                        ));
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found.expect("an aggregate call")
+    }
+
+    /// The value a SQL/JSON aggregate renders as a member: the argument of
+    /// its `json_member_value` call.
+    fn member_value(sql: &str) -> (Expr, LogicalPlan) {
+        let (args, input) = aggregate_arguments(&plan(sql));
+        let Expr::ScalarFunction(ScalarFunction { func, args }) = &args[0] else {
+            panic!("{sql}: the member is rendered by a function: {}", args[0]);
+        };
+        assert_eq!(func.name(), "json_member_value", "{sql}");
+        (args[0].clone(), input)
+    }
+
+    /// A1/A2: `FORMAT JSON` makes the member the JSON document its text
+    /// spells; without it the member is the text itself.
+    #[test]
+    fn format_json_member_is_the_document_its_text_spells() {
+        let (plain, input) = member_value("SELECT JSON_ARRAYAGG(first_name) FROM person");
+        assert_eq!(plain, col("person.first_name"));
+        assert_eq!(plain.get_type(input.schema()).unwrap(), DataType::Utf8);
+
+        for sql in [
+            "SELECT JSON_ARRAYAGG(first_name FORMAT JSON) FROM person",
+            "SELECT JSON_ARRAYAGG(first_name FORMAT JSON ORDER BY age) FROM person",
+            "SELECT state, JSON_ARRAYAGG(first_name FORMAT JSON) FROM person GROUP BY state",
+            "WITH w AS (SELECT first_name FROM person) \
+             SELECT JSON_ARRAYAGG(first_name FORMAT JSON) FROM w",
+        ] {
+            let (formatted, input) = member_value(sql);
+            assert_ne!(formatted, col("person.first_name"), "{sql}");
+            assert_ne!(
+                formatted.get_type(input.schema()).unwrap(),
+                DataType::Utf8,
+                "{sql}: the member is typed JSON"
+            );
+        }
+        // A3: the value of an OBJECTAGG member alike.
+        let (args, input) = aggregate_arguments(&plan(
+            "SELECT JSON_OBJECTAGG(first_name: last_name FORMAT JSON) FROM person",
+        ));
+        let Expr::ScalarFunction(value) = &args[1] else {
+            panic!("member value");
+        };
+        assert_ne!(
+            value.args[0].get_type(input.schema()).unwrap(),
+            DataType::Utf8
+        );
+    }
+
+    /// A4: a bytea member with `FORMAT JSON ENCODING UTF8` is its UTF8 text
+    /// read as JSON; the encoding belongs to bytea and is UTF8 only.
+    #[test]
+    fn bytea_format_json_member_reads_its_utf8_text() {
+        for sql in [
+            "SELECT JSON_ARRAYAGG(CAST(first_name AS BYTEA) FORMAT JSON ENCODING UTF8) FROM person",
+            "SELECT JSON_ARRAYAGG(CAST(first_name AS BYTEA) FORMAT JSON) FROM person",
+        ] {
+            let (member, _) = member_value(sql);
+            let mut converts = false;
+            member
+                .apply(|expr| {
+                    if let Expr::ScalarFunction(call) = expr {
+                        converts |= call.func.name() == "convert_from";
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert!(converts, "{sql}: {member}");
+        }
+        refused_with(
+            "SELECT JSON_ARRAYAGG(CAST(first_name AS BYTEA) FORMAT JSON ENCODING UTF16) FROM person",
+            "0A000",
+        );
+        refused_with(
+            "SELECT JSON_ARRAYAGG(first_name FORMAT JSON ENCODING UTF8) FROM person",
+            "42804",
+        );
+        refused_with("SELECT JSON_ARRAYAGG(age FORMAT JSON) FROM person", "42804");
+    }
+
+    /// A5-A8: RETURNING text, varchar and bytea, with and without FORMAT JSON.
+    #[test]
+    fn aggregate_returning_types_plan() {
+        for sql in [
+            "SELECT JSON_ARRAYAGG(age RETURNING text FORMAT JSON) FROM person",
+            "SELECT JSON_ARRAYAGG(age RETURNING bytea FORMAT JSON ENCODING UTF8) FROM person",
+            "SELECT JSON_ARRAYAGG(age RETURNING bytea) FROM person",
+            "SELECT JSON_ARRAYAGG(age RETURNING varchar) FROM person",
+        ] {
+            plan(sql);
+        }
+    }
+
+    /// A9/A10: only the unquoted, unqualified keyword is the SQL/JSON
+    /// aggregate; a quoted or qualified name calls the function it names, as
+    /// any other call does.
+    #[test]
+    fn quoted_or_qualified_aggregate_name_is_an_ordinary_call() {
+        let (grammar, _) = aggregate_arguments(&plan("SELECT JSON_ARRAYAGG(age) FROM person"));
+        assert_eq!(grammar.len(), 2, "the value and its null policy");
+        let (quoted, _) =
+            aggregate_arguments(&plan("SELECT \"json_arrayagg\"(age) FROM person"));
+        assert_eq!(quoted, vec![col("person.age")]);
+        assert!(crate::logical_plan("SELECT pg_catalog.json_arrayagg(age) FROM person").is_err());
+        assert!(crate::logical_plan("SELECT JSON_ARRAYAGG(age, first_name) FROM person").is_err());
+    }
+
+    /// An ordinary function takes none of the SQL/JSON clauses: one it would
+    /// ignore is refused.
+    #[test]
+    fn ordinary_function_refuses_sql_json_clauses() {
+        for clause in [
+            "RETURNING text",
+            "NULL ON ERROR",
+            "ERROR ON EMPTY",
+            "ABSENT ON NULL",
+            "NULL ON NULL",
+        ] {
+            refused_with(&format!("SELECT upper(first_name {clause}) FROM person"), "42601");
+        }
+    }
+
+    fn json_equal_arguments(plan: &LogicalPlan) -> Vec<Expr> {
+        let mut found = None;
+        plan.apply(|node| {
+            for expr in node.expressions() {
+                expr.apply(|expr| {
+                    if let Expr::ScalarFunction(call) = expr
+                        && call.func.name() == "json_equal"
+                    {
+                        found = Some(call.args.clone());
+                        return Ok(TreeNodeRecursion::Stop);
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found.expect("a json_equal call")
+    }
+
+    /// FACTS F-22 J1: JSON_EQUAL's ON ERROR clause is its third argument,
+    /// which decides what a document that does not parse makes of it; with
+    /// none it is false. The clause binds wherever the condition is written.
+    #[test]
+    fn json_equal_binds_its_on_error_behaviour() {
+        for (clause, behaviour) in [
+            (" ERROR ON ERROR", Some("error")),
+            (" TRUE ON ERROR", Some("true")),
+            (" FALSE ON ERROR", Some("false")),
+            ("", None),
+        ] {
+            for sql in [
+                format!(
+                    "SELECT id FROM person WHERE JSON_EQUAL(first_name, last_name{clause})"
+                ),
+                format!(
+                    "SELECT CASE WHEN json_equal(first_name, last_name{clause}) THEN 1 ELSE 0 END r FROM person"
+                ),
+                format!(
+                    "WITH w AS (SELECT first_name left_doc, last_name right_doc FROM person) \
+                     SELECT id FROM person, w WHERE JSON_EQUAL(left_doc, right_doc{clause})"
+                ),
+            ] {
+                let plan = oracle_plan(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+                let args = json_equal_arguments(&plan);
+                match behaviour {
+                    Some(behaviour) => {
+                        assert_eq!(args.len(), 3, "{sql}");
+                        assert_eq!(
+                            args[2],
+                            Expr::Literal(
+                                datafusion_common::ScalarValue::Utf8(Some(behaviour.to_string())),
+                                None
+                            ),
+                            "{sql}"
+                        );
+                    }
+                    None => assert_eq!(args.len(), 2, "{sql}"),
+                }
+            }
+        }
+        for sql in [
+            "SELECT id FROM person WHERE JSON_EQUAL(first_name, last_name NULL ON ERROR)",
+            "SELECT id FROM person WHERE JSON_EQUAL(first_name, last_name ERROR ON EMPTY)",
+            "SELECT id FROM person WHERE JSON_EQUAL(first_name, last_name RETURNING text)",
+            "SELECT id FROM person WHERE \"JSON_EQUAL\"(first_name, last_name ERROR ON ERROR)",
+        ] {
+            let error = oracle_plan(sql).expect_err(sql);
+            assert_eq!(sqlstate(&error).as_deref(), Some("42601"), "{sql}: {error}");
+        }
+    }
+}

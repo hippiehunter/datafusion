@@ -17,6 +17,9 @@
 
 use arrow::datatypes::FieldRef;
 use datafusion_common::datatype::DataTypeExt;
+use datafusion_common::error::{
+    sqlstate_datafusion_err_with_detail, sqlstate_datafusion_err_with_hint,
+};
 use datafusion_common::{
     Column, DFSchema, Result, ScalarValue, Span, TableReference, assert_or_internal_err,
     exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
@@ -297,6 +300,92 @@ impl SqlToRel<'_> {
         Ok(Some((qualifier, members)))
     }
 
+    /// PostgreSQL's `errorMissingRTE` for a reference qualified by
+    /// `relation` that no FROM item visible here answers to, when the query
+    /// has an entry it means: a FROM item of that name it cannot reach (an
+    /// earlier item of a comma list, seen from a later JOIN's ON clause; an
+    /// alias where the reference names a schema), or the relation the
+    /// reference names under an alias that hides its name. `Ok` when a visible
+    /// FROM item answers to `relation`, whose column is then the one missing,
+    /// and when the query has no such entry at all.
+    pub(crate) fn check_from_entry_reference(
+        &self,
+        relation: &TableReference,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<()> {
+        let visible: Vec<&DFSchema> = std::iter::once(schema)
+            .chain(
+                planner_context
+                    .outer_query_schema_stack()
+                    .iter()
+                    .rev()
+                    .map(Arc::as_ref),
+            )
+            .collect();
+        if visible.iter().any(|scope| {
+            range_variables(scope).iter().any(|range_variable| {
+                reference_names_range_variable(relation, range_variable, planner_context)
+            })
+        }) {
+            return Ok(());
+        }
+        // The relation the reference names, when the catalog resolves it.
+        let resolved = self
+            .context_provider
+            .resolve_table_reference(relation.clone())?;
+        let names_source = |range_variable: &TableReference| {
+            resolved.schema().is_some()
+                && planner_context
+                    .whole_row_source(range_variable)
+                    .is_some_and(|source| {
+                        source.schema().is_some()
+                            && source.resolved_eq(&resolved)
+                            && resolved.resolved_eq(source)
+                    })
+        };
+        let siblings = planner_context.outer_from_schema();
+        let scopes = visible
+            .iter()
+            .map(|scope| (*scope, true))
+            .chain(siblings.as_deref().map(|scope| (scope, false)));
+        for (scope, reachable) in scopes {
+            for range_variable in range_variables(scope) {
+                if range_variable.table() != relation.table()
+                    && !names_source(&range_variable)
+                {
+                    continue;
+                }
+                let message = format!(
+                    "invalid reference to FROM-clause entry for table \"{}\"",
+                    relation.table()
+                );
+                if reachable
+                    && planner_context.is_relation_alias(&range_variable)
+                    && range_variable.table() != relation.table()
+                {
+                    return Err(sqlstate_datafusion_err_with_hint(
+                        "42P01",
+                        message,
+                        format!(
+                            "Perhaps you meant to reference the table alias \"{}\".",
+                            range_variable.table()
+                        ),
+                    ));
+                }
+                return Err(sqlstate_datafusion_err_with_detail(
+                    "42P01",
+                    message,
+                    format!(
+                        "There is an entry for table \"{}\", but it cannot be referenced from this part of the query.",
+                        range_variable.table()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn sql_compound_identifier_to_expr(
         &self,
         ids: &[Ident],
@@ -339,14 +428,15 @@ impl SqlToRel<'_> {
                 .map(|id| self.ident_normalizer.normalize(id))
                 .collect::<Vec<_>>();
 
-            let needs_provider_name = search_dfschema(&ids, schema).is_none();
+            let needs_provider_name =
+                search_dfschema(&ids, schema, planner_context).is_none();
             if needs_provider_name
                 && let Some(last) = ids.last_mut()
                 && let Some(provider_name) = provider_column_name
             {
                 *last = provider_name;
             }
-            let search_result = search_dfschema(&ids, schema);
+            let search_result = search_dfschema(&ids, schema, planner_context);
             match search_result {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
@@ -400,7 +490,8 @@ impl SqlToRel<'_> {
                         for outer in
                             planner_context.outer_query_schema_stack().iter().rev()
                         {
-                            let search_result = search_dfschema(&ids, outer);
+                            let search_result =
+                                search_dfschema(&ids, outer, planner_context);
                             match search_result {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
                                 Some((field, qualifier, nested_names))
@@ -429,6 +520,13 @@ impl SqlToRel<'_> {
                         let s = &ids[0..ids.len()];
                         // Safe unwrap as s can never be empty or exceed the bounds
                         let (relation, column_name) = form_identifier(s).unwrap();
+                        if let Some(relation) = &relation {
+                            self.check_from_entry_reference(
+                                relation,
+                                schema,
+                                planner_context,
+                            )?;
+                        }
                         let mut column = Column::new(relation, column_name);
                         if self.options.collect_spans
                             && let Some(span) = ids_span
@@ -546,7 +644,7 @@ fn outer_relation_reference(
         .outer_query_schema_stack()
         .iter()
         .rev()
-        .find_map(|outer| match search_dfschema(ids, outer) {
+        .find_map(|outer| match search_dfschema(ids, outer, planner_context) {
             Some((field, Some(qualifier), nested_names)) if nested_names.is_empty() => {
                 Some(Expr::OuterReferenceColumn(
                     Arc::clone(field),
@@ -557,20 +655,63 @@ fn outer_relation_reference(
         })
 }
 
+/// The field of `schema` the identifiers `ids` name, with its qualifier and
+/// the nested field names that follow it. A schema-qualified reference
+/// (`schema.table.column`) names only a FROM item that the relation's own
+/// name stands for, never an alias, a CTE or a derived table, whatever its
+/// name ([`PlannerContext::names_relation_by_its_name`]).
 fn search_dfschema<'ids, 'schema>(
     ids: &'ids [String],
     schema: &'schema DFSchema,
+    planner_context: &PlannerContext,
 ) -> Option<(
     &'schema FieldRef,
     Option<&'schema TableReference>,
     &'ids [String],
 )> {
     generate_schema_search_terms(ids).find_map(|(qualifier, column, nested_names)| {
-        let qualifier_and_field = schema
+        let (found, field) = schema
             .qualified_field_with_name(qualifier.as_ref(), column)
-            .ok();
-        qualifier_and_field.map(|(qualifier, field)| (field, qualifier, nested_names))
+            .ok()?;
+        if qualifier.as_ref().is_some_and(|written| written.schema().is_some())
+            && found.is_some_and(|found| !planner_context.names_relation_by_its_name(found))
+        {
+            return None;
+        }
+        Some((field, found, nested_names))
     })
+}
+
+/// The range variables that qualify the columns of `scope`, in order.
+fn range_variables(scope: &DFSchema) -> Vec<TableReference> {
+    let mut seen: Vec<TableReference> = Vec::new();
+    for (qualifier, _) in scope.iter() {
+        if let Some(qualifier) = qualifier
+            && !seen.contains(qualifier)
+        {
+            seen.push(qualifier.clone());
+        }
+    }
+    seen
+}
+
+/// Whether a reference qualified by `relation` names the FROM item whose
+/// range variable is `range_variable`: by its name, and, when the reference
+/// names a schema, as the relation's own name in that schema.
+fn reference_names_range_variable(
+    relation: &TableReference,
+    range_variable: &TableReference,
+    planner_context: &PlannerContext,
+) -> bool {
+    relation.table() == range_variable.table()
+        && (relation.schema().is_none()
+            || planner_context.names_relation_by_its_name(range_variable)
+                && range_variable
+                    .schema()
+                    .is_none_or(|schema| relation.schema() == Some(schema))
+                && relation.catalog().is_none_or(|catalog| {
+                    range_variable.catalog().is_none_or(|found| found == catalog)
+                }))
 }
 
 // Possibilities we search with, in order from top to bottom for each len:

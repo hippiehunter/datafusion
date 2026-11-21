@@ -361,6 +361,12 @@ pub enum Expr {
     AnyExpr(AnyExpr),
     /// ALL comparison expression (e.g., x > ALL(SELECT ...) or x = ALL(array))
     AllExpr(AllExpr),
+    /// The value of the left operand of the nearest enclosing [`AnyExpr`] or
+    /// [`AllExpr`] whose source is [`QuantifiedSource::Comparisons`], in the
+    /// comparisons of that source: the operand evaluated once by the
+    /// quantified comparison, typed as the field it carries. It appears
+    /// nowhere else.
+    QuantifiedOperand(FieldRef),
     /// Scalar subquery
     ScalarSubquery(Subquery),
     /// Represents a reference to all available fields in a specific schema,
@@ -1271,13 +1277,26 @@ impl InSubquery {
 
 /// Source for quantified comparison (ANY/ALL/SOME).
 ///
-/// This can be either a subquery or an array expression.
+/// This can be a subquery, an array expression, or the comparisons of an
+/// expression list.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
 pub enum QuantifiedSource {
     /// Source is a subquery (e.g., `x > ALL(SELECT ...)`)
     Subquery(Subquery),
     /// Source is an array expression (e.g., `x = ANY(ARRAY[1,2,3])`)
     Array(Box<Expr>),
+    /// Oracle's expression list, `x op ANY | ALL (e1, ..., en)`: for each
+    /// element, the boolean comparison of the left operand with it, written
+    /// over [`Expr::QuantifiedOperand`] in place of the operand and typed as
+    /// that comparison written alone is typed. The operand (the quantified
+    /// expression's `expr`) is evaluated once per row; the comparisons are
+    /// then evaluated in order. ANY is true at the first true comparison and
+    /// ALL false at the first false one, the comparisons after it not
+    /// evaluated (an error in one of them is not raised); otherwise the
+    /// result is NULL when some comparison was NULL, else false (ANY) or true
+    /// (ALL). The list has at least one element. The quantified expression's
+    /// `op` is the comparison operator the SQL wrote.
+    Comparisons(Vec<Expr>),
 }
 
 /// ANY comparison expression (x op ANY(...))
@@ -1565,6 +1584,7 @@ impl Expr {
             Expr::InSubquery(..) => "InSubquery",
             Expr::AnyExpr(..) => "AnyExpr",
             Expr::AllExpr(..) => "AllExpr",
+            Expr::QuantifiedOperand(..) => "QuantifiedOperand",
             Expr::IsNotNull(..) => "IsNotNull",
             Expr::IsNull(..) => "IsNull",
             Expr::Like { .. } => "Like",
@@ -2123,6 +2143,14 @@ impl Expr {
                 matches!(op, Operator::And | Operator::Or)
             }
             Expr::Case { .. } => true,
+            Expr::AnyExpr(AnyExpr {
+                source: QuantifiedSource::Comparisons(_),
+                ..
+            })
+            | Expr::AllExpr(AllExpr {
+                source: QuantifiedSource::Comparisons(_),
+                ..
+            }) => true,
             // Use explicit pattern match instead of a default
             // implementation, so that in the future if someone adds
             // new Expr types, they will check here as well
@@ -2154,6 +2182,7 @@ impl Expr {
             | Expr::Not(..)
             | Expr::Negative(..)
             | Expr::OuterReferenceColumn(_, _)
+            | Expr::QuantifiedOperand(_)
             | Expr::TryCast(..)
             | Expr::Unnest(..)
             | Expr::Wildcard { .. }
@@ -2735,9 +2764,11 @@ impl HashNode for Expr {
                 source,
             }) => {
                 op.hash(state);
+                mem::discriminant(source).hash(state);
                 match source {
                     QuantifiedSource::Subquery(subquery) => subquery.hash(state),
                     QuantifiedSource::Array(_arr) => {}
+                    QuantifiedSource::Comparisons(_comparisons) => {}
                 }
             }
             Expr::AllExpr(AllExpr {
@@ -2746,9 +2777,11 @@ impl HashNode for Expr {
                 source,
             }) => {
                 op.hash(state);
+                mem::discriminant(source).hash(state);
                 match source {
                     QuantifiedSource::Subquery(subquery) => subquery.hash(state),
                     QuantifiedSource::Array(_arr) => {}
+                    QuantifiedSource::Comparisons(_comparisons) => {}
                 }
             }
             Expr::ScalarSubquery(subquery) => {
@@ -2772,6 +2805,9 @@ impl HashNode for Expr {
             Expr::OuterReferenceColumn(field, column) => {
                 field.hash(state);
                 column.hash(state);
+            }
+            Expr::QuantifiedOperand(field) => {
+                field.hash(state);
             }
             Expr::Unnest(Unnest { expr: _expr }) => {}
         };
@@ -2822,6 +2858,7 @@ impl Display for SchemaDisplay<'_> {
             Expr::Column(_)
             | Expr::ScalarVariable(..)
             | Expr::OuterReferenceColumn(..)
+            | Expr::QuantifiedOperand(_)
             | Expr::Placeholder(_)
             | Expr::Wildcard { .. } => write!(f, "{}", self.0),
             // A literal's field metadata is its type identity, not part of
@@ -2959,6 +2996,17 @@ impl Display for SchemaDisplay<'_> {
                         SchemaDisplay(arr)
                     )
                 }
+                QuantifiedSource::Comparisons(comparisons) => {
+                    write!(
+                        f,
+                        "{} {} ANY[{}]",
+                        SchemaDisplay(expr),
+                        op,
+                        schema_name_from_exprs_comma_separated_without_space(
+                            comparisons
+                        )?
+                    )
+                }
             },
             Expr::AllExpr(AllExpr { expr, op, source }) => match source {
                 QuantifiedSource::Subquery(_) => {
@@ -2971,6 +3019,17 @@ impl Display for SchemaDisplay<'_> {
                         SchemaDisplay(expr),
                         op,
                         SchemaDisplay(arr)
+                    )
+                }
+                QuantifiedSource::Comparisons(comparisons) => {
+                    write!(
+                        f,
+                        "{} {} ALL[{}]",
+                        SchemaDisplay(expr),
+                        op,
+                        schema_name_from_exprs_comma_separated_without_space(
+                            comparisons
+                        )?
                     )
                 }
             },
@@ -3394,6 +3453,8 @@ pub fn schema_name_from_sorts(sorts: &[Sort]) -> Result<String, fmt::Error> {
 }
 
 pub const OUTER_REFERENCE_COLUMN_PREFIX: &str = "outer_ref";
+/// How [`Expr::QuantifiedOperand`] displays.
+pub const QUANTIFIED_OPERAND_NAME: &str = "quantified_operand";
 pub const UNNEST_COLUMN_PREFIX: &str = "UNNEST";
 
 /// Format expressions for display as part of a logical plan. In many cases, this will produce
@@ -3467,6 +3528,9 @@ impl Display for Expr {
                 QuantifiedSource::Array(arr) => {
                     write!(f, "{expr} {op} ANY({arr})")
                 }
+                QuantifiedSource::Comparisons(comparisons) => {
+                    write!(f, "{expr} {op} ANY[{}]", expr_vec_fmt!(comparisons))
+                }
             },
             Expr::AllExpr(AllExpr { expr, op, source }) => match source {
                 QuantifiedSource::Subquery(subquery) => {
@@ -3474,6 +3538,9 @@ impl Display for Expr {
                 }
                 QuantifiedSource::Array(arr) => {
                     write!(f, "{expr} {op} ALL({arr})")
+                }
+                QuantifiedSource::Comparisons(comparisons) => {
+                    write!(f, "{expr} {op} ALL[{}]", expr_vec_fmt!(comparisons))
                 }
             },
             Expr::ScalarSubquery(subquery) => write!(f, "({subquery:?})"),
@@ -3625,6 +3692,7 @@ impl Display for Expr {
                 }
             },
             Expr::Placeholder(Placeholder { id, .. }) => write!(f, "{id}"),
+            Expr::QuantifiedOperand(_) => write!(f, "{QUANTIFIED_OPERAND_NAME}"),
             Expr::Unnest(Unnest { expr }) => {
                 write!(f, "{UNNEST_COLUMN_PREFIX}({expr})")
             }

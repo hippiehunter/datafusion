@@ -645,6 +645,7 @@ impl<'a> ConstEvaluator<'a> {
             | Expr::ScalarSubquery(_)
             | Expr::AnyExpr(_)
             | Expr::AllExpr(_)
+            | Expr::QuantifiedOperand(_)
             | Expr::WindowFunction { .. }
             | Expr::GroupingSet(_)
             | Expr::Wildcard { .. }

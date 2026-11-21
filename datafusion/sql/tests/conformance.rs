@@ -1232,6 +1232,23 @@ stub_scalar_udf!(JsonbBuildObject, "jsonb_build_object");
 // argument through these before the accumulator concatenates the fragments.
 stub_scalar_udf!(JsonMemberKey, "json_member_key");
 stub_scalar_udf!(JsonMemberValue, "json_member_value");
+// The text a `bytea FORMAT JSON ENCODING UTF8` member spells, and the bytes a
+// `RETURNING bytea` result is.
+stub_scalar_udf!(ConvertFrom, "convert_from");
+stub_typed_udf!(
+    ConvertTo,
+    "convert_to",
+    Signature::variadic_any(Volatility::Immutable),
+    DataType::Binary
+);
+// Oracle's JSON_EQUAL condition, with its ON ERROR behaviour as a third
+// argument.
+stub_typed_udf!(
+    JsonEqual,
+    "json_equal",
+    Signature::variadic_any(Volatility::Immutable),
+    DataType::Boolean
+);
 
 // IS JSON predicates - all return Boolean
 stub_typed_udf!(
@@ -1733,6 +1750,9 @@ impl ConformanceFunctionProvider for DataFusionFunctionProvider {
             "jsonb_build_object" => Some(jsonb_build_object_udf()),
             "json_member_key" => Some(json_member_key_udf()),
             "json_member_value" => Some(json_member_value_udf()),
+            "convert_from" => Some(convert_from_udf()),
+            "convert_to" => Some(convert_to_udf()),
+            "json_equal" => Some(json_equal_udf()),
 
             // IS JSON predicates
             "is_json" => Some(is_json_udf()),

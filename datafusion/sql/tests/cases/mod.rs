@@ -18,4 +18,5 @@
 mod collection;
 mod diagnostic;
 mod plan_to_sql;
+mod typed_syntax_planning;
 mod unnest_order_by;

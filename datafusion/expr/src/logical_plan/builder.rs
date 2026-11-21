@@ -879,10 +879,25 @@ impl LogicalPlanBuilder {
         fetch: Option<Expr>,
         with_ties: bool,
     ) -> Result<Self> {
+        self.row_limit(skip, fetch, with_ties, false)
+    }
+
+    /// Limit the number of rows returned, as a row-limiting clause states it:
+    /// `with_ties` keeps the rows that tie with the last one kept, and
+    /// `approximate` ([`Limit::approximate`]) lets the rows kept be the first
+    /// of an approximate ordering.
+    pub fn row_limit(
+        self,
+        skip: Option<Expr>,
+        fetch: Option<Expr>,
+        with_ties: bool,
+        approximate: bool,
+    ) -> Result<Self> {
         Ok(Self::new(LogicalPlan::Limit(Limit {
             skip: skip.map(Box::new),
             fetch: fetch.map(Box::new),
             with_ties,
+            approximate,
             input: self.plan,
         })))
     }

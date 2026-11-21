@@ -39,12 +39,43 @@ use datafusion_expr::{
         WindowFunction,
     },
 };
+use datafusion_expr::utils::{
+    ORACLE_VECTOR_DIMENSION_COUNT, ORACLE_VECTOR_ELEMENT_FORMAT,
+    ORACLE_VECTOR_KEYWORD_METADATA_KEY, ORACLE_VECTOR_METRIC, ORACLE_VECTOR_STORAGE,
+};
 use sqlparser::ast::{
     AstBox as SQLBox, CastKind, DuplicateTreatment, Expr as SQLExpr,
     Function as SQLFunction, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArgumentList, FunctionArguments, ObjectName, OrderByExpr, Spanned, Value,
-    WindowSpec, WindowType,
+    FunctionArgumentList, FunctionArguments, ObjectName, OracleVectorKeyword,
+    OrderByExpr, Spanned, Value, VectorUnconstrainedPosition, WindowSpec, WindowType,
 };
+use std::collections::BTreeMap;
+
+/// The argument an Oracle vector function's keyword is: the keyword as a
+/// `Utf8` literal marked with the position it fills
+/// ([`ORACLE_VECTOR_KEYWORD_METADATA_KEY`]), which the function binding reads
+/// as the metric, element format or storage the SQL named, or as the `*` that
+/// leaves the dimension count or element format unconstrained.
+pub(crate) fn oracle_vector_keyword_literal(keyword: OracleVectorKeyword) -> Expr {
+    let position = match keyword {
+        OracleVectorKeyword::ElementFormat(_) => ORACLE_VECTOR_ELEMENT_FORMAT,
+        OracleVectorKeyword::Storage(_) => ORACLE_VECTOR_STORAGE,
+        OracleVectorKeyword::Metric(_) => ORACLE_VECTOR_METRIC,
+        OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::DimensionCount) => {
+            ORACLE_VECTOR_DIMENSION_COUNT
+        }
+        OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::ElementFormat) => {
+            ORACLE_VECTOR_ELEMENT_FORMAT
+        }
+    };
+    Expr::Literal(
+        ScalarValue::Utf8(Some(keyword.to_string())),
+        Some(FieldMetadata::new(BTreeMap::from([(
+            ORACLE_VECTOR_KEYWORD_METADATA_KEY.to_string(),
+            position.to_string(),
+        )]))),
+    )
+}
 
 /// The value a `VARIADIC value` argument labels, or the argument itself.
 fn labelled_value(argument: &Expr) -> &Expr {
@@ -225,21 +256,17 @@ impl<'a> FunctionArgs<'a> {
                         "Calling {name}: SEPARATOR not supported in function arguments: {sep}"
                     );
                 }
-                FunctionArgumentClause::JsonNullClause(_) => {
-                    // JSON NULL clause is accepted but ignored for now
-                    // SQL:2016 T8xx JSON support
-                }
-                FunctionArgumentClause::JsonReturningClause(_) => {
-                    // JSON RETURNING clause is accepted but ignored for now
-                    // SQL:2016 T8xx JSON support
-                }
-                FunctionArgumentClause::JsonOnEmpty(_) => {
-                    // JSON ON EMPTY clause is accepted but ignored for now
-                    // SQL:2016 T8xx JSON support
-                }
-                FunctionArgumentClause::JsonOnError(_) => {
-                    // JSON ON ERROR clause is accepted but ignored for now
-                    // SQL:2016 T8xx JSON support
+                // The SQL/JSON forms consume their clauses where they are
+                // planned; an ordinary function takes none of them, and a
+                // clause nothing consumes would change nothing it says.
+                FunctionArgumentClause::JsonNullClause(_)
+                | FunctionArgumentClause::JsonReturningClause(_)
+                | FunctionArgumentClause::JsonOnEmpty(_)
+                | FunctionArgumentClause::JsonOnError(_) => {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        format!("function {name} does not take the clause {clause}"),
+                    ));
                 }
                 FunctionArgumentClause::JsonPassing(_) => {
                     return not_impl_err!(
@@ -1437,6 +1464,9 @@ impl SqlToRel<'_> {
                     options: Box::new(WildcardOptions::default()),
                 };
                 Ok((expr, None))
+            }
+            FunctionArg::Unnamed(FunctionArgExpr::OracleVectorKeyword(keyword)) => {
+                Ok((oracle_vector_keyword_literal(*keyword), None))
             }
             FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(object_name)) => {
                 let qualifier =

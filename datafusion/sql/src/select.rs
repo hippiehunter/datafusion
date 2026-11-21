@@ -438,6 +438,11 @@ impl SqlToRel<'_> {
         if select.top.is_some() {
             return not_impl_err!("TOP");
         }
+        // A hierarchical query block has no operator here: planned without
+        // its CONNECT BY it would return the rows of an ordinary query.
+        if select.connect_by.is_some() {
+            return not_impl_err!("Oracle hierarchical query (CONNECT BY)");
+        }
 
         // A relation read as a whole row under an outer join that can
         // null-extend it is planned with its row-presence column.
@@ -1931,6 +1936,7 @@ impl SqlToRel<'_> {
             && let Some(object_name) = parenthesized_relation_wildcard(expr)
         {
             let qualifier = self.object_name_to_table_reference(object_name.clone())?;
+            self.check_from_entry_reference(&qualifier, plan.schema(), planner_context)?;
             return Ok(SelectExpr::QualifiedWildcard(
                 qualifier,
                 WildcardOptions::default(),
@@ -1992,6 +1998,7 @@ impl SqlToRel<'_> {
                     }
                 };
                 let qualifier = self.object_name_to_table_reference(object_name)?;
+                self.check_from_entry_reference(&qualifier, plan.schema(), planner_context)?;
                 let planned_options =
                     self.plan_wildcard_options(plan, planner_context, options)?;
 

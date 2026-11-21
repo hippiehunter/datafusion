@@ -73,6 +73,7 @@ impl TreeNode for Expr {
             Expr::Column(_)
             // Treat OuterReferenceColumn as a leaf expression
             | Expr::OuterReferenceColumn(_, _)
+            | Expr::QuantifiedOperand(_)
             | Expr::ScalarVariable(_, _)
             | Expr::Literal(_, _)
             | Expr::Exists { .. }
@@ -110,10 +111,16 @@ impl TreeNode for Expr {
             Expr::AnyExpr(AnyExpr { expr, source, .. }) => match source {
                 QuantifiedSource::Array(arr) => (expr, arr).apply_ref_elements(f),
                 QuantifiedSource::Subquery(_) => expr.apply_elements(f),
+                QuantifiedSource::Comparisons(comparisons) => {
+                    (expr, comparisons).apply_ref_elements(f)
+                }
             },
             Expr::AllExpr(AllExpr { expr, source, .. }) => match source {
                 QuantifiedSource::Array(arr) => (expr, arr).apply_ref_elements(f),
                 QuantifiedSource::Subquery(_) => expr.apply_elements(f),
+                QuantifiedSource::Comparisons(comparisons) => {
+                    (expr, comparisons).apply_ref_elements(f)
+                }
             },
         }
     }
@@ -133,6 +140,7 @@ impl TreeNode for Expr {
             | Expr::Wildcard { .. }
             | Expr::Placeholder(Placeholder { .. })
             | Expr::OuterReferenceColumn(_, _)
+            | Expr::QuantifiedOperand(_)
             | Expr::Exists { .. }
             | Expr::ScalarSubquery(_)
             | Expr::ScalarVariable(_, _)
@@ -342,6 +350,15 @@ impl TreeNode for Expr {
                             ))
                         })
                     }
+                    QuantifiedSource::Comparisons(comparisons) => (expr, comparisons)
+                        .map_elements(f)?
+                        .update_data(|(new_expr, new_comparisons)| {
+                            Expr::AnyExpr(AnyExpr::new(
+                                new_expr,
+                                op,
+                                QuantifiedSource::Comparisons(new_comparisons),
+                            ))
+                        }),
                 }
             }
             Expr::AllExpr(AllExpr { expr, op, source }) => {
@@ -364,6 +381,15 @@ impl TreeNode for Expr {
                             ))
                         })
                     }
+                    QuantifiedSource::Comparisons(comparisons) => (expr, comparisons)
+                        .map_elements(f)?
+                        .update_data(|(new_expr, new_comparisons)| {
+                            Expr::AllExpr(AllExpr::new(
+                                new_expr,
+                                op,
+                                QuantifiedSource::Comparisons(new_comparisons),
+                            ))
+                        }),
                 }
             }
         })

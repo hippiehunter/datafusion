@@ -586,14 +586,52 @@ impl Unparser<'_> {
                 Ok(ast::Expr::value(ast::Value::Placeholder(p.id.to_string())))
             }
             Expr::OuterReferenceColumn(_, col) => self.col_to_sql(col),
+            Expr::QuantifiedOperand(_) => {
+                internal_err!("a quantified operand outside its quantified comparison")
+            }
             Expr::Unnest(unnest) => self.unnest_to_sql(unnest),
             Expr::AnyExpr(any_expr) => self.any_expr_to_sql(any_expr),
             Expr::AllExpr(all_expr) => self.all_expr_to_sql(all_expr),
         }
     }
 
+    /// An expression-list quantified comparison as Oracle writes it,
+    /// `left op ANY | ALL (e1, ...)`: each element is the right side of its
+    /// comparison with the operand's slot.
+    fn quantified_list_to_sql(
+        &self,
+        expr: &Expr,
+        op: &Operator,
+        quantifier: ast::ListQuantifier,
+        comparisons: &[Expr],
+    ) -> Result<ast::Expr> {
+        let list = comparisons
+            .iter()
+            .map(|comparison| match comparison {
+                Expr::BinaryExpr(BinaryExpr { right, .. }) => self.expr_to_sql_inner(right),
+                other => not_impl_err!(
+                    "Unsupported comparison in a quantified list: {other}"
+                ),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ast::Expr::QuantifiedList {
+            left: SQLBox::new(self.expr_to_sql_inner(expr)?),
+            compare_op: self.op_to_ast_binary_op(op)?,
+            quantifier,
+            list,
+        })
+    }
+
     fn any_expr_to_sql(&self, any_expr: &AnyExpr) -> Result<ast::Expr> {
         let AnyExpr { expr, op, source } = any_expr;
+        if let QuantifiedSource::Comparisons(comparisons) = source {
+            return self.quantified_list_to_sql(
+                expr,
+                op,
+                ast::ListQuantifier::Any,
+                comparisons,
+            );
+        }
         let left = SQLBox::new(self.expr_to_sql_inner(expr)?);
         let compare_op = self.op_to_ast_binary_op(op)?;
 
@@ -607,6 +645,9 @@ impl Unparser<'_> {
                 }
             }
             QuantifiedSource::Array(arr) => SQLBox::new(self.expr_to_sql_inner(arr)?),
+            QuantifiedSource::Comparisons(_) => {
+                return internal_err!("a quantified list is printed as a list");
+            }
         };
 
         Ok(ast::Expr::AnyOp {
@@ -619,6 +660,14 @@ impl Unparser<'_> {
 
     fn all_expr_to_sql(&self, all_expr: &AllExpr) -> Result<ast::Expr> {
         let AllExpr { expr, op, source } = all_expr;
+        if let QuantifiedSource::Comparisons(comparisons) = source {
+            return self.quantified_list_to_sql(
+                expr,
+                op,
+                ast::ListQuantifier::All,
+                comparisons,
+            );
+        }
         let left = SQLBox::new(self.expr_to_sql_inner(expr)?);
         let compare_op = self.op_to_ast_binary_op(op)?;
 
@@ -632,6 +681,9 @@ impl Unparser<'_> {
                 }
             }
             QuantifiedSource::Array(arr) => SQLBox::new(self.expr_to_sql_inner(arr)?),
+            QuantifiedSource::Comparisons(_) => {
+                return internal_err!("a quantified list is printed as a list");
+            }
         };
 
         Ok(ast::Expr::AllOp {

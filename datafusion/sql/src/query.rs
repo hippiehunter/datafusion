@@ -68,6 +68,8 @@ struct LimitInfo<'a> {
     with_ties: bool,
     /// If true, the limit value represents a percentage of total rows
     is_percent: bool,
+    /// `FETCH APPROX[IMATE]` ([`datafusion_expr::Limit::approximate`]).
+    approximate: bool,
     /// `FETCH FIRST ROW ONLY` names no row count, which the standard defines
     /// as one row.
     implicit_single_row: bool,
@@ -196,7 +198,7 @@ impl SqlToRel<'_> {
         fetch: Option<&'a Fetch>,
     ) -> Result<LimitInfo<'a>> {
         let Some(fetch) = fetch else {
-            return self.limit_info_from_clause(limit_clause, false, false);
+            return self.limit_info_from_clause(limit_clause, false, false, false);
         };
 
         // Extract the fetch quantity (number of rows to return) and with_ties flag
@@ -204,6 +206,7 @@ impl SqlToRel<'_> {
         let fetch_quantity = fetch.quantity.as_ref();
         let with_ties = fetch.with_ties;
         let is_percent = fetch.percent;
+        let approximate = fetch.approximate;
 
         // Handle combination with existing LIMIT clause
         let limit_clause = match limit_clause {
@@ -261,6 +264,7 @@ impl SqlToRel<'_> {
             limit_by,
             with_ties,
             is_percent,
+            approximate,
             implicit_single_row: fetch_quantity.is_none(),
         })
     }
@@ -270,6 +274,7 @@ impl SqlToRel<'_> {
         limit_clause: Option<&'a LimitClause>,
         with_ties: bool,
         is_percent: bool,
+        approximate: bool,
     ) -> Result<LimitInfo<'a>> {
         let (limit, offset, limit_by) = match limit_clause {
             None => (None, None, &[][..]),
@@ -292,6 +297,7 @@ impl SqlToRel<'_> {
             limit_by,
             with_ties,
             is_percent,
+            approximate,
             implicit_single_row: false,
         })
     }
@@ -313,6 +319,7 @@ impl SqlToRel<'_> {
             limit_by,
             with_ties,
             is_percent,
+            approximate,
             implicit_single_row,
         } = limit_info;
 
@@ -378,7 +385,7 @@ impl SqlToRel<'_> {
         }
 
         LogicalPlanBuilder::from(input)
-            .limit_by_expr_with_ties(skip, fetch, with_ties)?
+            .row_limit(skip, fetch, with_ties, approximate)?
             .build()
     }
 

@@ -318,6 +318,9 @@ pub struct PlannerContext {
     /// Original base sources for the range variables in this query scope.
     /// None marks an explicitly anonymous source that shadows an outer name.
     whole_row_sources: HashMap<TableReference, Option<TableReference>>,
+    /// The range variables of base relations that their FROM item names by
+    /// an alias, which hides the relation's own name.
+    aliased_relations: HashSet<TableReference>,
     /// The function relations that return a scalar, by the SELECT whose
     /// FROM clause wrote them.
     scalar_function_relations: ScalarFunctionRelations,
@@ -402,6 +405,7 @@ impl PlannerContext {
             ctes: HashMap::new(),
             null_extended_whole_rows: HashSet::new(),
             whole_row_sources: HashMap::new(),
+            aliased_relations: HashSet::new(),
             scalar_function_relations: ScalarFunctionRelations::default(),
             outer_query_schema_stack: Vec::new(),
             outer_from_schema: None,
@@ -557,6 +561,31 @@ impl PlannerContext {
         self.whole_row_sources
             .get(relation)
             .and_then(Option::as_ref)
+    }
+
+    /// Record whether the FROM item whose range variable is `relation`, a
+    /// base relation, names it by an alias the FROM clause wrote.
+    pub(super) fn set_relation_alias(&mut self, relation: TableReference, aliased: bool) {
+        if aliased {
+            self.aliased_relations.insert(relation);
+        } else {
+            self.aliased_relations.remove(&relation);
+        }
+    }
+
+    /// Whether `relation`, a range variable in scope, is a relation's own
+    /// name rather than an alias, a CTE's name or a derived table's: only
+    /// such a range variable answers to a schema-qualified reference
+    /// (`schema.table.column`), as in PostgreSQL. A range variable this
+    /// context recorded nothing about is taken as a relation's name.
+    pub(crate) fn names_relation_by_its_name(&self, relation: &TableReference) -> bool {
+        !self.aliased_relations.contains(relation)
+            && !matches!(self.whole_row_sources.get(relation), Some(None))
+    }
+
+    /// Whether the FROM clause wrote `relation` as an alias of a base relation.
+    pub(crate) fn is_relation_alias(&self, relation: &TableReference) -> bool {
+        self.aliased_relations.contains(relation)
     }
 
     /// Update the PlannerContext with provided prepare_param_data_types

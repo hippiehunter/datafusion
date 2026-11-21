@@ -59,10 +59,16 @@ impl OptimizerRule for PushDownLimit {
         // A WITH TIES limit keeps the peers of its last row in the ordering
         // beneath it, so it returns more rows than its fetch: no fetch bound
         // can be pushed below it, and it does not merge with a limit above.
-        if limit.with_ties {
+        // An approximate limit is the row-limiting clause a vector index may
+        // answer: it stays the node above the ordering it limits, neither
+        // folded into a Sort's fetch nor merged with another limit.
+        if limit.with_ties || limit.approximate {
             return Ok(Transformed::no(LogicalPlan::Limit(limit)));
         }
-        if matches!(limit.input.as_ref(), LogicalPlan::Limit(child) if child.with_ties) {
+        if matches!(
+            limit.input.as_ref(),
+            LogicalPlan::Limit(child) if child.with_ties || child.approximate
+        ) {
             return Ok(Transformed::no(LogicalPlan::Limit(limit)));
         }
 
@@ -88,6 +94,7 @@ impl OptimizerRule for PushDownLimit {
                 skip: Some(Box::new(limit_literal(skip))),
                 fetch: fetch.map(|f| Box::new(limit_literal(f))),
                 with_ties: false,
+                approximate: false,
                 input: Arc::clone(&child.input),
             });
 
@@ -178,6 +185,7 @@ impl OptimizerRule for PushDownLimit {
                             skip: None,
                             fetch: Some(Box::new(limit_literal(rows_needed))),
                             with_ties: false,
+                            approximate: false,
                             input: Arc::new(child.clone()),
                         })
                     })
@@ -220,6 +228,7 @@ fn make_limit(skip: usize, fetch: usize, input: Arc<LogicalPlan>) -> LogicalPlan
         skip: Some(Box::new(limit_literal(skip))),
         fetch: Some(Box::new(limit_literal(fetch))),
         with_ties: false,
+        approximate: false,
         input,
     })
 }
@@ -1199,6 +1208,48 @@ mod test {
         Limit: skip=1, fetch=2, with_ties=true
           Sort: test.a ASC NULLS LAST
             TableScan: test
+        "
+        )
+    }
+
+    /// `FETCH APPROX FIRST n` stays the node above the ordering it limits,
+    /// where a vector index may answer it: it is not folded into the Sort.
+    #[test]
+    fn approximate_limit_is_not_pushed_into_sort() -> Result<()> {
+        let scan = test_table_scan()?;
+
+        let plan = LogicalPlanBuilder::from(scan)
+            .sort_by(vec![col("a")])?
+            .row_limit(None, Some(lit(10i64)), false, true)?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Limit: skip=0, fetch=10, approximate=true
+          Sort: test.a ASC NULLS LAST
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn a_limit_above_an_approximate_limit_keeps_both() -> Result<()> {
+        let scan = test_table_scan()?;
+
+        let plan = LogicalPlanBuilder::from(scan)
+            .sort_by(vec![col("a")])?
+            .row_limit(None, Some(lit(5i64)), false, true)?
+            .limit(0, Some(10))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Limit: skip=0, fetch=10
+          Limit: skip=0, fetch=5, approximate=true
+            Sort: test.a ASC NULLS LAST
+              TableScan: test
         "
         )
     }

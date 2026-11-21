@@ -95,6 +95,7 @@ impl OptimizerRule for ReplaceDistinctWithAggregate {
                         skip: None,
                         fetch: Some(Box::new(lit(1i64))),
                         with_ties: false,
+                        approximate: false,
                         input,
                     })));
                 }

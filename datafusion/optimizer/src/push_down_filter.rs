@@ -272,6 +272,7 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
         | Expr::ScalarSubquery(_)
         | Expr::AnyExpr(_)
         | Expr::AllExpr(_)
+        | Expr::QuantifiedOperand(_)
         | Expr::OuterReferenceColumn(_, _)
         | Expr::Unnest(_) => {
             is_evaluate = false;

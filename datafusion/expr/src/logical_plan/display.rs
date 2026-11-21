@@ -564,7 +564,12 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                     })
                 }
             },
-            LogicalPlan::Limit(Limit { skip, fetch, .. }) => {
+            LogicalPlan::Limit(Limit {
+                skip,
+                fetch,
+                approximate,
+                ..
+            }) => {
                 let mut object = serde_json::json!(
                     {
                         "Node Type": "Limit",
@@ -575,6 +580,9 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                 };
                 if let Some(f) = fetch {
                     object["Fetch"] = f.to_string().into()
+                };
+                if *approximate {
+                    object["Approximate"] = true.into()
                 };
                 object
             }

@@ -23,18 +23,19 @@ use sqlparser::ast::{
     AccessExpr, ArrayElemTypeDef, AstBox as SQLBox, BinaryOperator, CastFormat, CastKind,
     CeilFloorKind,
     DataType as SQLDataType, DateTimeField, Expr as SQLExpr,
-    ExprWithAlias as SQLExprWithAlias, JsonPathElem, QuantifiedPredicateKind,
-    StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
+    ExprWithAlias as SQLExprWithAlias, Ident, JsonPathElem, ListQuantifier,
+    ObjectName, OracleVectorKeyword, QuantifiedPredicateKind, StructField, Subscript,
+    TrimWhereField, TypedString, Value, ValueWithSpan, VectorDistanceOperator,
 };
 
 use datafusion_common::{
     DFSchema, Result, ScalarValue, internal_datafusion_err, internal_err, not_impl_err,
-    plan_datafusion_err, plan_err,
+    plan_datafusion_err, plan_err, sqlstate_datafusion_err,
 };
 
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr::{
-    AllExpr, AnyExpr, InList, QuantifiedSource, WildcardOptions,
+    AllExpr, AnyExpr, InList, Placeholder, QuantifiedSource, WildcardOptions,
 };
 use datafusion_expr::{
     BinaryExpr, Cast, Expr, ExprSchemable, GetFieldAccess, Like, Operator, lit,
@@ -58,6 +59,11 @@ mod unary_op;
 mod value;
 pub use value::sql_number_literal;
 mod window_frame;
+
+/// The function Oracle's distance operators `<->`, `<=>` and `<#>` call:
+/// `VECTOR_DISTANCE`, resolved through the context provider as an unqualified
+/// call of it is.
+pub(crate) const VECTOR_DISTANCE_FUNCTION: &str = "vector_distance";
 
 impl SqlToRel<'_> {
     pub(crate) fn sql_expr_to_logical_expr_with_alias(
@@ -295,11 +301,190 @@ impl SqlToRel<'_> {
         }
 
         let RawBinaryExpr { op, left, right } = binary_expr;
+        if let BinaryOperator::VectorDistance(operator) = op {
+            return self.vector_distance_operator(operator, left, right, schema);
+        }
         Ok(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(left),
             self.parse_sql_binary_op(&op)?,
             Box::new(right),
         )))
+    }
+
+    /// Oracle's `<->`, `<=>` and `<#>`: `VECTOR_DISTANCE(left, right, metric)`
+    /// with the operator's metric, the same call `VECTOR_DISTANCE` with that
+    /// metric keyword plans as. Its arguments go through the registered
+    /// expression planners' `plan_function_arguments` as the call's do,
+    /// which convert a text or parameter operand to the vector the function
+    /// takes.
+    fn vector_distance_operator(
+        &self,
+        operator: VectorDistanceOperator,
+        left: Expr,
+        right: Expr,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        let Some(vector_distance) =
+            self.context_provider.get_function_meta(VECTOR_DISTANCE_FUNCTION)
+        else {
+            return plan_err!(
+                "the operator {operator} needs the function {VECTOR_DISTANCE_FUNCTION}"
+            );
+        };
+        let mut args = vec![
+            left,
+            right,
+            function::oracle_vector_keyword_literal(OracleVectorKeyword::Metric(
+                operator.metric(),
+            )),
+        ];
+        let call_name = ObjectName::from(vec![Ident::new(VECTOR_DISTANCE_FUNCTION)]);
+        for planner in self.context_provider.get_expr_planners() {
+            match planner.plan_function_arguments(
+                &vector_distance,
+                &call_name,
+                None,
+                args,
+                schema,
+            )? {
+                PlannerResult::Planned(expr) => return Ok(expr),
+                PlannerResult::Original(original) => args = original,
+            }
+        }
+        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+            vector_distance,
+            args,
+        )))
+    }
+
+    /// `left op ANY (array)`: through the registered expression planners'
+    /// `plan_any`, then the quantified comparison over the array's elements.
+    fn plan_any_over_array(
+        &self,
+        compare_op: &BinaryOperator,
+        op: Operator,
+        left: Expr,
+        right: Expr,
+    ) -> Result<Expr> {
+        if self.context_provider.plans_definitions_as_written() {
+            return Ok(Expr::AnyExpr(AnyExpr::new(
+                Box::new(left),
+                op,
+                QuantifiedSource::Array(Box::new(right)),
+            )));
+        }
+        let mut any_expr = RawBinaryExpr {
+            op: compare_op.clone(),
+            left,
+            right,
+        };
+        for planner in self.context_provider.get_expr_planners() {
+            match planner.plan_any(any_expr)? {
+                PlannerResult::Planned(expr) => return Ok(expr),
+                PlannerResult::Original(expr) => any_expr = expr,
+            }
+        }
+        Ok(Expr::AnyExpr(AnyExpr::new(
+            Box::new(any_expr.left),
+            op,
+            QuantifiedSource::Array(Box::new(any_expr.right)),
+        )))
+    }
+
+    /// Oracle's quantified comparison with an expression list,
+    /// `left op ANY | SOME | ALL (e1, ..., en)`: an [`AnyExpr`] or [`AllExpr`]
+    /// whose operand is `left`, evaluated once, and whose source is
+    /// [`QuantifiedSource::Comparisons`]. Each comparison is `left op ei`
+    /// planned exactly as that comparison written alone is, through the
+    /// registered expression planners, with [`Expr::QuantifiedOperand`] (the
+    /// operand's field) in place of `left`: each element is typed against
+    /// the operand by the comparison's own rules (`varchar_column > ANY (1, 2)`
+    /// compares as `varchar_column > 1` does), whatever the list's other
+    /// elements are. The list is a list however many elements it has
+    /// (`3 = ANY (1 + 2)`); an element is a value, a scalar subquery, a bind
+    /// or, for a row operand, a row. A row operand takes only `=` and `<>`
+    /// (ORA-01796). An untyped bind as the operand takes the type of the
+    /// first typed element.
+    fn sql_quantified_list_to_expr(
+        &self,
+        left: &SQLExpr,
+        compare_op: &BinaryOperator,
+        quantifier: ListQuantifier,
+        list: &[SQLExpr],
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let op = match compare_op {
+            BinaryOperator::Eq => Operator::Eq,
+            BinaryOperator::NotEq => Operator::NotEq,
+            BinaryOperator::Lt => Operator::Lt,
+            BinaryOperator::LtEq => Operator::LtEq,
+            BinaryOperator::Gt => Operator::Gt,
+            BinaryOperator::GtEq => Operator::GtEq,
+            other => {
+                return plan_err!(
+                    "the operator {other} does not compare with ANY, SOME or ALL"
+                );
+            }
+        };
+        if matches!(left, SQLExpr::Tuple(_))
+            && !matches!(op, Operator::Eq | Operator::NotEq)
+        {
+            return Err(sqlstate_datafusion_err(
+                "42601",
+                "ORA-01796: this operator cannot be used with lists",
+            ));
+        }
+        let mut operand = self.sql_expr_to_logical_expr(left, schema, planner_context)?;
+        let elements = list
+            .iter()
+            .map(|element| self.sql_expr_to_logical_expr(element, schema, planner_context))
+            .collect::<Result<Vec<_>>>()?;
+        if elements.is_empty() {
+            return plan_err!("a quantified comparison list has no element");
+        }
+        let typed_operand = match &operand {
+            Expr::Placeholder(Placeholder { id, field: None }) => {
+                elements.iter().find_map(|element| {
+                    element
+                        .to_field(schema)
+                        .ok()
+                        .map(|(_, field)| field)
+                        .filter(|field| !field.data_type().is_null())
+                        .map(|field| {
+                            Expr::Placeholder(Placeholder::new_with_field(
+                                id.clone(),
+                                Some(field),
+                            ))
+                        })
+                })
+            }
+            _ => None,
+        };
+        if let Some(typed) = typed_operand {
+            operand = typed;
+        }
+        let (_, operand_field) = operand.to_field(schema)?;
+        let comparisons = elements
+            .into_iter()
+            .map(|element| {
+                self.build_logical_expr(
+                    compare_op.clone(),
+                    Expr::QuantifiedOperand(Arc::clone(&operand_field)),
+                    element,
+                    schema,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let source = QuantifiedSource::Comparisons(comparisons);
+        Ok(match quantifier {
+            ListQuantifier::All => {
+                Expr::AllExpr(AllExpr::new(Box::new(operand), op, source))
+            }
+            ListQuantifier::Any | ListQuantifier::Some => {
+                Expr::AnyExpr(AnyExpr::new(Box::new(operand), op, source))
+            }
+        })
     }
 
     /// `left IS [NOT] DISTINCT FROM right`, through the registered expression
@@ -1244,35 +1429,7 @@ impl SqlToRel<'_> {
                             schema,
                             planner_context,
                         )?;
-
-                        if self.context_provider.plans_definitions_as_written() {
-                            return Ok(Expr::AnyExpr(AnyExpr::new(
-                                Box::new(left_expr),
-                                op,
-                                QuantifiedSource::Array(Box::new(right_expr)),
-                            )));
-                        }
-
-                        // Try ExprPlanners first (e.g., for column-typed arrays)
-                        let mut any_expr = RawBinaryExpr {
-                            op: compare_op.clone(),
-                            left: left_expr,
-                            right: right_expr,
-                        };
-                        for planner in self.context_provider.get_expr_planners() {
-                            match planner.plan_any(any_expr)? {
-                                PlannerResult::Planned(expr) => return Ok(expr),
-                                PlannerResult::Original(expr) => {
-                                    any_expr = expr;
-                                }
-                            }
-                        }
-
-                        Ok(Expr::AnyExpr(AnyExpr::new(
-                            Box::new(any_expr.left),
-                            op,
-                            QuantifiedSource::Array(Box::new(any_expr.right)),
-                        )))
+                        self.plan_any_over_array(compare_op, op, left_expr, right_expr)
                     }
                 }
             }
@@ -1311,6 +1468,28 @@ impl SqlToRel<'_> {
                     }
                 }
             }
+            SQLExpr::QuantifiedList {
+                left,
+                compare_op,
+                quantifier,
+                list,
+            } => self.sql_quantified_list_to_expr(
+                left.as_ref(),
+                compare_op,
+                *quantifier,
+                list,
+                schema,
+                planner_context,
+            ),
+            // Oracle's hierarchical operators and pseudocolumns belong to a
+            // query block with a CONNECT BY clause; anywhere else Oracle
+            // refuses them, in every clause and at every nesting.
+            SQLExpr::Prior(_)
+            | SQLExpr::ConnectByRoot { .. }
+            | SQLExpr::HierarchicalPseudoColumn { .. } => Err(sqlstate_datafusion_err(
+                "42601",
+                "ORA-01788: CONNECT BY clause required in this query block",
+            )),
             #[expect(deprecated)]
             SQLExpr::Wildcard(_token) => Ok(Expr::Wildcard {
                 qualifier: None,

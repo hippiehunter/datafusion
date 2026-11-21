@@ -1935,6 +1935,7 @@ impl LogicalPlan {
                 skip,
                 fetch,
                 with_ties,
+                approximate,
                 ..
             }) => {
                 let old_expr_len = skip.iter().chain(fetch.iter()).count();
@@ -1953,6 +1954,7 @@ impl LogicalPlan {
                     skip: new_skip.map(Box::new),
                     fetch: new_fetch.map(Box::new),
                     with_ties: *with_ties,
+                    approximate: *approximate,
                     input: Arc::new(input),
                 }))
             }
@@ -3177,14 +3179,14 @@ impl LogicalPlan {
                                 .as_ref()
                                 .map_or_else(|| "None".to_string(), |x| x.to_string()),
                         };
+                        write!(f, "Limit: skip={skip_str}, fetch={fetch_str}")?;
                         if limit.with_ties {
-                            write!(
-                                f,
-                                "Limit: skip={skip_str}, fetch={fetch_str}, with_ties=true"
-                            )
-                        } else {
-                            write!(f, "Limit: skip={skip_str}, fetch={fetch_str}")
+                            write!(f, ", with_ties=true")?;
                         }
+                        if limit.approximate {
+                            write!(f, ", approximate=true")?;
+                        }
+                        Ok(())
                     }
                     LogicalPlan::Subquery(Subquery { .. }) => {
                         write!(f, "Subquery:")
@@ -4664,6 +4666,11 @@ pub struct Limit {
     /// Whether to include tied rows (rows with the same ORDER BY values as the last row)
     /// This is used for FETCH FIRST ... ROWS WITH TIES
     pub with_ties: bool,
+    /// Oracle's `FETCH APPROX[IMATE] FIRST n ROWS`: the rows kept may be the
+    /// first `n` of an approximate ordering of the input, such as the one a
+    /// vector index over the ordering's distance produces. Producing the
+    /// first rows of the exact ordering is always a correct answer.
+    pub approximate: bool,
     /// The logical plan
     pub input: Arc<LogicalPlan>,
 }
@@ -6594,6 +6601,7 @@ mod tests {
                 skip: None,
                 fetch: None,
                 with_ties: false,
+                approximate: false,
                 input: Arc::clone(&input),
             }),
             LogicalPlan::Limit(Limit {
@@ -6603,6 +6611,7 @@ mod tests {
                     None,
                 ))),
                 with_ties: false,
+                approximate: false,
                 input: Arc::clone(&input),
             }),
             LogicalPlan::Limit(Limit {
@@ -6612,6 +6621,7 @@ mod tests {
                 ))),
                 fetch: None,
                 with_ties: false,
+                approximate: false,
                 input: Arc::clone(&input),
             }),
             LogicalPlan::Limit(Limit {
@@ -6624,6 +6634,7 @@ mod tests {
                     None,
                 ))),
                 with_ties: false,
+                approximate: false,
                 input,
             }),
         ];

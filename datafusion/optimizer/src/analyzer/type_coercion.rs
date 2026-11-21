@@ -318,6 +318,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             fetch: new_fetch.map(Box::new),
             skip: new_skip.map(Box::new),
             with_ties: limit.with_ties,
+            approximate: limit.approximate,
         }))
     }
 
@@ -675,8 +676,10 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         )?),
                     ))))
                 }
-                QuantifiedSource::Array(_) => {
-                    // Array sources are handled by recursive traversal
+                // An array source, and each comparison of a list (already
+                // typed over the operand's slot), is coerced where the
+                // traversal reaches it.
+                QuantifiedSource::Array(_) | QuantifiedSource::Comparisons(_) => {
                     Ok(Transformed::no(Expr::AnyExpr(AnyExpr { expr, op, source })))
                 }
             },
@@ -710,8 +713,10 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         )?),
                     ))))
                 }
-                QuantifiedSource::Array(_) => {
-                    // Array sources are handled by recursive traversal
+                // An array source, and each comparison of a list (already
+                // typed over the operand's slot), is coerced where the
+                // traversal reaches it.
+                QuantifiedSource::Array(_) | QuantifiedSource::Comparisons(_) => {
                     Ok(Transformed::no(Expr::AllExpr(AllExpr { expr, op, source })))
                 }
             },
@@ -730,6 +735,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
+            | Expr::QuantifiedOperand(_)
             | Expr::OuterReferenceColumn(_, _) => Ok(Transformed::no(expr)),
         }
     }
