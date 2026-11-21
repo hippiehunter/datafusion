@@ -73,8 +73,8 @@ pub use display::human_readable::{
     human_readable_count, human_readable_duration, human_readable_size, units,
 };
 pub use error::{
-    DataFusionError, DataFusionSqlStateError, Result, SchemaError, SharedResult,
-    field_not_found, sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
+    DataFusionError, DataFusionSqlStateError, MissingFromEntryReference, Result,
+    SchemaError, SharedResult, field_not_found, sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
     unqualified_field_not_found,
 };
 pub use file_options::file_type::{

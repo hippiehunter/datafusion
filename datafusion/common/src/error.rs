@@ -67,6 +67,22 @@ pub struct DataFusionSqlStateError {
     pub detail: Option<String>,
     /// The suggestion a client shows beside the message (PostgreSQL's HINT).
     pub hint: Option<String>,
+    /// The reference this error refuses when it is PostgreSQL's
+    /// `errorMissingRTE`: a qualifier that no FROM item visible at the
+    /// reference answers to. Embedders name the condition by it (an Oracle
+    /// dialect reports such a reference as an invalid identifier).
+    pub missing_from_entry: Option<Box<MissingFromEntryReference>>,
+}
+
+/// A qualified reference (`qualifier.column`, or `qualifier.*` when `column`
+/// is `None`) whose qualifier no FROM item visible at the reference answers
+/// to, while the query has an entry it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingFromEntryReference {
+    /// The qualifier as the reference wrote it.
+    pub qualifier: TableReference,
+    /// The column the qualifier qualifies.
+    pub column: Option<String>,
 }
 
 impl Display for DataFusionSqlStateError {
@@ -88,6 +104,7 @@ pub fn sqlstate_datafusion_err(
         message: message.into(),
         detail: None,
         hint: None,
+        missing_from_entry: None,
     }))
 }
 
@@ -102,6 +119,7 @@ pub fn sqlstate_datafusion_err_with_hint(
         message: message.into(),
         detail: None,
         hint: Some(hint.into()),
+        missing_from_entry: None,
     }))
 }
 
@@ -116,6 +134,7 @@ pub fn sqlstate_datafusion_err_with_detail(
         message: message.into(),
         detail: Some(detail.into()),
         hint: None,
+        missing_from_entry: None,
     }))
 }
 

@@ -55,7 +55,8 @@ use std::collections::BTreeMap;
 /// `Utf8` literal marked with the position it fills
 /// ([`ORACLE_VECTOR_KEYWORD_METADATA_KEY`]), which the function binding reads
 /// as the metric, element format or storage the SQL named, or as the `*` that
-/// leaves the dimension count or element format unconstrained.
+/// leaves the dimension count or element format unconstrained or the storage
+/// its default.
 pub(crate) fn oracle_vector_keyword_literal(keyword: OracleVectorKeyword) -> Expr {
     let position = match keyword {
         OracleVectorKeyword::ElementFormat(_) => ORACLE_VECTOR_ELEMENT_FORMAT,
@@ -66,6 +67,9 @@ pub(crate) fn oracle_vector_keyword_literal(keyword: OracleVectorKeyword) -> Exp
         }
         OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::ElementFormat) => {
             ORACLE_VECTOR_ELEMENT_FORMAT
+        }
+        OracleVectorKeyword::Unconstrained(VectorUnconstrainedPosition::Storage) => {
+            ORACLE_VECTOR_STORAGE
         }
     };
     Expr::Literal(

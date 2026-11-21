@@ -17,11 +17,9 @@
 
 use arrow::datatypes::FieldRef;
 use datafusion_common::datatype::DataTypeExt;
-use datafusion_common::error::{
-    sqlstate_datafusion_err_with_detail, sqlstate_datafusion_err_with_hint,
-};
 use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, Span, TableReference, assert_or_internal_err,
+    Column, DFSchema, DataFusionError, DataFusionSqlStateError, MissingFromEntryReference,
+    Result, ScalarValue, Span, TableReference, assert_or_internal_err,
     exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{Case, Expr, expr::ScalarFunction};
@@ -307,10 +305,13 @@ impl SqlToRel<'_> {
     /// alias where the reference names a schema), or the relation the
     /// reference names under an alias that hides its name. `Ok` when a visible
     /// FROM item answers to `relation`, whose column is then the one missing,
-    /// and when the query has no such entry at all.
+    /// and when the query has no such entry at all. `column` is the column
+    /// the reference qualifies, `None` for `relation.*`; the error carries the
+    /// reference ([`MissingFromEntryReference`]).
     pub(crate) fn check_from_entry_reference(
         &self,
         relation: &TableReference,
+        column: Option<&str>,
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<()> {
@@ -356,30 +357,39 @@ impl SqlToRel<'_> {
                 {
                     continue;
                 }
-                let message = format!(
-                    "invalid reference to FROM-clause entry for table \"{}\"",
-                    relation.table()
-                );
+                let refused = |detail: Option<String>, hint: Option<String>| {
+                    DataFusionError::External(Box::new(DataFusionSqlStateError {
+                        sqlstate: "42P01".to_string(),
+                        message: format!(
+                            "invalid reference to FROM-clause entry for table \"{}\"",
+                            relation.table()
+                        ),
+                        detail,
+                        hint,
+                        missing_from_entry: Some(Box::new(MissingFromEntryReference {
+                            qualifier: relation.clone(),
+                            column: column.map(str::to_owned),
+                        })),
+                    }))
+                };
                 if reachable
                     && planner_context.is_relation_alias(&range_variable)
                     && range_variable.table() != relation.table()
                 {
-                    return Err(sqlstate_datafusion_err_with_hint(
-                        "42P01",
-                        message,
-                        format!(
+                    return Err(refused(
+                        None,
+                        Some(format!(
                             "Perhaps you meant to reference the table alias \"{}\".",
                             range_variable.table()
-                        ),
+                        )),
                     ));
                 }
-                return Err(sqlstate_datafusion_err_with_detail(
-                    "42P01",
-                    message,
-                    format!(
+                return Err(refused(
+                    Some(format!(
                         "There is an entry for table \"{}\", but it cannot be referenced from this part of the query.",
                         range_variable.table()
-                    ),
+                    )),
+                    None,
                 ));
             }
         }
@@ -523,6 +533,7 @@ impl SqlToRel<'_> {
                         if let Some(relation) = &relation {
                             self.check_from_entry_reference(
                                 relation,
+                                Some(column_name.as_str()),
                                 schema,
                                 planner_context,
                             )?;

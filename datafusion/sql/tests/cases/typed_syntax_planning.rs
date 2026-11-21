@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex};
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue, internal_err,
+    DFSchema, DataFusionError, DataFusionSqlStateError, MissingFromEntryReference, Result,
+    ScalarValue, TableReference, internal_err,
 };
 use datafusion_expr::expr::{AllExpr, AnyExpr, QuantifiedSource, ScalarFunction};
 use datafusion_expr::utils::{
@@ -515,6 +516,14 @@ fn to_vector_star_is_typed_by_position() {
     assert_eq!(
         oracle_vector_keyword(&second[2]),
         Some((ORACLE_VECTOR_ELEMENT_FORMAT, "FLOAT32"))
+    );
+    // `*` as the storage is the storage keyword of the default storage.
+    let sql = "SELECT TO_VECTOR(first_name, *, *, *) FROM person";
+    let list = select_list(&planned(oracle(sql), sql));
+    let args = &call(&list[0]).args;
+    assert_eq!(
+        oracle_vector_keyword(&args[3]),
+        Some((ORACLE_VECTOR_STORAGE, "*"))
     );
 }
 
@@ -1029,6 +1038,39 @@ fn an_alias_hides_its_relations_name_from_a_qualified_reference() {
         refusal(&error).is_none_or(|refusal| refusal.message.starts_with("missing")),
         "{sql}: {error}"
     );
+}
+
+/// The refusal carries the reference it refuses, so an embedder names the
+/// condition by it rather than by its message (Oracle: ORA-00904).
+#[test]
+fn a_refused_qualified_reference_carries_the_reference() {
+    for (sql, qualifier, column) in [
+        (
+            "SELECT public.person.id FROM public.person e",
+            TableReference::partial("public", "person"),
+            Some("id"),
+        ),
+        (
+            "SELECT other.person.id FROM public.person",
+            TableReference::partial("other", "person"),
+            Some("id"),
+        ),
+        (
+            "SELECT public.person.* FROM public.person e",
+            TableReference::partial("public", "person"),
+            None,
+        ),
+    ] {
+        let refusal = refused(postgres(sql), sql);
+        assert_eq!(
+            refusal.missing_from_entry.as_deref(),
+            Some(&MissingFromEntryReference {
+                qualifier,
+                column: column.map(str::to_owned),
+            }),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
