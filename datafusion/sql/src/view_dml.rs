@@ -464,7 +464,8 @@ fn rewrite_assignment_target(
     let names: Vec<&mut ObjectName> = match &mut assignment.target {
         AssignmentTarget::ColumnName(name) => vec![name],
         AssignmentTarget::Tuple(names) => names.iter_mut().collect(),
-        AssignmentTarget::Indirection(_) => Vec::new(),
+        // `SET ROW = record` names no column; UPDATE planning refuses it.
+        AssignmentTarget::Indirection(_) | AssignmentTarget::Row(_) => Vec::new(),
     };
     for name in names {
         let Some(written) = name.0.last().and_then(ObjectNamePart::as_ident).cloned()

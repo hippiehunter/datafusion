@@ -109,6 +109,15 @@ use sqlparser::ast::{
 /// subscript or field path below the column it assigns.
 type ColumnValueSources<'a> = Vec<Vec<(usize, &'a [AccessExpr])>>;
 
+/// The parser takes `SET ROW = record` only in an UPDATE a PL/SQL unit
+/// embeds, whose lowering plans it as one assignment per field of the
+/// record; reaching SQL planning means that lowering did not.
+fn set_row_outside_plsql<T>() -> Result<T> {
+    plan_err!(
+        "PL/SQL record DML outside a PL/SQL unit: UPDATE ... SET ROW = record reached SQL planning unlowered"
+    )
+}
+
 fn object_name_value(name: &ObjectName) -> Result<String> {
     name.0
         .iter()
@@ -3586,6 +3595,7 @@ impl SqlToRel<'_> {
             AssignmentTarget::Indirection(target) => {
                 MergeAssignmentTarget::Indirection(target.to_string())
             }
+            AssignmentTarget::Row(_) => return set_row_outside_plsql(),
         })
     }
 
@@ -4340,6 +4350,7 @@ impl SqlToRel<'_> {
         // Process each assignment
         for assign in assignments {
             match &assign.target {
+                AssignmentTarget::Row(_) => return set_row_outside_plsql(),
                 AssignmentTarget::Indirection(target) => {
                     let (col_name, mut path) = split_column_target(&target.column)?;
                     table_schema.field_with_unqualified_name(&col_name)?;
@@ -5929,6 +5940,7 @@ impl SqlToRel<'_> {
                 > = HashMap::new();
                 for assignment in &do_update.assignments {
                     let targets = match &assignment.target {
+                        AssignmentTarget::Row(_) => return set_row_outside_plsql(),
                         AssignmentTarget::Indirection(target) => {
                             let (column, mut path) = split_column_target(&target.column)?;
                             path.extend(target.indirection.iter().cloned());

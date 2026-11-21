@@ -147,6 +147,12 @@ impl SqlToRel<'_> {
                 };
                 self.select_to_plan_ref(&select, None, planner_context)
             }
+            // The parser takes `VALUES record` only in an INSERT a PL/SQL unit
+            // embeds, whose lowering plans it as the record's fields; reaching
+            // SQL planning means that lowering did not.
+            SetExpr::RecordValues(_) => plan_err!(
+                "PL/SQL record DML outside a PL/SQL unit: INSERT ... VALUES record reached SQL planning unlowered"
+            ),
             _ => not_impl_err!("Query {set_expr} not implemented yet"),
         }
     }
