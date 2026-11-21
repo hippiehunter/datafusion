@@ -28,11 +28,13 @@ use datafusion_common::{
     Constraints, DFSchema, Result, ScalarValue, not_impl_err, plan_err,
     sqlstate_datafusion_err,
 };
-use datafusion_expr::expr::Sort;
+use arrow::datatypes::DataType;
+use datafusion_expr::expr::{Sort, WindowFunction, WindowFunctionParams};
 
 use datafusion_expr::{
     CreateMemoryTable, CreateMemoryTableSpec, DdlStatement, Distinct, Expr, LogicalPlan,
-    LogicalPlanBuilder,
+    LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowFunctionDefinition, cast, lit,
 };
 use sqlparser::ast::{
     Expr as SQLExpr, Fetch, Ident, LimitClause, LimitValue, OrderBy, OrderByExpr,
@@ -69,6 +71,18 @@ struct LimitInfo<'a> {
     /// `FETCH FIRST ROW ONLY` names no row count, which the standard defines
     /// as one row.
     implicit_single_row: bool,
+}
+
+/// The sort expressions of the Sort that orders `plan`'s rows, with how many
+/// projections lie above it (a sort key the select list does not output is
+/// projected away above the sort). `None` when no Sort orders them.
+fn sorted_beneath_projections(plan: &LogicalPlan) -> Option<(usize, Vec<Sort>)> {
+    match plan {
+        LogicalPlan::Sort(sort) if sort.fetch.is_none() => Some((0, sort.expr.clone())),
+        LogicalPlan::Projection(projection) => sorted_beneath_projections(&projection.input)
+            .map(|(depth, order_by)| (depth + 1, order_by)),
+        _ => None,
+    }
 }
 
 impl SqlToRel<'_> {
@@ -298,7 +312,7 @@ impl SqlToRel<'_> {
             offset,
             limit_by,
             with_ties,
-            is_percent: _is_percent,
+            is_percent,
             implicit_single_row,
         } = limit_info;
 
@@ -343,10 +357,12 @@ impl SqlToRel<'_> {
             ));
         }
 
-        // For FETCH PERCENT: Currently we accept the syntax but treat it as a simple limit
-        // The percentage value will be used directly as the limit count (not semantically correct,
-        // but allows the query to plan for conformance testing)
-        // Percentage row-count evaluation is not implemented by this planner.
+        if is_percent {
+            let Some(percent) = fetch else {
+                return plan_err!("FETCH FIRST ... PERCENT names no percentage");
+            };
+            return self.percent_limit(input, skip, percent, with_ties);
+        }
 
         let limit_by_exprs = limit_by
             .iter()
@@ -364,6 +380,124 @@ impl SqlToRel<'_> {
         LogicalPlanBuilder::from(input)
             .limit_by_expr_with_ties(skip, fetch, with_ties)?
             .build()
+    }
+
+    /// `[OFFSET o ROWS] FETCH FIRST p PERCENT ROWS { ONLY | WITH TIES }`, as
+    /// Oracle defines its row-limiting clause, over analytic functions of the
+    /// ordered result: a row is kept when its `ROW_NUMBER()` exceeds `o` and
+    /// its `ROW_NUMBER()` (its `RANK()` with ties) is at most
+    /// `o + CEIL(p * COUNT(*) / 100)`. The percentage is of every row, before
+    /// the offset; a negative or NULL percentage keeps no row. Written without
+    /// `CEIL`: `n <= o + CEIL(x)` holds for a whole `n` exactly when
+    /// `(n - o - 1) * 100 < p * COUNT(*)`.
+    ///
+    /// One pass over `input`: a Window over the sorted rows computes the three
+    /// analytic values, a Filter keeps the rows, and a Sort on the row number
+    /// restores the order before the projections above the sort, which drop
+    /// the analytic columns.
+    fn percent_limit(
+        &self,
+        input: LogicalPlan,
+        skip: Option<Expr>,
+        percent: Expr,
+        with_ties: bool,
+    ) -> Result<LogicalPlan> {
+        const COUNT: &str = "__fetch_percent_count";
+        const ROW_NUMBER: &str = "__fetch_percent_row_number";
+        const RANK: &str = "__fetch_percent_rank";
+
+        let (depth, order_by) = sorted_beneath_projections(&input).unwrap_or((0, Vec::new()));
+        let mut projections = Vec::with_capacity(depth);
+        let mut sorted = input;
+        for _ in 0..depth {
+            let LogicalPlan::Projection(projection) = sorted else {
+                return plan_err!("FETCH PERCENT lost the projection above its sort");
+            };
+            sorted = Arc::unwrap_or_clone(Arc::clone(&projection.input));
+            projections.push(projection);
+        }
+        let columns = sorted
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect::<Vec<_>>();
+
+        let window_function = |name: &str| {
+            self.context_provider
+                .get_window_meta(name)
+                .map(WindowFunctionDefinition::WindowUDF)
+                .ok_or_else(|| {
+                    datafusion_common::plan_datafusion_err!(
+                        "FETCH PERCENT needs the window function {name}"
+                    )
+                })
+        };
+        let analytic = |fun: WindowFunctionDefinition, args: Vec<Expr>, window_frame, name: &str| {
+            Expr::WindowFunction(Box::new(WindowFunction {
+                fun,
+                params: WindowFunctionParams {
+                    args,
+                    partition_by: Vec::new(),
+                    order_by: order_by.clone(),
+                    window_frame,
+                    filter: None,
+                    null_treatment: None,
+                    distinct: false,
+                    window_reference: None,
+                },
+            }))
+            .alias(name)
+        };
+        let ranking_frame = || WindowFrame::new((!order_by.is_empty()).then_some(false));
+        let count = self
+            .context_provider
+            .get_aggregate_meta("count")
+            .map(WindowFunctionDefinition::AggregateUDF)
+            .ok_or_else(|| {
+                datafusion_common::plan_datafusion_err!("FETCH PERCENT needs COUNT")
+            })?;
+        let mut analytics = vec![
+            analytic(
+                count,
+                vec![lit(1_i64)],
+                WindowFrame::new_bounds(
+                    WindowFrameUnits::Rows,
+                    WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                    WindowFrameBound::Following(ScalarValue::UInt64(None)),
+                ),
+                COUNT,
+            ),
+            analytic(window_function("row_number")?, Vec::new(), ranking_frame(), ROW_NUMBER),
+        ];
+        if with_ties {
+            analytics.push(analytic(window_function("rank")?, Vec::new(), ranking_frame(), RANK));
+        }
+
+        let float = |expr: Expr| cast(expr, DataType::Float64);
+        let column = |name: &str| Expr::Column(datafusion_common::Column::from_name(name));
+        let offset = skip.map_or_else(|| lit(0_f64), float);
+        let bound = if with_ties { RANK } else { ROW_NUMBER };
+        let after_offset = float(column(ROW_NUMBER)).gt(offset.clone());
+        let within_percent = ((float(column(bound)) - offset - lit(1_f64)) * lit(100_f64))
+            .lt(float(column(COUNT)) * float(percent));
+
+        let mut plan = LogicalPlanBuilder::from(sorted)
+            .window(analytics)?
+            .filter(after_offset.and(within_percent))?
+            .sort(vec![column(ROW_NUMBER).sort(true, false)])?
+            .build()?;
+        if projections.is_empty() {
+            plan = LogicalPlanBuilder::from(plan).project(columns)?.build()?;
+        }
+        for projection in projections.into_iter().rev() {
+            plan = LogicalPlan::Projection(Projection::try_new_with_schema(
+                projection.expr,
+                Arc::new(plan),
+                projection.schema,
+            )?);
+        }
+        Ok(plan)
     }
 
     /// Wrap the logical in a sort

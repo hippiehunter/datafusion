@@ -44,7 +44,7 @@
 //! | F865 | Dynamic offset row count | Not Tested |
 //! | F867 | FETCH FIRST WITH TIES option | Not Tested |
 
-use crate::assert_feature_supported;
+use crate::{assert_feature_supported, assert_parse_error};
 
 // ============================================================================
 // F850: Top-level ORDER BY in query expression
@@ -820,15 +820,36 @@ fn advanced_09_order_by_subquery_expression() {
     );
 }
 
-/// Advanced: FETCH with percent (if supported)
+/// Advanced: FETCH with percent is Oracle's row-limiting clause, which
+/// PostgreSQL does not have.
 #[test]
 fn advanced_10_fetch_first_percent() {
-    // Note: This is an extension; SQL standard FETCH uses row count only
-    assert_feature_supported!(
-        "SELECT a FROM t ORDER BY a FETCH FIRST 10 PERCENT ROWS ONLY",
-        "F857",
-        "FETCH FIRST with percent"
-    );
+    assert_parse_error!("SELECT a FROM t ORDER BY a FETCH FIRST 10 PERCENT ROWS ONLY");
+}
+
+/// Advanced: Oracle's `FETCH FIRST p PERCENT` is one pass over the query's
+/// rows: one scan, one Window over the sorted rows computing the count, the
+/// row number and (with ties) the rank, a Filter on them, and no subquery or
+/// Limit.
+#[test]
+fn advanced_10_oracle_fetch_first_percent_is_one_windowed_pass() {
+    for (sql, ranked) in [
+        ("SELECT a FROM t ORDER BY a OFFSET 2 ROWS FETCH FIRST 50 PERCENT ROWS ONLY", false),
+        ("SELECT a FROM t ORDER BY b FETCH FIRST 14.3 PERCENT ROWS WITH TIES", true),
+    ] {
+        let plan = crate::logical_plan_with_dialect_and_options(
+            sql,
+            &sqlparser::dialect::OracleDialect {},
+            datafusion_sql::planner::ParserOptions::default(),
+        )
+        .expect("FETCH PERCENT plans");
+        let text = plan.display_indent().to_string();
+        assert_eq!(text.matches("TableScan").count(), 1, "{text}");
+        assert_eq!(text.matches("WindowAggr").count(), 1, "{text}");
+        assert!(text.contains("Filter:"), "{text}");
+        assert_eq!(text.contains("__fetch_percent_rank"), ranked, "{text}");
+        assert!(!text.contains("Subquery") && !text.contains("Limit:"), "{text}");
+    }
 }
 
 // ============================================================================

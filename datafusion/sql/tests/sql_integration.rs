@@ -6808,18 +6808,10 @@ Limit: skip=Int32(10), fetch=Int32(5)
 }
 
 #[test]
-fn test_fetch_percent_not_supported() {
-    // FETCH PERCENT currently normalizes to FETCH N ROWS.
+fn test_fetch_percent_is_not_postgresql() {
+    // A percentage row limit is Oracle's; PostgreSQL refuses it at parse.
     let sql = "SELECT id FROM person FETCH FIRST 10 PERCENT ROWS ONLY";
-    let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-        plan,
-        @r#"
-Limit: skip=0, fetch=Int32(10)
-  Projection: person.id
-    TableScan: person
-"#
-    );
+    assert!(logical_plan(sql).is_err());
 }
 
 #[test]
