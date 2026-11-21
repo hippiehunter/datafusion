@@ -32,6 +32,7 @@ mod literal;
 mod negative;
 mod no_op;
 mod not;
+mod quantified_list;
 mod try_cast;
 mod unknown_column;
 
@@ -54,5 +55,8 @@ pub use literal::{Literal, lit};
 pub use negative::{NegativeExpr, negative};
 pub use no_op::NoOp;
 pub use not::{NotExpr, not};
+pub use quantified_list::{
+    QUANTIFIED_OPERAND_COLUMN, QuantifiedListExpr, QuantifiedOperandExpr,
+};
 pub use try_cast::{TryCastExpr, try_cast};
 pub use unknown_column::UnKnownColumn;

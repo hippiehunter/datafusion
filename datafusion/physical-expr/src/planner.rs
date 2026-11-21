@@ -15,24 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::ScalarFunctionExpr;
 use crate::{
     PhysicalExpr,
-    expressions::{self, Column, Literal, binary, like, similar_to},
+    expressions::{
+        self, Column, Literal, QUANTIFIED_OPERAND_COLUMN, QuantifiedListExpr,
+        QuantifiedOperandExpr, binary, like, similar_to,
+    },
 };
 
 use std::sync::LazyLock;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Field, Schema};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     DFSchema, Result, ScalarValue, ToDFSchema, exec_err, not_impl_err, plan_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::expr::{Alias, Cast, InList, Placeholder, ScalarFunction};
+use datafusion_expr::expr::{
+    Alias, AllExpr, AnyExpr, Cast, InList, Placeholder, QuantifiedSource, ScalarFunction,
+};
 use datafusion_expr::var_provider::VarType;
 use datafusion_expr::var_provider::is_system_variables;
 use datafusion_expr::{
@@ -398,10 +404,65 @@ pub fn create_physical_expr(
         Expr::Placeholder(Placeholder { id, .. }) => {
             exec_err!("Placeholder '{id}' was not provided a value for execution.")
         }
+        Expr::AnyExpr(AnyExpr {
+            expr,
+            op,
+            source: QuantifiedSource::Comparisons(comparisons),
+        }) => quantified_list(expr, *op, true, comparisons, input_dfschema, execution_props),
+        Expr::AllExpr(AllExpr {
+            expr,
+            op,
+            source: QuantifiedSource::Comparisons(comparisons),
+        }) => quantified_list(expr, *op, false, comparisons, input_dfschema, execution_props),
+        Expr::QuantifiedOperand(field) => match input_dfschema.fields().last() {
+            Some(last) if last.name().starts_with(QUANTIFIED_OPERAND_COLUMN) => {
+                Ok(Arc::new(QuantifiedOperandExpr::new(Arc::clone(field))))
+            }
+            _ => plan_err!(
+                "a quantified comparison operand is read outside the comparisons of its list"
+            ),
+        },
         other => {
             not_impl_err!("Physical plan does not support logical expression {other:?}")
         }
     }
+}
+
+/// Oracle's quantified comparison with an expression list
+/// ([`QuantifiedSource::Comparisons`]): the operand is planned over the input,
+/// the comparisons over the input with the operand appended as its last
+/// column, which [`Expr::QuantifiedOperand`] reads ([`QuantifiedListExpr`]).
+fn quantified_list(
+    operand: &Expr,
+    op: Operator,
+    any: bool,
+    comparisons: &[Expr],
+    input_dfschema: &DFSchema,
+    execution_props: &ExecutionProps,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    let operand = create_physical_expr(operand, input_dfschema, execution_props)?;
+    let depth = input_dfschema
+        .fields()
+        .iter()
+        .filter(|field| field.name().starts_with(QUANTIFIED_OPERAND_COLUMN))
+        .count();
+    let operand_column = DFSchema::from_unqualified_fields(
+        vec![Field::new(
+            format!("{QUANTIFIED_OPERAND_COLUMN}{depth}"),
+            operand.data_type(input_dfschema.as_arrow())?,
+            true,
+        )]
+        .into(),
+        HashMap::new(),
+    )?;
+    let bound = input_dfschema.join(&operand_column)?;
+    let comparisons = create_physical_exprs(comparisons, &bound, execution_props)?;
+    Ok(Arc::new(QuantifiedListExpr::try_new(
+        operand,
+        op,
+        any,
+        comparisons,
+    )?))
 }
 
 /// Create vector of Physical Expression from a vector of logical expression
