@@ -1198,10 +1198,12 @@ fn inline_constraints<'a>(
                         enforced: check_constraint.enforced,
                         no_inherit: check_constraint.no_inherit,
                         not_valid: check_constraint.not_valid,
+                        open_paren: check_constraint.open_paren.clone(),
+                        close_paren: check_constraint.close_paren.clone(),
                     }));
                 }
                 // Other options are not constraint related.
-                ast::ColumnOption::Default(_)
+                ast::ColumnOption::Default(..)
                 | ast::ColumnOption::Null
                 | ast::ColumnOption::NotNull
                 | ast::ColumnOption::DialectSpecific(_)
@@ -2002,11 +2004,7 @@ impl SqlToRel<'_> {
                     Self::naming_select_items(&query),
                     &columns,
                 )?;
-                let updatability = crate::view_analysis::analyze_updatable_view(
-                    self,
-                    &query,
-                    plan.schema(),
-                )?;
+                let updatability = crate::view_analysis::view_updatability(&plan)?;
 
                 Ok(LogicalPlan::Ddl(DdlStatement::CreateView(CreateView::new(
                     CreateViewSpec {

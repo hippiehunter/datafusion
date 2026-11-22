@@ -1641,12 +1641,24 @@ fn a_definition_keeps_its_with_list_as_written() {
     );
 }
 
-/// A view over one relation read through a column alias list writes and
-/// reads the base column each listed name stands for.
+/// A view over one relation writes and reads the base column each output
+/// name stands for, decided on the planned body; a derived table is no
+/// relation read directly.
 #[test]
-fn an_updatable_view_maps_a_column_alias_list_to_its_base_columns() {
+fn an_updatable_view_maps_its_outputs_to_base_columns() {
+    let derived = logical_plan(
+        "CREATE VIEW derived AS SELECT d.a FROM (SELECT j1_id AS a FROM j1) AS d",
+    )
+    .unwrap();
+    let LogicalPlan::Ddl(DdlStatement::CreateView(derived)) = derived else {
+        panic!("expected CreateView plan");
+    };
+    assert!(matches!(
+        derived.spec.updatability,
+        CreateViewUpdatability::NotUpdatable(_)
+    ));
     let plan =
-        logical_plan("CREATE VIEW renamed AS SELECT x.a FROM j1 AS x(a) WHERE x.a > 1")
+        logical_plan("CREATE VIEW renamed AS SELECT x.j1_id AS a FROM j1 AS x WHERE x.j1_id > 1")
             .unwrap();
     let LogicalPlan::Ddl(DdlStatement::CreateView(create)) = plan else {
         panic!("expected CreateView plan");

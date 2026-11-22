@@ -871,7 +871,7 @@ impl<'a> SqlToRel<'a> {
 
         for (name, options) in columns {
             if let Some(default_sql_expr) = options.iter().find_map(|o| match &o.option {
-                ColumnOption::Default(expr) => Some(expr),
+                ColumnOption::Default(expr, _) => Some(expr),
                 _ => None,
             }) {
                 let default_expr = self
