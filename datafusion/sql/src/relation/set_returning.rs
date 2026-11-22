@@ -28,7 +28,8 @@
 //! as `Project → Unnest → Project`. The functions of one `ROWS FROM` share
 //! that `Unnest`, which walks their lists in lockstep and pads the ones that
 //! end early with NULL. A function with no list expansion is a table source
-//! the provider plans itself.
+//! the provider plans itself. A multi-argument `unnest` is the `ROWS FROM` of
+//! one `unnest` per argument.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -81,6 +82,17 @@ impl SetReturningCall {
             args,
             column_defs: column_defs.to_vec(),
         })
+    }
+
+    /// Whether the call is PostgreSQL's multi-argument `unnest`, which a FROM
+    /// item reads as `ROWS FROM` of one-argument `unnest` calls, one per
+    /// argument: an unqualified `unnest` of more than one argument with no
+    /// column definition list.
+    fn expands_as_rows_from(&self, reference: &TableReference) -> bool {
+        reference.schema().is_none()
+            && reference.table() == "unnest"
+            && self.args.len() > 1
+            && self.column_defs.is_empty()
     }
 
     /// `UNNEST(array, ...)` spelled as the `unnest` call it is.
@@ -219,7 +231,13 @@ impl SqlToRel<'_> {
         argument_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(LogicalPlan, Option<TableAlias>)> {
-        let single_call = calls.len() == 1;
+        // A multi-argument `unnest` is several functions, however it is written.
+        let single_call = match calls.as_slice() {
+            [call] => !call.expands_as_rows_from(
+                &self.object_name_to_table_reference(call.name.clone())?,
+            ),
+            _ => false,
+        };
         // `AS t(a int, b text)` types the alias columns: that is the column
         // definition list of the one function the item calls.
         let typed_alias_columns: Vec<(Ident, SQLDataType)> = alias
@@ -257,7 +275,8 @@ impl SqlToRel<'_> {
         // type checks and output planning.
         let local_argument_schema = DFSchema::empty();
         for call in calls {
-            let reference = self.object_name_to_table_reference(call.name)?;
+            let reference = self.object_name_to_table_reference(call.name.clone())?;
+            let expands = call.expands_as_rows_from(&reference);
             let name = reference.table();
             // A schema-qualified call such as `m_fn.series(3)` must resolve
             // against that schema. Resolving the bare name alone only succeeds
@@ -297,45 +316,55 @@ impl SqlToRel<'_> {
                     column_definitions: column_definitions.clone(),
                 });
             }
-            match self.context_provider.plan_set_returning_function(
-                &resolved_name,
-                &args,
-                argument_schema,
-                Some(&column_definitions),
-            )? {
-                Some(SetReturningColumns::Lists(output)) => {
-                    for (column, list) in output {
-                        let (list, declared) = declared_result_name(list);
-                        declared_names.push(declared);
-                        columns.push((column, list));
+            // A multi-argument `unnest` is one `unnest` of each argument, each
+            // argument planned once above: every one-argument overload, a
+            // record-returning one included, composes in the shared `Unnest`.
+            let functions: Vec<Vec<Expr>> = if expands {
+                args.into_iter().map(|arg| vec![arg]).collect()
+            } else {
+                vec![args]
+            };
+            for args in functions {
+                match self.context_provider.plan_set_returning_function(
+                    &resolved_name,
+                    &args,
+                    argument_schema,
+                    Some(&column_definitions),
+                )? {
+                    Some(SetReturningColumns::Lists(output)) => {
+                        for (column, list) in output {
+                            let (list, declared) = declared_result_name(list);
+                            declared_names.push(declared);
+                            columns.push((column, list));
+                        }
                     }
-                }
-                Some(SetReturningColumns::Rows(rows)) => {
-                    record_columns.push(columns.len());
-                    declared_names.push(None);
-                    columns.push((name.to_owned(), rows));
-                }
-                None if name == "unnest" => {
-                    for arg in args {
-                        Self::check_unnest_arg(&arg, argument_schema)?;
+                    Some(SetReturningColumns::Rows(rows)) => {
+                        record_columns.push(columns.len());
                         declared_names.push(None);
-                        columns.push((name.to_string(), arg));
+                        columns.push((name.to_owned(), rows));
                     }
-                }
-                None if single_call => {
-                    return self.plan_table_source_relation(
-                        &resolved_name,
-                        name,
-                        args,
-                        &column_definitions,
-                        with_ordinality,
-                        alias,
-                    );
-                }
-                None => {
-                    return not_impl_err!(
-                        "ROWS FROM over {name}, which does not expand as lists"
-                    );
+                    None if name == "unnest" => {
+                        for arg in args {
+                            Self::check_unnest_arg(&arg, argument_schema)?;
+                            declared_names.push(None);
+                            columns.push((name.to_string(), arg));
+                        }
+                    }
+                    None if single_call => {
+                        return self.plan_table_source_relation(
+                            &resolved_name,
+                            name,
+                            args,
+                            &column_definitions,
+                            with_ordinality,
+                            alias,
+                        );
+                    }
+                    None => {
+                        return not_impl_err!(
+                            "ROWS FROM over {name}, which does not expand as lists"
+                        );
+                    }
                 }
             }
         }

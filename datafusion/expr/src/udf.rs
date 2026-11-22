@@ -379,12 +379,10 @@ pub struct ScalarFunctionArgs {
     /// execution settings, extension knobs). Do not use this to carry
     /// per-session state; use `session` instead.
     pub config_options: Arc<ConfigOptions>,
-    /// Ambient per-session context for session-bound scalar UDFs (advisory
-    /// locks, `current_user`, `now()`, `current_setting`, ...). `None` when
-    /// the function is being evaluated outside a user session (tests,
-    /// catalog bootstrap, const-folding on a planner that did not set
-    /// [`crate::execution_props::ExecutionProps::session`]). Session-bound
-    /// UDFs are expected to fail loudly when `session` is `None`.
+    /// The settings of the statement this evaluation belongs to, which a
+    /// function whose result depends on a setting reads as it runs. `None`
+    /// where no statement's settings apply, such as const-folding during
+    /// planning; a function that reads a setting fails loudly there.
     pub session: Option<Arc<dyn SessionProvider>>,
 }
 

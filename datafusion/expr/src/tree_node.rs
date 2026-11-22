@@ -42,7 +42,7 @@ impl TreeNode for Expr {
     /// This method collects all child expressions and applies `f` to each.
     fn apply_children<'n, F: FnMut(&'n Self) -> Result<TreeNodeRecursion>>(
         &'n self,
-        f: F,
+        mut f: F,
     ) -> Result<TreeNodeRecursion> {
         match self {
             Expr::Alias(Alias { expr, .. })
@@ -100,9 +100,12 @@ impl TreeNode for Expr {
                     partition_by,
                     order_by,
                     filter,
+                    window_frame,
                     ..
                 } = &window_fun.as_ref().params;
-                (args, partition_by, order_by, filter).apply_ref_elements(f)
+                (args, partition_by, order_by, filter)
+                    .apply_ref_elements(&mut f)?
+                    .visit_sibling(|| window_frame.apply_elements(f))
             }
 
             Expr::InList(InList { expr, list, .. }) => {
@@ -266,10 +269,15 @@ impl TreeNode for Expr {
                         },
                 } = *window_fun;
 
-                (args, partition_by, order_by, filter)
+                (args, partition_by, order_by, (filter, window_frame))
                     .map_elements(f)?
                     .map_data(
-                        |(new_args, new_partition_by, new_order_by, new_filter)| {
+                        |(
+                            new_args,
+                            new_partition_by,
+                            new_order_by,
+                            (new_filter, window_frame),
+                        )| {
                             Ok(Expr::from(WindowFunction {
                                 fun,
                                 params: WindowFunctionParams {

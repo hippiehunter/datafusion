@@ -184,12 +184,20 @@ impl ExprSchemable for Expr {
                     .collect::<Vec<_>>();
                 Ok(func.return_field(&new_fields)?.data_type().clone())
             }
+            Expr::AnyExpr(AnyExpr { expr, source, .. })
+            | Expr::AllExpr(AllExpr { expr, source, .. }) => {
+                if let QuantifiedSource::Comparisons(comparisons) = source {
+                    QuantifiedSource::check_operand_slots(
+                        comparisons,
+                        &expr.get_type(schema)?,
+                    )?;
+                }
+                Ok(DataType::Boolean)
+            }
             Expr::Not(_)
             | Expr::IsNull(_)
             | Expr::Exists { .. }
             | Expr::InSubquery(_)
-            | Expr::AnyExpr(_)
-            | Expr::AllExpr(_)
             | Expr::Between { .. }
             | Expr::InList { .. }
             | Expr::IsNotNull(_)
@@ -550,7 +558,14 @@ impl ExprSchemable for Expr {
                 Ok(Arc::new(Field::new(&schema_name, DataType::Boolean, false)))
             }
             // ANY/ALL return Boolean, nullable due to three-valued logic
-            Expr::AnyExpr(_) | Expr::AllExpr(_) => {
+            Expr::AnyExpr(AnyExpr { expr, source, .. })
+            | Expr::AllExpr(AllExpr { expr, source, .. }) => {
+                if let QuantifiedSource::Comparisons(comparisons) = source {
+                    QuantifiedSource::check_operand_slots(
+                        comparisons,
+                        &expr.get_type(schema)?,
+                    )?;
+                }
                 Ok(Arc::new(Field::new(&schema_name, DataType::Boolean, true)))
             }
             Expr::ScalarSubquery(subquery) => {

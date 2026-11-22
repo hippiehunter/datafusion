@@ -115,7 +115,7 @@ pub use literal::{
 pub use logical_plan::*;
 pub use partition_evaluator::PartitionEvaluator;
 
-pub use session::{NoSession, SessionProvider, no_session};
+pub use session::SessionProvider;
 pub use table_source::{
     TableProviderFilterPushDown, TableSource, TableType, UniqueIndexArbiter,
 };

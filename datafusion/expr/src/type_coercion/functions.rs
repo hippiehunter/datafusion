@@ -26,6 +26,10 @@ use datafusion_common::types::LogicalType;
 use datafusion_common::utils::{
     ListCoercion, base_type, coerced_fixed_size_list_to_list,
 };
+use datafusion_common::error::{
+    AcceptedArgumentCount, ExpectedArgument, FunctionCallFailure,
+    FunctionCallFailureKind, function_call_err,
+};
 use datafusion_common::{
     DataFusionError, Result, exec_err, internal_err, plan_err, types::NativeType,
     utils::list_ndims,
@@ -37,8 +41,104 @@ use datafusion_expr_common::{
     type_coercion::binary::comparison_coercion_numeric,
     type_coercion::binary::string_coercion,
 };
-use itertools::Itertools as _;
 use std::sync::Arc;
+
+/// The refusal of a call of `function_name` over arguments of
+/// `current_types`, which no declaration of the function takes for `kind`.
+/// One typed error for every signature-matching failure, and for a
+/// function's own argument coercion that refuses a call.
+pub fn function_call_mismatch(
+    function_name: &str,
+    current_types: &[DataType],
+    kind: FunctionCallFailureKind,
+) -> DataFusionError {
+    function_call_err(FunctionCallFailure::new(
+        vec![function_name.to_owned()],
+        current_types.to_vec(),
+        kind,
+    ))
+}
+
+/// A call of `function_name` with a count of arguments `accepted` excludes.
+fn argument_count_mismatch(
+    function_name: &str,
+    current_types: &[DataType],
+    accepted: AcceptedArgumentCount,
+) -> DataFusionError {
+    function_call_mismatch(
+        function_name,
+        current_types,
+        FunctionCallFailureKind::ArgumentCount(accepted),
+    )
+}
+
+/// A call of `function_name` whose argument at `position` (or, `None`, whose
+/// arguments as a whole) is not what the function expects.
+fn argument_type_mismatch(
+    function_name: &str,
+    current_types: &[DataType],
+    position: Option<usize>,
+    expected: ExpectedArgument,
+) -> DataFusionError {
+    function_call_mismatch(
+        function_name,
+        current_types,
+        FunctionCallFailureKind::ArgumentType { position, expected },
+    )
+}
+
+/// The argument counts `signature` takes. A user-defined signature decides
+/// its counts in the function's own coercion, so it takes any here.
+pub fn accepted_argument_count(signature: &TypeSignature) -> AcceptedArgumentCount {
+    match signature {
+        TypeSignature::Variadic(_) | TypeSignature::VariadicAny => {
+            AcceptedArgumentCount::at_least(1)
+        }
+        TypeSignature::UserDefined => AcceptedArgumentCount::at_least(0),
+        TypeSignature::Uniform(count, _)
+        | TypeSignature::Comparable(count)
+        | TypeSignature::Any(count)
+        | TypeSignature::Numeric(count)
+        | TypeSignature::String(count) => AcceptedArgumentCount::exactly(*count),
+        TypeSignature::Exact(types) => AcceptedArgumentCount::exactly(types.len()),
+        TypeSignature::Coercible(parameters) => {
+            AcceptedArgumentCount::exactly(parameters.len())
+        }
+        TypeSignature::Nullary => AcceptedArgumentCount::exactly(0),
+        TypeSignature::ArraySignature(ArrayFunctionSignature::Array {
+            arguments, ..
+        }) => AcceptedArgumentCount::exactly(arguments.len()),
+        TypeSignature::ArraySignature(
+            ArrayFunctionSignature::RecursiveArray | ArrayFunctionSignature::MapArray,
+        ) => AcceptedArgumentCount::exactly(1),
+        TypeSignature::OneOf(signatures) => signatures
+            .iter()
+            .map(accepted_argument_count)
+            .reduce(AcceptedArgumentCount::union)
+            .unwrap_or(AcceptedArgumentCount::exactly(0)),
+    }
+}
+
+/// The refusal of a call of `function_name` over `current_types` that no
+/// declaration in `signature` takes: a count the signature excludes, else
+/// arguments that fit none of its declarations.
+fn signature_mismatch(
+    function_name: &str,
+    signature: &TypeSignature,
+    current_types: &[DataType],
+) -> DataFusionError {
+    let accepted = accepted_argument_count(signature);
+    if accepted.accepts(current_types.len()) {
+        argument_type_mismatch(
+            function_name,
+            current_types,
+            None,
+            ExpectedArgument::Declared,
+        )
+    } else {
+        argument_count_mismatch(function_name, current_types, accepted)
+    }
+}
 
 /// Performs type coercion for scalar function arguments.
 ///
@@ -57,15 +157,12 @@ pub fn data_types_with_scalar_udf(
     if current_types.is_empty() && type_signature != &TypeSignature::UserDefined {
         if type_signature.supports_zero_argument() {
             return Ok(vec![]);
-        } else if type_signature.used_to_support_zero_arguments() {
-            // Special error to help during upgrade: https://github.com/apache/datafusion/issues/13763
-            return plan_err!(
-                "'{}' does not support zero arguments. Use TypeSignature::Nullary for zero arguments",
-                func.name()
-            );
-        } else {
-            return plan_err!("'{}' does not support zero arguments", func.name());
         }
+        return Err(argument_count_mismatch(
+            func.name(),
+            current_types,
+            accepted_argument_count(type_signature),
+        ));
     }
 
     let valid_types =
@@ -98,15 +195,12 @@ pub fn fields_with_aggregate_udf(
     if current_fields.is_empty() && type_signature != &TypeSignature::UserDefined {
         if type_signature.supports_zero_argument() {
             return Ok(vec![]);
-        } else if type_signature.used_to_support_zero_arguments() {
-            // Special error to help during upgrade: https://github.com/apache/datafusion/issues/13763
-            return plan_err!(
-                "'{}' does not support zero arguments. Use TypeSignature::Nullary for zero arguments",
-                func.name()
-            );
-        } else {
-            return plan_err!("'{}' does not support zero arguments", func.name());
         }
+        return Err(argument_count_mismatch(
+            func.name(),
+            &[],
+            accepted_argument_count(type_signature),
+        ));
     }
     let current_types = current_fields
         .iter()
@@ -153,15 +247,12 @@ pub fn fields_with_window_udf(
     if current_fields.is_empty() && type_signature != &TypeSignature::UserDefined {
         if type_signature.supports_zero_argument() {
             return Ok(vec![]);
-        } else if type_signature.used_to_support_zero_arguments() {
-            // Special error to help during upgrade: https://github.com/apache/datafusion/issues/13763
-            return plan_err!(
-                "'{}' does not support zero arguments. Use TypeSignature::Nullary for zero arguments",
-                func.name()
-            );
-        } else {
-            return plan_err!("'{}' does not support zero arguments", func.name());
         }
+        return Err(argument_count_mismatch(
+            func.name(),
+            &[],
+            accepted_argument_count(type_signature),
+        ));
     }
 
     let current_types = current_fields
@@ -208,18 +299,12 @@ pub fn data_types(
     if current_types.is_empty() && type_signature != &TypeSignature::UserDefined {
         if type_signature.supports_zero_argument() {
             return Ok(vec![]);
-        } else if type_signature.used_to_support_zero_arguments() {
-            // Special error to help during upgrade: https://github.com/apache/datafusion/issues/13763
-            return plan_err!(
-                "function '{}' has signature {type_signature:?} which does not support zero arguments. Use TypeSignature::Nullary for zero arguments",
-                function_name.as_ref()
-            );
-        } else {
-            return plan_err!(
-                "Function '{}' has signature {type_signature:?} which does not support zero arguments",
-                function_name.as_ref()
-            );
         }
+        return Err(argument_count_mismatch(
+            function_name.as_ref(),
+            current_types,
+            accepted_argument_count(type_signature),
+        ));
     }
 
     let valid_types =
@@ -287,11 +372,11 @@ fn try_coerce_types(
         }
     }
 
-    // none possible -> Error
-    plan_err!(
-        "Failed to coerce arguments to satisfy a call to '{function_name}' function: coercion from {} to the signature {type_signature:?} failed",
-        current_types.iter().join(", ")
-    )
+    Err(signature_mismatch(
+        function_name,
+        type_signature,
+        current_types,
+    ))
 }
 
 fn get_valid_types_with_scalar_udf(
@@ -311,26 +396,15 @@ fn get_valid_types_with_scalar_udf(
             ),
         },
         TypeSignature::OneOf(signatures) => {
-            let mut res = vec![];
-            let mut errors = vec![];
-            for sig in signatures {
-                match get_valid_types_with_scalar_udf(sig, current_types, func) {
-                    Ok(valid_types) => {
-                        res.extend(valid_types);
-                    }
-                    Err(e) => {
-                        errors.push(e.to_string());
-                    }
-                }
-            }
-
-            // Every signature failed, return the joined error
+            let res = signatures
+                .iter()
+                .filter_map(|sig| {
+                    get_valid_types_with_scalar_udf(sig, current_types, func).ok()
+                })
+                .flatten()
+                .collect::<Vec<_>>();
             if res.is_empty() {
-                internal_err!(
-                    "Function '{}' failed to match any signature, errors: {}",
-                    func.name(),
-                    errors.join(",")
-                )
+                Err(signature_mismatch(func.name(), signature, current_types))
             } else {
                 Ok(res)
             }
@@ -420,7 +494,9 @@ fn get_valid_types(
         let mut list_sizes = Vec::with_capacity(arguments.len());
         let mut element_types = Vec::with_capacity(arguments.len());
         let mut nested_item_nullability = Vec::with_capacity(arguments.len());
-        for (argument, current_type) in arguments.iter().zip(current_types.iter()) {
+        for (position, (argument, current_type)) in
+            arguments.iter().zip(current_types.iter()).enumerate()
+        {
             match argument {
                 ArrayFunctionArgument::Index | ArrayFunctionArgument::String => {
                     nested_item_nullability.push(None);
@@ -450,8 +526,13 @@ fn get_valid_types(
                         nested_item_nullability.push(Some(field.is_nullable()));
                         list_sizes.push(*size)
                     }
-                    arg_type => {
-                        plan_err!("{function_name} does not support type {arg_type}")?
+                    _ => {
+                        return Err(argument_type_mismatch(
+                            function_name,
+                            current_types,
+                            Some(position),
+                            ExpectedArgument::Declared,
+                        ));
                     }
                 },
             }
@@ -516,18 +597,17 @@ fn get_valid_types(
         }
     }
 
-    fn function_length_check(
-        function_name: &str,
-        length: usize,
-        expected_length: usize,
-    ) -> Result<()> {
-        if length != expected_length {
-            return plan_err!(
-                "Function '{function_name}' expects {expected_length} arguments but received {length}"
-            );
-        }
-        Ok(())
-    }
+    let function_length_check =
+        |length: usize, expected_length: usize| -> Result<()> {
+            if length != expected_length {
+                return Err(argument_count_mismatch(
+                    function_name,
+                    current_types,
+                    AcceptedArgumentCount::exactly(expected_length),
+                ));
+            }
+            Ok(())
+        };
 
     let valid_types = match signature {
         TypeSignature::Variadic(valid_types) => valid_types
@@ -535,10 +615,10 @@ fn get_valid_types(
             .map(|valid_type| current_types.iter().map(|_| valid_type.clone()).collect())
             .collect(),
         TypeSignature::String(number) => {
-            function_length_check(function_name, current_types.len(), *number)?;
+            function_length_check(current_types.len(), *number)?;
 
             let mut new_types = Vec::with_capacity(current_types.len());
-            for data_type in current_types.iter() {
+            for (position, data_type) in current_types.iter().enumerate() {
                 let logical_data_type: NativeType = data_type.into();
                 if logical_data_type == NativeType::String {
                     new_types.push(data_type.to_owned());
@@ -546,42 +626,38 @@ fn get_valid_types(
                     // TODO: Switch to Utf8View if all the string functions supports Utf8View
                     new_types.push(DataType::Utf8);
                 } else {
-                    return plan_err!(
-                        "Function '{function_name}' expects NativeType::String but NativeType::received NativeType::{logical_data_type}"
-                    );
+                    return Err(argument_type_mismatch(
+                        function_name,
+                        current_types,
+                        Some(position),
+                        ExpectedArgument::Character,
+                    ));
                 }
             }
 
             // Find the common string type for the given types
-            fn find_common_type(
-                function_name: &str,
-                lhs_type: &DataType,
-                rhs_type: &DataType,
-            ) -> Result<DataType> {
+            fn find_common_type(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
                 match (lhs_type, rhs_type) {
                     (DataType::Dictionary(_, lhs), DataType::Dictionary(_, rhs)) => {
-                        find_common_type(function_name, lhs, rhs)
+                        find_common_type(lhs, rhs)
                     }
                     (DataType::Dictionary(_, v), other)
-                    | (other, DataType::Dictionary(_, v)) => {
-                        find_common_type(function_name, v, other)
-                    }
-                    _ => {
-                        if let Some(coerced_type) = string_coercion(lhs_type, rhs_type) {
-                            Ok(coerced_type)
-                        } else {
-                            plan_err!(
-                                "Function '{function_name}' could not coerce {lhs_type} and {rhs_type} to a common string type"
-                            )
-                        }
-                    }
+                    | (other, DataType::Dictionary(_, v)) => find_common_type(v, other),
+                    _ => string_coercion(lhs_type, rhs_type),
                 }
             }
 
             // Length checked above, safe to unwrap
             let mut coerced_type = new_types.first().unwrap().to_owned();
-            for t in new_types.iter().skip(1) {
-                coerced_type = find_common_type(function_name, &coerced_type, t)?;
+            for (position, t) in new_types.iter().enumerate().skip(1) {
+                coerced_type = find_common_type(&coerced_type, t).ok_or_else(|| {
+                    argument_type_mismatch(
+                        function_name,
+                        current_types,
+                        Some(position),
+                        ExpectedArgument::Character,
+                    )
+                })?;
             }
 
             fn base_type_or_default_type(data_type: &DataType) -> DataType {
@@ -595,29 +671,30 @@ fn get_valid_types(
             vec![vec![base_type_or_default_type(&coerced_type); *number]]
         }
         TypeSignature::Numeric(number) => {
-            function_length_check(function_name, current_types.len(), *number)?;
+            function_length_check(current_types.len(), *number)?;
+            let numeric_mismatch = |position: usize| {
+                argument_type_mismatch(
+                    function_name,
+                    current_types,
+                    Some(position),
+                    ExpectedArgument::Numeric,
+                )
+            };
 
             // Find common numeric type among given types except string
             let mut valid_type = current_types.first().unwrap().to_owned();
-            for t in current_types.iter().skip(1) {
+            for (position, t) in current_types.iter().enumerate().skip(1) {
                 let logical_data_type: NativeType = t.into();
                 if logical_data_type == NativeType::Null {
                     continue;
                 }
 
                 if !logical_data_type.is_numeric() {
-                    return plan_err!(
-                        "Function '{function_name}' expects NativeType::Numeric but received NativeType::{logical_data_type}"
-                    );
+                    return Err(numeric_mismatch(position));
                 }
 
-                if let Some(coerced_type) = binary_numeric_coercion(&valid_type, t) {
-                    valid_type = coerced_type;
-                } else {
-                    return plan_err!(
-                        "For function '{function_name}' {valid_type} and {t} are not coercible to a common numeric type"
-                    );
-                }
+                valid_type = binary_numeric_coercion(&valid_type, t)
+                    .ok_or_else(|| numeric_mismatch(position))?;
             }
 
             let logical_data_type: NativeType = valid_type.clone().into();
@@ -627,24 +704,24 @@ fn get_valid_types(
             if logical_data_type == NativeType::Null {
                 valid_type = DataType::Float64;
             } else if !logical_data_type.is_numeric() {
-                return plan_err!(
-                    "Function '{function_name}' expects NativeType::Numeric but received NativeType::{logical_data_type}"
-                );
+                return Err(numeric_mismatch(0));
             }
 
             vec![vec![valid_type; *number]]
         }
         TypeSignature::Comparable(num) => {
-            function_length_check(function_name, current_types.len(), *num)?;
+            function_length_check(current_types.len(), *num)?;
             let mut target_type = current_types[0].to_owned();
-            for data_type in current_types.iter().skip(1) {
-                if let Some(dt) = comparison_coercion_numeric(&target_type, data_type) {
-                    target_type = dt;
-                } else {
-                    return plan_err!(
-                        "For function '{function_name}' {target_type} and {data_type} is not comparable"
-                    );
-                }
+            for (position, data_type) in current_types.iter().enumerate().skip(1) {
+                target_type = comparison_coercion_numeric(&target_type, data_type)
+                    .ok_or_else(|| {
+                        argument_type_mismatch(
+                            function_name,
+                            current_types,
+                            Some(position),
+                            ExpectedArgument::Type(target_type.clone()),
+                        )
+                    })?;
             }
             // Convert null to String type.
             if target_type.is_null() {
@@ -654,10 +731,12 @@ fn get_valid_types(
             }
         }
         TypeSignature::Coercible(param_types) => {
-            function_length_check(function_name, current_types.len(), param_types.len())?;
+            function_length_check(current_types.len(), param_types.len())?;
 
             let mut new_types = Vec::with_capacity(current_types.len());
-            for (current_type, param) in current_types.iter().zip(param_types.iter()) {
+            for (position, (current_type, param)) in
+                current_types.iter().zip(param_types.iter()).enumerate()
+            {
                 let current_native_type: NativeType = current_type.into();
 
                 if param
@@ -680,12 +759,12 @@ fn get_valid_types(
                         default_casted_type.default_cast_for(current_type)?;
                     new_types.push(casted_type);
                 } else {
-                    return internal_err!(
-                        "Expect {} but received NativeType::{}, DataType: {}",
-                        param.desired_type(),
-                        current_native_type,
-                        current_type
-                    );
+                    return Err(argument_type_mismatch(
+                        function_name,
+                        current_types,
+                        Some(position),
+                        ExpectedArgument::Declared,
+                    ));
                 }
             }
 
@@ -710,9 +789,11 @@ fn get_valid_types(
         }
         TypeSignature::VariadicAny => {
             if current_types.is_empty() {
-                return plan_err!(
-                    "Function '{function_name}' expected at least one argument but received 0"
-                );
+                return Err(argument_count_mismatch(
+                    function_name,
+                    current_types,
+                    AcceptedArgumentCount::at_least(1),
+                ));
             }
             vec![current_types.to_vec()]
         }
@@ -746,27 +827,11 @@ fn get_valid_types(
             }
         },
         TypeSignature::Nullary => {
-            if !current_types.is_empty() {
-                return plan_err!(
-                    "The function '{function_name}' expected zero argument but received {}",
-                    current_types.len()
-                );
-            }
+            function_length_check(current_types.len(), 0)?;
             vec![vec![]]
         }
         TypeSignature::Any(number) => {
-            if current_types.is_empty() {
-                return plan_err!(
-                    "The function '{function_name}' expected at least one argument but received 0"
-                );
-            }
-
-            if current_types.len() != *number {
-                return plan_err!(
-                    "The function '{function_name}' expected {number} arguments but received {}",
-                    current_types.len()
-                );
-            }
+            function_length_check(current_types.len(), *number)?;
             vec![(0..*number).map(|i| current_types[i].clone()).collect()]
         }
         TypeSignature::OneOf(types) => types
@@ -1089,9 +1154,12 @@ mod tests {
             &[DataType::Int32, DataType::Utf8],
         )
         .unwrap_err();
-        assert_contains!(
-            got.to_string(),
-            "Function 'test' expects NativeType::Numeric but received NativeType::String"
+        assert_eq!(
+            got.function_call_failure().map(|failure| &failure.kind),
+            Some(&FunctionCallFailureKind::ArgumentType {
+                position: Some(1),
+                expected: ExpectedArgument::Numeric,
+            })
         );
 
         // Fallbacks to float64 if the arg is of type null.
@@ -1109,9 +1177,12 @@ mod tests {
             &[DataType::Timestamp(TimeUnit::Second, None)],
         )
         .unwrap_err();
-        assert_contains!(
-            got.to_string(),
-            "Function 'test' expects NativeType::Numeric but received NativeType::Timestamp(Second, None)"
+        assert_eq!(
+            got.function_call_failure().map(|failure| &failure.kind),
+            Some(&FunctionCallFailureKind::ArgumentType {
+                position: Some(0),
+                expected: ExpectedArgument::Numeric,
+            })
         );
 
         Ok(())
@@ -1146,24 +1217,77 @@ mod tests {
     fn test_get_valid_types_length_check() -> Result<()> {
         let signature = TypeSignature::Numeric(1);
 
+        let one = FunctionCallFailureKind::ArgumentCount(AcceptedArgumentCount::exactly(1));
         let err = get_valid_types("test", &signature, &[]).unwrap_err();
-        assert_contains!(
-            err.to_string(),
-            "Function 'test' expects 1 arguments but received 0"
-        );
+        let failure = err.function_call_failure().expect("a typed call failure");
+        assert_eq!(failure.kind, one);
+        assert_eq!(failure.name_parts, ["test"]);
+        assert!(failure.argument_types.is_empty());
 
-        let err = get_valid_types(
-            "test",
-            &signature,
-            &[DataType::Int32, DataType::Int32, DataType::Int32],
-        )
-        .unwrap_err();
+        let args = [DataType::Int32, DataType::Int32, DataType::Int32];
+        let err = get_valid_types("test", &signature, &args).unwrap_err();
+        let failure = err.function_call_failure().expect("a typed call failure");
+        assert_eq!(failure.kind, one);
+        assert_eq!(failure.argument_types, args);
         assert_contains!(
             err.to_string(),
-            "Function 'test' expects 1 arguments but received 3"
+            "function test(Int32, Int32, Int32) does not exist"
         );
 
         Ok(())
+    }
+
+    /// Every signature-matching failure is the one typed call failure: a
+    /// count the signature excludes, or arguments no declaration takes.
+    #[test]
+    fn signature_mismatches_are_typed_call_failures() {
+        let scalar = |signature: TypeSignature, args: &[DataType]| {
+            data_types("f", args, &Signature::new(signature, Volatility::Immutable))
+                .unwrap_err()
+                .function_call_failure()
+                .map(|failure| failure.kind.clone())
+        };
+        let count = |min, max| {
+            Some(FunctionCallFailureKind::ArgumentCount(AcceptedArgumentCount {
+                min,
+                max,
+            }))
+        };
+        assert_eq!(scalar(TypeSignature::Any(2), &[]), count(2, Some(2)));
+        assert_eq!(
+            scalar(TypeSignature::Any(2), &[DataType::Int32]),
+            count(2, Some(2))
+        );
+        assert_eq!(
+            scalar(TypeSignature::Nullary, &[DataType::Int32]),
+            count(0, Some(0))
+        );
+        assert_eq!(scalar(TypeSignature::VariadicAny, &[]), count(1, None));
+        let one_of = TypeSignature::OneOf(vec![
+            TypeSignature::Exact(vec![DataType::Utf8, DataType::Int64]),
+            TypeSignature::Exact(vec![DataType::Utf8, DataType::Int64, DataType::Int64]),
+        ]);
+        assert_eq!(scalar(one_of.clone(), &[DataType::Utf8]), count(2, Some(3)));
+        assert_eq!(
+            scalar(
+                one_of,
+                &[
+                    DataType::Struct(Default::default()),
+                    DataType::Struct(Default::default())
+                ]
+            ),
+            Some(FunctionCallFailureKind::ArgumentType {
+                position: None,
+                expected: ExpectedArgument::Declared,
+            })
+        );
+        assert_eq!(
+            scalar(TypeSignature::String(1), &[DataType::Int32]),
+            Some(FunctionCallFailureKind::ArgumentType {
+                position: Some(0),
+                expected: ExpectedArgument::Character,
+            })
+        );
     }
 
     #[test]

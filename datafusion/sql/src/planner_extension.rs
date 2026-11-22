@@ -23,7 +23,10 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use datafusion_common::datatype::DataTypeExt;
-use datafusion_common::error::sqlstate_datafusion_err;
+use datafusion_common::error::{
+    FunctionCallFailure, FunctionCallFailureKind, function_call_err,
+    sqlstate_datafusion_err,
+};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Constraints, DFSchema, DataFusionError, Result, Span, TableReference,
@@ -54,6 +57,182 @@ pub enum SetReturningColumns {
     Lists(Vec<(String, Expr)>),
     /// One list expression whose element is a Struct with named output fields.
     Rows(Expr),
+}
+
+/// A scalar function the SQL/JSON grammar is planned as. These forms are
+/// grammar, not calls: PostgreSQL has no function `json_array`,
+/// `json_scalar`, `json_serialize`, `json_value`, `json_query` or
+/// `json_exists` (`pg_catalog.json_array(1)` and `"json_array"(1)` are
+/// 42883, astrm/ora/FORK2/01), so the planner reaches each implementation
+/// through [`ContextProvider::get_sql_json_function`], never by a name an
+/// ordinary call could also resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlJsonFunction {
+    /// `JSON(value [WITH UNIQUE KEYS])`: the value, whether keys must be
+    /// unique, whether the value was written with an encoding.
+    Document,
+    /// `JSON_SCALAR(value)`: the value.
+    Scalar,
+    /// `JSON_SERIALIZE(value [RETURNING type])`: the value, the written
+    /// type name or a NULL text.
+    Serialize,
+    /// `JSON_OBJECT(k : v, ...)`: absent on null, unique keys, then each
+    /// key and its rendered member value.
+    Object,
+    /// `JSON_ARRAY(v, ...)`: absent on null, then each rendered member value.
+    Array,
+    /// The JSON text one member value contributes to a constructor or an
+    /// aggregate, by its declared type.
+    MemberValue,
+    /// The quoted key text one `JSON_OBJECTAGG` member contributes.
+    MemberKey,
+    /// `JSON_VALUE(context, path ...)`: the context item, the path, the
+    /// `PASSING` object, the `RETURNING` type, then the `ON EMPTY` and
+    /// `ON ERROR` behaviours with their defaults.
+    Value,
+    /// `JSON_QUERY(context, path ...)`: as [`Self::Value`], with the wrapper
+    /// and quotes behaviours after the `RETURNING` type.
+    Query,
+    /// `JSON_EXISTS(context, path ...)`: the context item, the path, the
+    /// `PASSING` object and the `ON ERROR` behaviour.
+    Exists,
+    /// The `PASSING v AS n, ...` object a query form's path variables are
+    /// read from: each name followed by its value.
+    Passing,
+    /// A constructed document as `RETURNING bytea` gives it: the document's
+    /// text, then the encoding name.
+    ToBytea,
+    /// The text a `bytea` member written `FORMAT JSON [ENCODING UTF8]`
+    /// spells: the bytes, then the encoding name.
+    FromBytea,
+    /// The `JSON_EQUAL(a, b [... ON ERROR])` condition: the two documents,
+    /// then the `ON ERROR` behaviour when one is written. An embedding with
+    /// no such condition (PostgreSQL) answers `None`, and the call is then
+    /// an ordinary one.
+    Equal,
+}
+
+/// The item type an `IS JSON` predicate tests for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlJsonItemType {
+    /// `IS JSON` with no item type.
+    Any,
+    /// `IS JSON VALUE`.
+    Value,
+    /// `IS JSON OBJECT`.
+    Object,
+    /// `IS JSON ARRAY`.
+    Array,
+    /// `IS JSON SCALAR`.
+    Scalar,
+}
+
+/// A SQL/JSON keyword that, written as an unquoted and unqualified function
+/// name, is a grammar form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlJsonKeyword {
+    Json,
+    JsonScalar,
+    JsonSerialize,
+    JsonObject,
+    JsonArray,
+    JsonArrayAgg,
+    JsonObjectAgg,
+    JsonValue,
+    JsonQuery,
+    JsonExists,
+    JsonEqual,
+}
+
+impl SqlJsonKeyword {
+    /// The keyword a function name spells, case-insensitively.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "json" => Self::Json,
+            "json_scalar" => Self::JsonScalar,
+            "json_serialize" => Self::JsonSerialize,
+            "json_object" => Self::JsonObject,
+            "json_array" => Self::JsonArray,
+            "json_arrayagg" => Self::JsonArrayAgg,
+            "json_objectagg" => Self::JsonObjectAgg,
+            "json_value" => Self::JsonValue,
+            "json_query" => Self::JsonQuery,
+            "json_exists" => Self::JsonExists,
+            "json_equal" => Self::JsonEqual,
+            _ => return None,
+        })
+    }
+
+    /// The keyword's spelling, in lower case.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::JsonScalar => "json_scalar",
+            Self::JsonSerialize => "json_serialize",
+            Self::JsonObject => "json_object",
+            Self::JsonArray => "json_array",
+            Self::JsonArrayAgg => "json_arrayagg",
+            Self::JsonObjectAgg => "json_objectagg",
+            Self::JsonValue => "json_value",
+            Self::JsonQuery => "json_query",
+            Self::JsonExists => "json_exists",
+            Self::JsonEqual => "json_equal",
+        }
+    }
+}
+
+/// How a call spelling a SQL/JSON keyword as its unqualified name is read
+/// where the spelling is no grammar form: written quoted, or (for
+/// `json_object(...)` without SQL/JSON clauses) unquoted
+/// ([`ContextProvider::sql_json_keyword_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlJsonKeywordCall {
+    /// An ordinary call of whatever function the name resolves to.
+    Call,
+    /// The grammar form itself, with the call's arguments as the form's.
+    Form,
+    /// A call of the function of the keyword's name in this schema, whatever
+    /// else the search path holds: PostgreSQL's grammar names unquoted
+    /// `json_object(...)` `pg_catalog.json_object` (astrm/ora/FORK2/01 N25).
+    SchemaCall(&'static str),
+}
+
+/// An aggregate the SQL/JSON grammar is planned as: `JSON_ARRAYAGG` (and
+/// `JSON_ARRAY(query)`) and `JSON_OBJECTAGG`. PostgreSQL has no function
+/// `json_arrayagg` or `json_objectagg`: `pg_catalog.json_arrayagg(v)` and
+/// `"json_arrayagg"(v)` are 42883 while the unquoted grammar form is the
+/// aggregate even beside a user function of that name (astrm/ora/W0D/03
+/// A9, A10; astrm/ora/FORK2/01 N19-N24). The planner reaches it through
+/// [`ContextProvider::get_sql_json_aggregate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SqlJsonAggregate {
+    /// `JSON_ARRAYAGG(value)`: the rendered member value, absent on null.
+    ArrayAgg,
+    /// `JSON_OBJECTAGG(key : value)`: the rendered key, the rendered value,
+    /// unique keys, absent on null.
+    ObjectAgg,
+}
+
+/// PostgreSQL's report of a call written `name_parts` that no function
+/// answers to: 42883, `function name(type, ...) does not exist` naming each
+/// of `args` by its type over `schema`, with PostgreSQL's hint, carrying the
+/// call ([`FunctionCallFailureKind::Undefined`]) for an embedder to word it
+/// otherwise. [`ContextProvider::undefined_function_error`] reports this
+/// unless its provider words its own.
+pub fn undefined_function_error(
+    name_parts: &[String],
+    args: &[Expr],
+    schema: &DFSchema,
+) -> Result<DataFusionError> {
+    let argument_types = args
+        .iter()
+        .map(|argument| argument.get_type(schema))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(function_call_err(FunctionCallFailure::new(
+        name_parts.to_vec(),
+        argument_types,
+        FunctionCallFailureKind::Undefined,
+    )))
 }
 
 /// Physical sampling strategy requested by a SQL `TABLESAMPLE` clause.
@@ -512,6 +691,15 @@ pub trait ContextProvider {
         false
     }
 
+    /// Gantry: whether window frame offsets are Oracle's: an offset may read
+    /// columns of the row, each row then framed by its own offset value, and
+    /// an offset of any type that converts to a number is one. `false` reads
+    /// them as PostgreSQL does: an offset that reads a column of the row is
+    /// SQLSTATE 42P10, and a text offset of a ROWS or GROUPS frame 42804.
+    fn frame_offsets_read_rows(&self) -> bool {
+        false
+    }
+
     /// Gantry: the refusal of an INSERT whose source rows are `source_width`
     /// values wide for its `target_width` target columns.
     fn insert_width_error(&self, source_width: usize, target_width: usize) -> DataFusionError {
@@ -642,18 +830,50 @@ pub trait ContextProvider {
         Ok(None)
     }
 
+    /// Whether a call written with the name `name_parts` (each part as the
+    /// identifier folding read it, a quoted part as written) may resolve to
+    /// a function at all. A dialect whose object names are not the engine's
+    /// registry keys says no for a name that names no object there (OraDB:
+    /// a quoted `"substr"` names no built-in), and the call is then the
+    /// undefined function [`Self::undefined_function_error`] reports, before
+    /// any function family or name-dispatched form reads it.
+    fn function_name_may_resolve(&self, _name_parts: &[String]) -> bool {
+        true
+    }
+
     /// Shape a missing-function error after scalar, aggregate, window and
     /// set-returning resolution have failed. Arguments retain their written
-    /// types and unknown-literal identities. Argument lowering is lazy so the
-    /// default implementation preserves the ordinary suggestion diagnostic
-    /// without inspecting arguments.
+    /// types and unknown-literal identities; they are lowered only when the
+    /// error reads them. `name_parts` are the parts of the call's name as the
+    /// identifier folding read them, a quoted part as written. The default,
+    /// and the report a `None` leaves in place, is
+    /// [`undefined_function_error`].
     fn undefined_function_error(
         &self,
-        _name: &str,
-        _args: &mut dyn FnMut() -> Result<Vec<Expr>>,
-        _schema: &DFSchema,
+        name_parts: &[String],
+        args: &mut dyn FnMut() -> Result<Vec<Expr>>,
+        schema: &DFSchema,
     ) -> Result<Option<DataFusionError>> {
-        Ok(None)
+        undefined_function_error(name_parts, &args()?, schema).map(Some)
+    }
+
+    /// Word the refusal of a call written `name_parts` that `function`, the
+    /// function the name resolved to, does not take: `failure` is what its
+    /// signature matching or its own coercion raised, `args` the call's
+    /// positional arguments. The default is the failure as raised, named by
+    /// the written name.
+    fn function_call_error(
+        &self,
+        name_parts: &[String],
+        failure: &FunctionCallFailure,
+        _function: &ScalarUDF,
+        _args: &[Expr],
+        _schema: &DFSchema,
+    ) -> Result<DataFusionError> {
+        Ok(function_call_err(FunctionCallFailure {
+            name_parts: name_parts.to_vec(),
+            ..failure.clone()
+        }))
     }
 
     /// Shape the error of a call of `name` that names its arguments where
@@ -703,6 +923,48 @@ pub trait ContextProvider {
 
     /// Return the aggregate function with a given name, if any
     fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>>;
+
+    /// The implementation of a SQL/JSON grammar form planned as a scalar
+    /// call ([`SqlJsonFunction`]). It is no function an ordinary call
+    /// resolves: `None` means the embedding does not implement the form.
+    fn get_sql_json_function(&self, _function: SqlJsonFunction) -> Option<Arc<ScalarUDF>> {
+        None
+    }
+
+    /// The implementation of the `IS JSON [item type] [WITH UNIQUE KEYS]`
+    /// predicate over the tested value. It is no function an ordinary call
+    /// resolves: `None` means the embedding does not implement the predicate.
+    fn get_sql_json_predicate(
+        &self,
+        _item_type: SqlJsonItemType,
+        _unique_keys: bool,
+    ) -> Option<Arc<ScalarUDF>> {
+        None
+    }
+
+    /// How a call naming `keyword` unqualified is read where the spelling is
+    /// no grammar form: `quoted` is the identifier as written when the name
+    /// is quoted (which quoted identifiers name the keyword is the dialect's
+    /// case rule), `None` for the unquoted `json_object(...)` without
+    /// SQL/JSON clauses. A dialect's data, which the embedding owns; an error
+    /// refuses the spelling. By default the call is an ordinary one.
+    fn sql_json_keyword_call(
+        &self,
+        _keyword: SqlJsonKeyword,
+        _quoted: Option<&str>,
+    ) -> Result<SqlJsonKeywordCall> {
+        Ok(SqlJsonKeywordCall::Call)
+    }
+
+    /// The implementation of a SQL/JSON aggregate form
+    /// ([`SqlJsonAggregate`]). It is no function an ordinary call resolves:
+    /// `None` means the embedding does not implement the form.
+    fn get_sql_json_aggregate(
+        &self,
+        _aggregate: SqlJsonAggregate,
+    ) -> Option<Arc<AggregateUDF>> {
+        None
+    }
 
     /// Return the window function with a given name, if any
     fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>>;

@@ -33,7 +33,8 @@ use datafusion_expr::{
 };
 use datafusion_sql::planner::{
     ContextProvider, CreateTableLikeOptions, CreateTableLikeSource, DmlGeneratedColumns,
-    ExprPlanner, TypePlanner,
+    ExprPlanner, SqlJsonAggregate, SqlJsonFunction, SqlJsonItemType, SqlJsonKeyword,
+    SqlJsonKeywordCall, TypePlanner,
 };
 use sqlparser::ast::ObjectName;
 
@@ -66,6 +67,10 @@ pub(crate) type ValuesCoercion = fn(Vec<Vec<Expr>>) -> Result<Vec<Vec<Expr>>>;
 pub(crate) struct MockSessionState {
     scalar_functions: HashMap<String, Arc<ScalarUDF>>,
     aggregate_functions: HashMap<String, Arc<AggregateUDF>>,
+    sql_json_functions: HashMap<SqlJsonFunction, Arc<ScalarUDF>>,
+    sql_json_aggregates: HashMap<SqlJsonAggregate, Arc<AggregateUDF>>,
+    sql_json_predicates: HashMap<(SqlJsonItemType, bool), Arc<ScalarUDF>>,
+    sql_json_keyword_calls: HashMap<(SqlJsonKeyword, bool), SqlJsonKeywordCall>,
     expr_planners: Vec<Arc<dyn ExprPlanner>>,
     type_planner: Option<Arc<dyn TypePlanner>>,
     window_functions: HashMap<String, Arc<WindowUDF>>,
@@ -94,6 +99,50 @@ impl MockSessionState {
             aggregate_function.name().to_string().to_lowercase(),
             aggregate_function,
         );
+        self
+    }
+
+    /// Implement a SQL/JSON grammar form, outside the callable functions.
+    pub fn with_sql_json_function(
+        mut self,
+        form: SqlJsonFunction,
+        function: Arc<ScalarUDF>,
+    ) -> Self {
+        self.sql_json_functions.insert(form, function);
+        self
+    }
+
+    /// Implement a SQL/JSON aggregate form, outside the callable aggregates.
+    pub fn with_sql_json_aggregate(
+        mut self,
+        form: SqlJsonAggregate,
+        aggregate: Arc<AggregateUDF>,
+    ) -> Self {
+        self.sql_json_aggregates.insert(form, aggregate);
+        self
+    }
+
+    /// Implement the `IS JSON` predicate for an item type and uniqueness,
+    /// outside the callable functions.
+    pub fn with_sql_json_predicate(
+        mut self,
+        item_type: SqlJsonItemType,
+        unique_keys: bool,
+        predicate: Arc<ScalarUDF>,
+    ) -> Self {
+        self.sql_json_predicates
+            .insert((item_type, unique_keys), predicate);
+        self
+    }
+
+    /// Read a call naming `keyword`, `quoted` or not, as `reading`.
+    pub fn with_sql_json_keyword_call(
+        mut self,
+        keyword: SqlJsonKeyword,
+        quoted: bool,
+        reading: SqlJsonKeywordCall,
+    ) -> Self {
+        self.sql_json_keyword_calls.insert((keyword, quoted), reading);
         self
     }
 
@@ -530,6 +579,41 @@ impl ContextProvider for MockContextProvider {
 
     fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
         self.state.aggregate_functions.get(name).cloned()
+    }
+
+    fn get_sql_json_function(&self, function: SqlJsonFunction) -> Option<Arc<ScalarUDF>> {
+        self.state.sql_json_functions.get(&function).cloned()
+    }
+
+    fn get_sql_json_aggregate(
+        &self,
+        aggregate: SqlJsonAggregate,
+    ) -> Option<Arc<AggregateUDF>> {
+        self.state.sql_json_aggregates.get(&aggregate).cloned()
+    }
+
+    fn get_sql_json_predicate(
+        &self,
+        item_type: SqlJsonItemType,
+        unique_keys: bool,
+    ) -> Option<Arc<ScalarUDF>> {
+        self.state
+            .sql_json_predicates
+            .get(&(item_type, unique_keys))
+            .cloned()
+    }
+
+    fn sql_json_keyword_call(
+        &self,
+        keyword: SqlJsonKeyword,
+        quoted: Option<&str>,
+    ) -> Result<SqlJsonKeywordCall> {
+        Ok(self
+            .state
+            .sql_json_keyword_calls
+            .get(&(keyword, quoted.is_some()))
+            .copied()
+            .unwrap_or(SqlJsonKeywordCall::Call))
     }
 
     fn get_variable_type(&self, _: &[String]) -> Option<DataType> {

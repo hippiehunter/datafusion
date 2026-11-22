@@ -30,6 +30,7 @@ use datafusion_common::metadata::FieldMetadata;
 use crate::analyzer::AnalyzerRule;
 use crate::utils::NamePreserver;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
@@ -847,10 +848,13 @@ fn coerce_frame_bound(
         WindowFrameBound::Preceding(v) => {
             coerce_scalar_range_aware(target_type, &v).map(WindowFrameBound::Preceding)
         }
-        WindowFrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
         WindowFrameBound::Following(v) => {
             coerce_scalar_range_aware(target_type, &v).map(WindowFrameBound::Following)
         }
+        // Coerced by `coerce_computed_offset`.
+        bound @ (WindowFrameBound::CurrentRow
+        | WindowFrameBound::PrecedingExpr(_)
+        | WindowFrameBound::FollowingExpr(_)) => Ok(bound),
     }
 }
 
@@ -912,6 +916,120 @@ fn range_offset_type_is_supported(key_type: &DataType, offset_type: &DataType) -
     }
 }
 
+/// The type name PostgreSQL's coercion error gives a frame offset of type
+/// `data_type`.
+fn frame_offset_type_name(data_type: &DataType) -> String {
+    match data_type {
+        t if is_utf8_or_utf8view_or_large_utf8(t) => "text".to_string(),
+        DataType::Boolean => "boolean".to_string(),
+        DataType::Binary | DataType::BinaryView => "bytea".to_string(),
+        DataType::Date32 | DataType::Date64 => "date".to_string(),
+        DataType::Interval(_) => "interval".to_string(),
+        DataType::Timestamp(_, None) => "timestamp without time zone".to_string(),
+        DataType::Timestamp(_, Some(_)) => "timestamp with time zone".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Casts a frame offset computed when the query runs to the type its frame
+/// measures by ([`WindowFrameUnits::computed_offset_type`]), where the cast
+/// loses nothing. A ROWS or GROUPS offset that is an integer is cast to
+/// `bigint`; a fractional number keeps its type and so does text, for the
+/// engine evaluating the frame to read the count in its dialect's terms
+/// (PostgreSQL rounds a fraction as its cast to `bigint` does; Oracle
+/// truncates it and reads text as a number; the SQL planner refuses a text
+/// offset under PostgreSQL's rules). Any other type is SQLSTATE 42804. A
+/// RANGE offset over an integer or exact-numeric key keeps any exact number,
+/// which the engine reads in the key's arithmetic; over a floating-point key
+/// any number is cast to `float8`; over a datetime or interval key an
+/// interval is cast to the canonical interval type and a number is kept
+/// (Oracle measures a date by a number of days; PostgreSQL's engine refuses
+/// it). An offset of unknown type is cast to the offset type.
+fn coerce_computed_offset(
+    units: WindowFrameUnits,
+    key_type: Option<&DataType>,
+    bound: WindowFrameBound,
+    schema: &DFSchema,
+) -> Result<WindowFrameBound> {
+    let (offset, preceding) = match bound {
+        WindowFrameBound::PrecedingExpr(offset) => (*offset, true),
+        WindowFrameBound::FollowingExpr(offset) => (*offset, false),
+        bound => return Ok(bound),
+    };
+    let Some(target) = units.computed_offset_type(key_type) else {
+        return not_impl_err!(
+            "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
+            key_type.map_or_else(|| "<unknown>".to_string(), ToString::to_string)
+        );
+    };
+    let offset_type = offset.get_type(schema)?;
+    let exact = |t: &DataType| {
+        t.is_integer()
+            || matches!(
+                t,
+                DataType::Decimal32(_, _)
+                    | DataType::Decimal64(_, _)
+                    | DataType::Decimal128(_, _)
+                    | DataType::Decimal256(_, _)
+                    | DataType::LargeBinary
+            )
+    };
+    let coerced = if offset_type == target {
+        offset
+    } else if offset_type == DataType::Null {
+        offset.cast_to(&target, schema)?
+    } else {
+        match units {
+            WindowFrameUnits::Rows | WindowFrameUnits::Groups => {
+                if offset_type.is_integer() {
+                    offset.cast_to(&target, schema)?
+                } else if exact(&offset_type)
+                    || offset_type.is_floating()
+                    || is_utf8_or_utf8view_or_large_utf8(&offset_type)
+                {
+                    offset
+                } else {
+                    return Err(sqlstate_datafusion_err(
+                        "42804",
+                        format!(
+                            "argument of {units} must be type bigint, not type {}",
+                            frame_offset_type_name(&offset_type)
+                        ),
+                    ));
+                }
+            }
+            WindowFrameUnits::Range => match &target {
+                t if t.is_integer() && offset_type.is_integer() => offset,
+                t if exact(t) && !t.is_integer() && exact(&offset_type) => offset,
+                DataType::Float64
+                    if exact(&offset_type) || offset_type.is_floating() =>
+                {
+                    offset.cast_to(&target, schema)?
+                }
+                DataType::Interval(_) if matches!(offset_type, DataType::Interval(_)) => {
+                    offset.cast_to(&target, schema)?
+                }
+                DataType::Interval(_)
+                    if exact(&offset_type) || offset_type.is_floating() =>
+                {
+                    offset
+                }
+                _ => {
+                    return not_impl_err!(
+                        "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {} and offset type {offset_type}",
+                        key_type.map_or_else(|| "<unknown>".to_string(), ToString::to_string)
+                    );
+                }
+            },
+        }
+    };
+    Ok(if preceding {
+        WindowFrameBound::PrecedingExpr(Box::new(coerced))
+    } else {
+        WindowFrameBound::FollowingExpr(Box::new(coerced))
+    })
+}
+
 // Coerces the given `window_frame` to use appropriate natural types.
 // For example, ROWS and GROUPS frames use `UInt64` during calculations.
 fn coerce_window_frame(
@@ -920,6 +1038,33 @@ fn coerce_window_frame(
     expressions: &[Sort],
 ) -> Result<WindowFrame> {
     let mut window_frame = window_frame;
+    if window_frame.start_bound.computed_offset().is_some()
+        || window_frame.end_bound.computed_offset().is_some()
+    {
+        let key_type = match window_frame.units {
+            WindowFrameUnits::Range => match expressions {
+                [key] => Some(key.expr.get_type(schema)?),
+                _ => {
+                    return plan_err!(
+                        "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+                    );
+                }
+            },
+            WindowFrameUnits::Rows | WindowFrameUnits::Groups => None,
+        };
+        window_frame.start_bound = coerce_computed_offset(
+            window_frame.units,
+            key_type.as_ref(),
+            window_frame.start_bound,
+            schema,
+        )?;
+        window_frame.end_bound = coerce_computed_offset(
+            window_frame.units,
+            key_type.as_ref(),
+            window_frame.end_bound,
+            schema,
+        )?;
+    }
     let target_type = match window_frame.units {
         WindowFrameUnits::Range => {
             let is_offset = |bound: &WindowFrameBound| {
@@ -1428,7 +1573,11 @@ mod test {
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::tree_node::{TransformedResult, TreeNode};
-    use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue, Spans};
+    use datafusion_common::error::{ExpectedArgument, FunctionCallFailureKind};
+    use datafusion_common::{
+        DFSchema, DFSchemaRef, DataFusionError, DataFusionSqlStateError, Result,
+        ScalarValue, Spans,
+    };
     use datafusion_expr::expr::{self, InSubquery, Like, ScalarFunction};
     use datafusion_expr::logical_plan::{EmptyRelation, Projection, Sort};
     use datafusion_expr::test::function_stub::avg_udaf;
@@ -1695,6 +1844,130 @@ mod test {
                 "{key_type}"
             );
         }
+        Ok(())
+    }
+
+    /// An offset computed when the query runs is cast to the type its frame
+    /// measures by, or refused: a ROWS offset of any number becomes a
+    /// `bigint` and one of text is SQLSTATE 42804, as PostgreSQL's
+    /// coercion of `ROWS $1 PRECEDING` with a text parameter reports.
+    #[test]
+    fn computed_offsets_coerce_to_the_frame_offset_type() -> Result<()> {
+        let schema = DFSchema::from_unqualified_fields(
+            vec![
+                Field::new("k", DataType::Int32, true),
+                Field::new("d", DataType::Date32, true),
+            ]
+            .into(),
+            Default::default(),
+        )?;
+        let typed = |id: &str, data_type: DataType| {
+            Expr::Placeholder(expr::Placeholder::new_with_field(
+                id.to_string(),
+                Some(Arc::new(Field::new("", data_type, true))),
+            ))
+        };
+        let order_k = [expr::Sort::new(col("k"), true, false)];
+        let rows = |offset: Expr| {
+            WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::PrecedingExpr(Box::new(offset)),
+                WindowFrameBound::CurrentRow,
+            )
+        };
+
+        let int = coerce_window_frame(
+            rows(typed("$1", DataType::Int32)),
+            &schema,
+            &order_k,
+        )?;
+        assert_eq!(
+            int.start_bound,
+            WindowFrameBound::PrecedingExpr(Box::new(cast(
+                typed("$1", DataType::Int32),
+                DataType::Int64
+            )))
+        );
+        let bigint = coerce_window_frame(
+            rows(typed("$1", DataType::Int64)),
+            &schema,
+            &order_k,
+        )?;
+        assert_eq!(
+            bigint.start_bound,
+            WindowFrameBound::PrecedingExpr(Box::new(typed("$1", DataType::Int64)))
+        );
+        // A fraction and text are read by the engine in its dialect's terms.
+        for kept in [DataType::Float64, DataType::Decimal128(5, 2), DataType::Utf8] {
+            let frame =
+                coerce_window_frame(rows(typed("$1", kept.clone())), &schema, &order_k)?;
+            assert_eq!(
+                frame.start_bound,
+                WindowFrameBound::PrecedingExpr(Box::new(typed("$1", kept)))
+            );
+        }
+        let sqlstate = match coerce_window_frame(
+            rows(typed("$1", DataType::Boolean)),
+            &schema,
+            &order_k,
+        ) {
+            Err(DataFusionError::External(error)) => error
+                .downcast_ref::<DataFusionSqlStateError>()
+                .map(|error| (error.sqlstate.clone(), error.message.clone())),
+            _ => None,
+        };
+        assert_eq!(
+            sqlstate,
+            Some((
+                "42804".to_string(),
+                "argument of ROWS must be type bigint, not type boolean".to_string()
+            ))
+        );
+
+        // RANGE: an integer offset over an integer key stays as written; an
+        // interval over a date key keeps the canonical interval type, and so
+        // does a number (Oracle's days); text over a date key is refused.
+        let range = |offset: Expr| {
+            WindowFrame::new_bounds(
+                WindowFrameUnits::Range,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::FollowingExpr(Box::new(offset)),
+            )
+        };
+        let frame = coerce_window_frame(
+            range(typed("$1", DataType::Int64)),
+            &schema,
+            &order_k,
+        )?;
+        assert_eq!(
+            frame.end_bound,
+            WindowFrameBound::FollowingExpr(Box::new(typed("$1", DataType::Int64)))
+        );
+        let order_d = [expr::Sort::new(col("d"), true, false)];
+        let interval =
+            DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano);
+        let frame = coerce_window_frame(
+            range(typed("$1", interval.clone())),
+            &schema,
+            &order_d,
+        )?;
+        assert_eq!(
+            frame.end_bound,
+            WindowFrameBound::FollowingExpr(Box::new(typed("$1", interval)))
+        );
+        let days = coerce_window_frame(
+            range(typed("$1", DataType::Int64)),
+            &schema,
+            &order_d,
+        )?;
+        assert_eq!(
+            days.end_bound,
+            WindowFrameBound::FollowingExpr(Box::new(typed("$1", DataType::Int64)))
+        );
+        assert!(
+            coerce_window_frame(range(typed("$1", DataType::Utf8)), &schema, &order_d)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -2111,10 +2384,30 @@ mod test {
         ));
 
         let err = Projection::try_new(vec![udaf], empty).err().unwrap();
-        assert!(
-            err.strip_backtrace().starts_with("Error during planning: Failed to coerce arguments to satisfy a call to 'MY_AVG' function: coercion from Utf8 to the signature Uniform(1, [Float64]) failed")
-        );
+        assert_refused_argument_type(&err, "MY_AVG", &[DataType::Utf8]);
         Ok(())
+    }
+
+    /// `error` is the typed refusal of a call of `name` over arguments of
+    /// `argument_types`, of the count the function takes but of types none
+    /// of its declarations takes.
+    fn assert_refused_argument_type(
+        error: &DataFusionError,
+        name: &str,
+        argument_types: &[DataType],
+    ) {
+        let failure = error
+            .function_call_failure()
+            .unwrap_or_else(|| panic!("an untyped refusal: {error}"));
+        assert_eq!(failure.name_parts, vec![name.to_string()]);
+        assert_eq!(failure.argument_types, argument_types);
+        assert_eq!(
+            failure.kind,
+            FunctionCallFailureKind::ArgumentType {
+                position: None,
+                expected: ExpectedArgument::Declared,
+            }
+        );
     }
 
     #[test]
@@ -2169,11 +2462,8 @@ mod test {
             vec![],
             None,
         ));
-        let err = Projection::try_new(vec![agg_expr], empty)
-            .err()
-            .unwrap()
-            .strip_backtrace();
-        assert!(err.starts_with("Error during planning: Failed to coerce arguments to satisfy a call to 'avg' function: coercion from Utf8 to the signature Uniform(1, [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64]) failed"));
+        let err = Projection::try_new(vec![agg_expr], empty).err().unwrap();
+        assert_refused_argument_type(&err, "avg", &[DataType::Utf8]);
         Ok(())
     }
 

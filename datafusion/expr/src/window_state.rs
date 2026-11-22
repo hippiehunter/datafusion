@@ -32,6 +32,13 @@ use datafusion_common::{
     utils::{compare_rows, get_row_at_idx, search_in_slice},
 };
 
+/// A frame whose offset the query computes when it runs reached evaluation
+/// before its offset was evaluated: the engine evaluating the window gives
+/// the frame its offset values first.
+fn unevaluated_offset<T>(window_frame: &WindowFrame) -> Result<T> {
+    internal_err!("frame offset computed when the query runs is unevaluated: {window_frame}")
+}
+
 /// Holds the state of evaluating a window function
 #[derive(Debug, Clone)]
 pub struct WindowAggState {
@@ -213,6 +220,9 @@ impl WindowFrameContext {
             WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => {
                 return internal_err!("Rows should be UInt64");
             }
+            WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+                return unevaluated_offset(window_frame);
+            }
         };
         let end = match window_frame.end_bound {
             // UNBOUNDED PRECEDING
@@ -237,6 +247,9 @@ impl WindowFrameContext {
             // ERRONEOUS FRAMES
             WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_) => {
                 return internal_err!("Rows should be UInt64");
+            }
+            WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+                return unevaluated_offset(window_frame);
             }
         };
         Ok(Range { start, end })
@@ -349,8 +362,14 @@ impl WindowFrameStateRange {
                     Some(n),
                     length,
                 )?,
+            WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+                return unevaluated_offset(window_frame);
+            }
         };
         let end = match window_frame.end_bound {
+            WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+                return unevaluated_offset(window_frame);
+            }
             WindowFrameBound::Preceding(ref n) => self
                 .calculate_index_of_row::<false, true>(
                     range_columns,
@@ -512,8 +531,14 @@ impl WindowFrameStateGroups {
                     Some(n),
                     length,
                 )?,
+            WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+                return unevaluated_offset(window_frame);
+            }
         };
         let end = match window_frame.end_bound {
+            WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+                return unevaluated_offset(window_frame);
+            }
             WindowFrameBound::Preceding(ref n) => self
                 .calculate_index_of_row::<false, true>(
                     range_columns,

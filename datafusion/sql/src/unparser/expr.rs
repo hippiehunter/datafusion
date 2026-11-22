@@ -1003,6 +1003,16 @@ impl Unparser<'_> {
             datafusion_expr::window_frame::WindowFrameBound::CurrentRow => {
                 Ok(ast::WindowFrameBound::CurrentRow)
             }
+            datafusion_expr::window_frame::WindowFrameBound::PrecedingExpr(offset) => {
+                Ok(ast::WindowFrameBound::Preceding(Some(SQLBox::new(
+                    self.expr_to_sql(offset)?,
+                ))))
+            }
+            datafusion_expr::window_frame::WindowFrameBound::FollowingExpr(offset) => {
+                Ok(ast::WindowFrameBound::Following(Some(SQLBox::new(
+                    self.expr_to_sql(offset)?,
+                ))))
+            }
         }
     }
 
@@ -2379,6 +2389,31 @@ mod tests {
                     },
                 }),
                 r#"count(*) FILTER (WHERE (a > 100)) OVER (ORDER BY a DESC NULLS FIRST RANGE BETWEEN 6 PRECEDING AND 2 FOLLOWING)"#,
+            ),
+            // Offsets the query computes when it runs print as written.
+            (
+                Expr::from(WindowFunction {
+                    fun: WindowFunctionDefinition::AggregateUDF(count_udaf()),
+                    params: WindowFunctionParams {
+                        args: vec![col("a")],
+                        partition_by: vec![],
+                        order_by: vec![Sort::new(col("a"), true, true)],
+                        window_frame: WindowFrame::new_bounds(
+                            datafusion_expr::WindowFrameUnits::Rows,
+                            datafusion_expr::WindowFrameBound::PrecedingExpr(Box::new(
+                                placeholder("$1"),
+                            )),
+                            datafusion_expr::WindowFrameBound::FollowingExpr(Box::new(
+                                placeholder("$2").add(lit(1)),
+                            )),
+                        ),
+                        null_treatment: None,
+                        distinct: false,
+                        filter: None,
+                        window_reference: None,
+                    },
+                }),
+                r#"count(a) OVER (ORDER BY a ASC NULLS FIRST ROWS BETWEEN $1 PRECEDING AND ($2 + 1) FOLLOWING)"#,
             ),
             (col("a").is_not_null(), r#"a IS NOT NULL"#),
             (col("a").is_null(), r#"a IS NULL"#),

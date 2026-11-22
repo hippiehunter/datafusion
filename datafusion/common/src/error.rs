@@ -48,6 +48,7 @@ use std::sync::Arc;
 use crate::utils::datafusion_strsim::normalized_levenshtein;
 use crate::utils::quote_identifier;
 use crate::{Column, DFSchema, Diagnostic, TableReference};
+use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
 
 /// Result type for operations that could result in an [DataFusionError]
@@ -72,16 +73,190 @@ pub struct DataFusionSqlStateError {
     /// reference answers to. Embedders name the condition by it (an Oracle
     /// dialect reports such a reference as an invalid identifier).
     pub missing_from_entry: Option<Box<MissingFromEntryReference>>,
+    /// The call this error refuses when no function takes it: no function of
+    /// its name exists, or the function its name resolved to takes no call
+    /// with these arguments. Embedders word the refusal by it (PostgreSQL
+    /// names the argument types; an Oracle dialect reports a built-in's own
+    /// number, PLS-306 for a stored routine, PLS-00201 inside PL/SQL).
+    pub function_call: Option<Box<FunctionCallFailure>>,
+}
+
+impl DataFusionSqlStateError {
+    /// The refusal of the call `failure` describes, worded `message` under
+    /// `sqlstate` by whoever words it for the client.
+    pub fn function_call(
+        sqlstate: impl Into<String>,
+        message: impl Into<String>,
+        failure: FunctionCallFailure,
+    ) -> Self {
+        Self {
+            sqlstate: sqlstate.into(),
+            message: message.into(),
+            detail: None,
+            hint: None,
+            missing_from_entry: None,
+            function_call: Some(Box::new(failure)),
+        }
+    }
+
+    /// This error with the suggestion `hint`.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+/// PostgreSQL's SQLSTATE for a call no function takes (`undefined_function`).
+pub const UNDEFINED_FUNCTION_SQLSTATE: &str = "42883";
+
+/// PostgreSQL's HINT for a call no function takes.
+pub const NO_FUNCTION_MATCHES_HINT: &str = "No function matches the given name and argument types. You might need to add explicit type casts.";
+
+/// A call no function takes: its name, the types of its arguments, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionCallFailure {
+    /// The function's name: the parts the call was written with, each as
+    /// the identifier folding read it (a quoted part as written), or, where
+    /// the refusal is raised knowing only the function, the one name the
+    /// function is registered under.
+    pub name_parts: Vec<String>,
+    /// The type of each argument the call passed, in order; empty where
+    /// the refusal is raised before the arguments are typed.
+    pub argument_types: Vec<DataType>,
+    /// Why no function takes the call.
+    pub kind: FunctionCallFailureKind,
+}
+
+/// Why no function takes a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionCallFailureKind {
+    /// No function of the name exists.
+    Undefined,
+    /// The function takes no call with as many arguments as were passed.
+    ArgumentCount(AcceptedArgumentCount),
+    /// The function takes as many arguments as were passed, but not of the
+    /// types passed: the argument at zero-based `position` is not the
+    /// `expected` kind, or, when `position` is `None`, the arguments fit no
+    /// declaration as a whole.
+    ArgumentType {
+        position: Option<usize>,
+        expected: ExpectedArgument,
+    },
+}
+
+/// The argument counts a function takes: at least `min`, at most `max`
+/// (`None`: any number from `min` on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptedArgumentCount {
+    pub min: usize,
+    pub max: Option<usize>,
+}
+
+impl AcceptedArgumentCount {
+    /// Exactly `count` arguments.
+    pub fn exactly(count: usize) -> Self {
+        Self {
+            min: count,
+            max: Some(count),
+        }
+    }
+
+    /// `min` arguments or more.
+    pub fn at_least(min: usize) -> Self {
+        Self { min, max: None }
+    }
+
+    /// The counts either of `self` or `other` takes, as one range.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.zip(other.max).map(|(left, right)| left.max(right)),
+        }
+    }
+
+    /// Whether `count` arguments are within the range.
+    pub fn accepts(&self, count: usize) -> bool {
+        count >= self.min && self.max.is_none_or(|max| count <= max)
+    }
+}
+
+/// The kind of value a function expects for an argument it refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedArgument {
+    /// What the function's declarations take, with no single kind named.
+    Declared,
+    /// A number.
+    Numeric,
+    /// Character data.
+    Character,
+    /// A date, time or timestamp.
+    Datetime,
+    /// A value of this type.
+    Type(DataType),
+}
+
+impl FunctionCallFailure {
+    /// A failure of a call written `name_parts` over arguments of
+    /// `argument_types`.
+    pub fn new(
+        name_parts: Vec<String>,
+        argument_types: Vec<DataType>,
+        kind: FunctionCallFailureKind,
+    ) -> Self {
+        Self {
+            name_parts,
+            argument_types,
+            kind,
+        }
+    }
+
+    /// PostgreSQL's report of the call, whatever its kind:
+    /// `function name(type, ...) does not exist`, each argument named by
+    /// its Arrow type. An embedder that names types otherwise words its own.
+    pub fn undefined_function_message(&self) -> String {
+        let types = self
+            .argument_types
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "function {}({types}) does not exist",
+            self.name_parts.join(".")
+        )
+    }
+}
+
+/// The refusal of the call `failure` describes as PostgreSQL reports it
+/// (42883, [`FunctionCallFailure::undefined_function_message`],
+/// [`NO_FUNCTION_MATCHES_HINT`]), carrying the failure for an embedder to
+/// word it otherwise. Every signature-matching failure raises this, and so
+/// does a function's own argument coercion that refuses a call.
+pub fn function_call_err(failure: FunctionCallFailure) -> DataFusionError {
+    let message = failure.undefined_function_message();
+    DataFusionError::External(Box::new(
+        DataFusionSqlStateError::function_call(
+            UNDEFINED_FUNCTION_SQLSTATE,
+            message,
+            failure,
+        )
+        .with_hint(NO_FUNCTION_MATCHES_HINT),
+    ))
 }
 
 /// A qualified reference (`qualifier.column`, or `qualifier.*` when `column`
 /// is `None`) whose qualifier no FROM item visible at the reference answers
-/// to, while the query has an entry it means.
+/// to: while the query has an entry it means, or, for `qualifier.*`, at all.
+/// A client's error is spelled from it: Oracle reports a wildcard whose
+/// qualifier names a schema as ORA-00964 ("table name not in FROM list") and
+/// every other such reference as the reference, quoted part by part, being an
+/// invalid identifier (ORA-00904).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingFromEntryReference {
     /// The qualifier as the reference wrote it.
     pub qualifier: TableReference,
-    /// The column the qualifier qualifies.
+    /// The column the qualifier qualifies; `None` for the wildcard
+    /// `qualifier.*`.
     pub column: Option<String>,
 }
 
@@ -105,6 +280,7 @@ pub fn sqlstate_datafusion_err(
         detail: None,
         hint: None,
         missing_from_entry: None,
+        function_call: None,
     }))
 }
 
@@ -120,6 +296,7 @@ pub fn sqlstate_datafusion_err_with_hint(
         detail: None,
         hint: Some(hint.into()),
         missing_from_entry: None,
+        function_call: None,
     }))
 }
 
@@ -135,6 +312,7 @@ pub fn sqlstate_datafusion_err_with_detail(
         detail: Some(detail.into()),
         hint: None,
         missing_from_entry: None,
+        function_call: None,
     }))
 }
 
@@ -486,6 +664,19 @@ impl DataFusionError {
         }
         // return last checkpoint (which may be the original error)
         last_datafusion_error
+    }
+
+    /// The call this error refuses as no function taking it
+    /// ([`DataFusionSqlStateError::function_call`]), through any context or
+    /// diagnostic wrapped around it.
+    pub fn function_call_failure(&self) -> Option<&FunctionCallFailure> {
+        let DataFusionError::External(external) = self.find_root() else {
+            return None;
+        };
+        external
+            .downcast_ref::<DataFusionSqlStateError>()?
+            .function_call
+            .as_deref()
     }
 
     /// wraps self in Self::Context with a description
@@ -1116,6 +1307,44 @@ mod test {
 
     fn ok_result() -> Result<()> {
         Ok(())
+    }
+
+    /// A call no function takes travels as PostgreSQL's report, carrying
+    /// the call through any context and diagnostic gathered on its way out.
+    #[test]
+    fn a_call_no_function_takes_carries_the_call() {
+        let failure = FunctionCallFailure::new(
+            vec!["s".to_string(), "f".to_string()],
+            vec![DataType::Int64, DataType::Utf8],
+            FunctionCallFailureKind::ArgumentCount(AcceptedArgumentCount::exactly(1)),
+        );
+        let error = function_call_err(failure.clone())
+            .with_diagnostic(Diagnostic::new_error("call", None))
+            .context("planning");
+        assert_eq!(error.function_call_failure(), Some(&failure));
+        let DataFusionError::External(external) = error.find_root() else {
+            panic!("a call failure is a typed SQLSTATE error");
+        };
+        let typed = external
+            .downcast_ref::<DataFusionSqlStateError>()
+            .expect("typed SQLSTATE error");
+        assert_eq!(typed.sqlstate, UNDEFINED_FUNCTION_SQLSTATE);
+        assert_eq!(typed.message, "function s.f(Int64, Utf8) does not exist");
+        assert_eq!(typed.hint.as_deref(), Some(NO_FUNCTION_MATCHES_HINT));
+        assert_eq!(
+            sqlstate_datafusion_err("42601", "syntax").function_call_failure(),
+            None
+        );
+    }
+
+    #[test]
+    fn accepted_argument_counts_combine_as_one_range() {
+        let range = AcceptedArgumentCount::exactly(2).union(AcceptedArgumentCount::exactly(3));
+        assert_eq!(range, AcceptedArgumentCount { min: 2, max: Some(3) });
+        assert!(!range.accepts(1) && range.accepts(2) && range.accepts(3) && !range.accepts(4));
+        let open = range.union(AcceptedArgumentCount::at_least(1));
+        assert_eq!(open, AcceptedArgumentCount::at_least(1));
+        assert!(open.accepts(12));
     }
 
     #[test]

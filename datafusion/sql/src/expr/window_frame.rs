@@ -16,57 +16,128 @@
 // under the License.
 
 //! SQL window-frame syntax lowering.
+//!
+//! A frame offset written as a constant (a number, a quoted value, an
+//! interval) is read here as the value of its frame's offset type. Any other
+//! offset (a bind parameter, an expression over one, a scalar subquery, a
+//! function call) is planned as the expression it is, which the query
+//! computes when it runs: one plan serves every value of the parameters it
+//! reads. As in PostgreSQL, such an offset may not read a column of the row.
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::{DFSchema, Result, ScalarValue, plan_err};
 use datafusion_expr::{
-    Expr, WindowFrame, WindowFrameBound, WindowFrameExclusion, WindowFrameUnits,
+    Expr, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameExclusion,
+    WindowFrameUnits,
 };
 use sqlparser::ast::{self, ValueWithSpan};
 
 use super::value::sql_number_literal;
 use crate::planner::{PlannerContext, SqlToRel};
 
-impl SqlToRel<'_> {
-    /// A RANGE offset written as an interval, as the interval the planner's
-    /// interval rules read: the registered expression planners first, then
-    /// the built-in grammar.
-    pub(super) fn frame_offset_interval(
-        &self,
-        interval: &ast::Interval,
-        planner_context: &mut PlannerContext,
-    ) -> Result<ScalarValue> {
-        match self.sql_interval_to_expr(
-            false,
-            interval,
-            &DFSchema::empty(),
-            planner_context,
-        )? {
-            Expr::Literal(value, _) => Ok(value),
-            other => plan_err!(
-                "Invalid window frame: a RANGE frame offset must be a constant, not {other}"
-            ),
+/// How the lowering of a frame plans the offsets it does not read as
+/// constants of their own.
+pub(super) trait FrameOffsetPlanner {
+    /// A RANGE offset written as an interval: its value, or `None` for an
+    /// interval the query computes when it runs.
+    fn interval(&mut self, interval: &ast::Interval) -> Result<Option<ScalarValue>>;
+
+    /// An offset of a frame in `units` that the query computes when it runs.
+    fn expression(&mut self, offset: &ast::Expr, units: WindowFrameUnits)
+    -> Result<Expr>;
+
+    /// Whether offsets follow Oracle's rules, under which even a NULL
+    /// offset is evaluated when the query runs (and raises ORA-01428 there).
+    fn oracle_rules(&self) -> bool;
+}
+
+/// The offsets of one window's frame, planned against the schema the
+/// window's call reads.
+pub(super) struct WindowFrameOffsets<'p, 'a> {
+    pub sql: &'p SqlToRel<'a>,
+    pub schema: &'p DFSchema,
+    pub planner_context: &'p mut PlannerContext,
+}
+
+impl FrameOffsetPlanner for WindowFrameOffsets<'_, '_> {
+    /// The interval the planner's interval rules read: the registered
+    /// expression planners first, then the built-in grammar.
+    fn interval(&mut self, interval: &ast::Interval) -> Result<Option<ScalarValue>> {
+        Ok(
+            match self.sql.sql_interval_to_expr(
+                false,
+                interval,
+                &DFSchema::empty(),
+                self.planner_context,
+            )? {
+                Expr::Literal(value, _) => Some(value),
+                _ => None,
+            },
+        )
+    }
+
+    /// The offset planned as an expression against the window's schema.
+    /// Under PostgreSQL's rules a column of the row in it is SQLSTATE 42P10,
+    /// the refusal of an offset that varies within the frame's partition (a
+    /// column of an enclosing query is an outer reference, constant for each
+    /// row of it), and a text offset of a ROWS or GROUPS frame is 42804, as
+    /// its coercion to `bigint` reports. Under Oracle's (the context
+    /// provider's `frame_offsets_read_rows`) an offset may read the row, and
+    /// any value that converts to a number is one.
+    fn expression(
+        &mut self,
+        offset: &ast::Expr,
+        units: WindowFrameUnits,
+    ) -> Result<Expr> {
+        let planned =
+            self.sql
+                .sql_expr_to_logical_expr(offset, self.schema, self.planner_context)?;
+        if self.sql.context_provider.frame_offsets_read_rows() {
+            return Ok(planned);
         }
+        if !planned.column_refs().is_empty() {
+            return Err(sqlstate_datafusion_err(
+                "42P10",
+                format!("argument of {units} must not contain variables"),
+            ));
+        }
+        if units != WindowFrameUnits::Range
+            && matches!(
+                planned.get_type(self.schema)?,
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
+            return Err(sqlstate_datafusion_err(
+                "42804",
+                format!("argument of {units} must be type bigint, not type text"),
+            ));
+        }
+        Ok(planned)
+    }
+
+    fn oracle_rules(&self) -> bool {
+        self.sql.context_provider.frame_offsets_read_rows()
     }
 }
 
-/// Lower a window frame clause. `plan_interval` reads a RANGE offset written
-/// as an interval.
+/// A frame offset as lowered: a constant of the frame's offset type, or an
+/// expression the query computes when it runs.
+enum FrameOffset {
+    Constant(ScalarValue),
+    Computed(Expr),
+}
+
+/// Lower a window frame clause, planning its offsets with `offsets`.
 pub(super) fn convert_window_frame(
     value: ast::WindowFrame,
-    plan_interval: &mut dyn FnMut(&ast::Interval) -> Result<ScalarValue>,
+    offsets: &mut dyn FrameOffsetPlanner,
 ) -> Result<WindowFrame> {
-    let start_bound = convert_window_frame_bound(
-        value.start_bound,
-        &value.units,
-        "starting",
-        plan_interval,
-    )?;
+    let units = convert_window_frame_units(value.units);
+    let start_bound =
+        convert_window_frame_bound(value.start_bound, units, "starting", offsets)?;
     let end_bound = match value.end_bound {
-        Some(bound) => {
-            convert_window_frame_bound(bound, &value.units, "ending", plan_interval)?
-        }
+        Some(bound) => convert_window_frame_bound(bound, units, "ending", offsets)?,
         None => WindowFrameBound::CurrentRow,
     };
     let exclude = value
@@ -85,7 +156,7 @@ pub(super) fn convert_window_frame(
     }
 
     Ok(WindowFrame::new_bounds_with_exclusion(
-        convert_window_frame_units(value.units),
+        units,
         start_bound,
         end_bound,
         exclude,
@@ -97,29 +168,39 @@ pub(super) fn convert_window_frame(
 /// unbounded, so a null offset is rejected rather than lowered.
 fn convert_window_frame_bound(
     value: ast::WindowFrameBound,
-    units: &ast::WindowFrameUnits,
+    units: WindowFrameUnits,
     end: &str,
-    plan_interval: &mut dyn FnMut(&ast::Interval) -> Result<ScalarValue>,
+    offsets: &mut dyn FrameOffsetPlanner,
 ) -> Result<WindowFrameBound> {
     Ok(match value {
         ast::WindowFrameBound::Preceding(Some(value)) => {
-            WindowFrameBound::Preceding(frame_bound_offset(
+            match frame_bound_offset(
                 sqlparser::arena::AstBox::into_owned(value),
                 units,
                 end,
-                plan_interval,
-            )?)
+                offsets,
+            )? {
+                FrameOffset::Constant(value) => WindowFrameBound::Preceding(value),
+                FrameOffset::Computed(offset) => {
+                    WindowFrameBound::PrecedingExpr(Box::new(offset))
+                }
+            }
         }
         ast::WindowFrameBound::Preceding(None) => {
             WindowFrameBound::Preceding(ScalarValue::UInt64(None))
         }
         ast::WindowFrameBound::Following(Some(value)) => {
-            WindowFrameBound::Following(frame_bound_offset(
+            match frame_bound_offset(
                 sqlparser::arena::AstBox::into_owned(value),
                 units,
                 end,
-                plan_interval,
-            )?)
+                offsets,
+            )? {
+                FrameOffset::Constant(value) => WindowFrameBound::Following(value),
+                FrameOffset::Computed(offset) => {
+                    WindowFrameBound::FollowingExpr(Box::new(offset))
+                }
+            }
         }
         ast::WindowFrameBound::Following(None) => {
             WindowFrameBound::Following(ScalarValue::UInt64(None))
@@ -128,19 +209,31 @@ fn convert_window_frame_bound(
     })
 }
 
+/// An offset read as a constant of its frame's offset type when it is
+/// written as one, and otherwise planned as the expression the query
+/// computes when it runs. A negative ROWS or GROUPS count is planned as an
+/// expression too: PostgreSQL raises it when the window starts, so a
+/// definition that holds one is still created.
 fn frame_bound_offset(
     value: ast::Expr,
-    units: &ast::WindowFrameUnits,
+    units: WindowFrameUnits,
     end: &str,
-    plan_interval: &mut dyn FnMut(&ast::Interval) -> Result<ScalarValue>,
-) -> Result<ScalarValue> {
-    if is_null_offset(&value) {
+    offsets: &mut dyn FrameOffsetPlanner,
+) -> Result<FrameOffset> {
+    if is_null_offset(&value) && !offsets.oracle_rules() {
         return Err(sqlstate_datafusion_err(
             "22004",
             format!("frame {end} offset must not be null"),
         ));
     }
-    convert_frame_bound_to_scalar_value(value, units, plan_interval)
+    let constant = match units {
+        WindowFrameUnits::Rows | WindowFrameUnits::Groups => row_offset(&value, end)?,
+        WindowFrameUnits::Range => range_offset(value.clone(), offsets)?,
+    };
+    match constant {
+        Some(value) => Ok(FrameOffset::Constant(value)),
+        None => offsets.expression(&value, units).map(FrameOffset::Computed),
+    }
 }
 
 fn is_null_offset(expr: &ast::Expr) -> bool {
@@ -156,108 +249,57 @@ fn is_null_offset(expr: &ast::Expr) -> bool {
     }
 }
 
-fn fold_integer_frame_offset(expr: &ast::Expr) -> Option<i128> {
-    match expr {
-        ast::Expr::Nested(inner) => fold_integer_frame_offset(inner),
+/// A ROWS or GROUPS offset written as a constant count: an integer literal,
+/// or a quoted integer (unknown-typed text, which the offset reads as
+/// `bigint`). `None` for any other offset (an expression, a fraction, a
+/// negative number), which the query computes when it runs, as PostgreSQL
+/// does: it evaluates such an offset when the window starts, raises a
+/// negative one then, and prints it back as written.
+fn row_offset(value: &ast::Expr, end: &str) -> Result<Option<ScalarValue>> {
+    match value {
         ast::Expr::Value(ValueWithSpan {
             value: ast::Value::Number(text, false),
             span: _,
-        }) => text.parse::<i128>().ok(),
-        ast::Expr::UnaryOp { op, expr, .. } => {
-            let value = fold_integer_frame_offset(expr)?;
-            match op {
-                ast::UnaryOperator::Plus => Some(value),
-                ast::UnaryOperator::Minus => value.checked_neg(),
-                _ => None,
-            }
-        }
-        ast::Expr::BinaryOp { left, op, right } => {
-            let left = fold_integer_frame_offset(left)?;
-            let right = fold_integer_frame_offset(right)?;
-            match op {
-                ast::BinaryOperator::Plus => left.checked_add(right),
-                ast::BinaryOperator::Minus => left.checked_sub(right),
-                ast::BinaryOperator::Multiply => left.checked_mul(right),
-                ast::BinaryOperator::Divide => left.checked_div(right),
-                ast::BinaryOperator::Modulo => left.checked_rem(right),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn convert_frame_bound_to_scalar_value(
-    value: ast::Expr,
-    units: &ast::WindowFrameUnits,
-    plan_interval: &mut dyn FnMut(&ast::Interval) -> Result<ScalarValue>,
-) -> Result<ScalarValue> {
-    match units {
-        ast::WindowFrameUnits::Rows | ast::WindowFrameUnits::Groups => row_offset(value),
-        ast::WindowFrameUnits::Range => range_offset(value, plan_interval),
-    }
-}
-
-fn row_offset(value: ast::Expr) -> Result<ScalarValue> {
-    if let Some(offset) = fold_integer_frame_offset(&value) {
-        if offset < 0 {
-            return plan_err!(
-                "Invalid window frame: frame offsets for ROWS / GROUPS must be non negative integers"
-            );
-        }
-        return ScalarValue::try_from_string(offset.to_string(), &DataType::UInt64);
-    }
-    let invalid = || {
-        plan_err!(
-            "Invalid window frame: frame offsets for ROWS / GROUPS must be non negative integers"
-        )
-    };
-    match value {
-        ast::Expr::Value(ValueWithSpan {
-            value: ast::Value::Number(value, false),
-            span: _,
-        }) => ScalarValue::try_from_string(value, &DataType::UInt64),
-        // A quoted offset is unknown-typed text, which a ROWS or GROUPS
-        // offset reads as `bigint`.
+        }) => Ok(text.parse::<u64>().ok().map(|count| ScalarValue::UInt64(Some(count)))),
         ast::Expr::Value(ValueWithSpan {
             value: ast::Value::SingleQuotedString(text),
             span: _,
         }) => match text.trim().parse::<i128>() {
             Ok(offset) if offset >= 0 => {
                 ScalarValue::try_from_string(offset.to_string(), &DataType::UInt64)
+                    .map(Some)
             }
-            _ => invalid(),
+            Ok(_) => Err(sqlstate_datafusion_err(
+                "22013",
+                format!("frame {end} offset must not be negative"),
+            )),
+            Err(_) => plan_err!(
+                "Invalid window frame: frame offsets for ROWS / GROUPS must be non negative integers"
+            ),
         },
-        _ => invalid(),
+        _ => Ok(None),
     }
 }
 
-/// A RANGE offset as a value of its literal's own type, which decides the
-/// ORDER BY keys it can measure: a number as the exact numeric literal the
-/// expression planner makes of it, a quoted string as unknown-typed text
-/// the key's offset type reads, and an interval literal or a cast to
-/// `interval` as `plan_interval` reads it. A cast of a number or a string
-/// otherwise keeps its operand's type.
+/// A RANGE offset written as a constant, as a value of its literal's own
+/// type, which decides the ORDER BY keys it can measure: a number as the
+/// exact numeric literal the expression planner makes of it, a quoted string
+/// as unknown-typed text the key's offset type reads, and an interval literal
+/// or a cast to `interval` as `offsets` reads it. A cast of a number or a
+/// string otherwise keeps its operand's type. `None` for an offset the query
+/// computes when it runs.
 fn range_offset(
     value: ast::Expr,
-    plan_interval: &mut dyn FnMut(&ast::Interval) -> Result<ScalarValue>,
-) -> Result<ScalarValue> {
-    if let Some(offset) = fold_integer_frame_offset(&value) {
-        return sql_number_literal(&offset.unsigned_abs().to_string(), offset < 0, true);
-    }
-    let invalid = || {
-        plan_err!(
-            "Invalid window frame: frame offsets for RANGE must be either a numeric value, a string value or an interval"
-        )
-    };
+    offsets: &mut dyn FrameOffsetPlanner,
+) -> Result<Option<ScalarValue>> {
     match value {
         ast::Expr::Nested(inner) => {
-            range_offset(sqlparser::arena::AstBox::into_owned(inner), plan_interval)
+            range_offset(sqlparser::arena::AstBox::into_owned(inner), offsets)
         }
         ast::Expr::Value(ValueWithSpan {
             value: ast::Value::Number(number, _),
             span: _,
-        }) => sql_number_literal(&number, false, true),
+        }) => sql_number_literal(&number, false, true).map(Some),
         ast::Expr::UnaryOp {
             op: op @ (ast::UnaryOperator::Minus | ast::UnaryOperator::Plus),
             expr,
@@ -266,14 +308,15 @@ fn range_offset(
             ast::Expr::Value(ValueWithSpan {
                 value: ast::Value::Number(number, _),
                 span: _,
-            }) => sql_number_literal(&number, op == ast::UnaryOperator::Minus, true),
-            _ => invalid(),
+            }) => sql_number_literal(&number, op == ast::UnaryOperator::Minus, true)
+                .map(Some),
+            _ => Ok(None),
         },
         ast::Expr::Value(ValueWithSpan {
             value: ast::Value::SingleQuotedString(text),
             span: _,
-        }) => Ok(ScalarValue::Utf8(Some(text))),
-        ast::Expr::Interval(interval) => plan_interval(&interval),
+        }) => Ok(Some(ScalarValue::Utf8(Some(text)))),
+        ast::Expr::Interval(interval) => offsets.interval(&interval),
         ast::Expr::Cast {
             expr, data_type, ..
         } => match (sqlparser::arena::AstBox::into_owned(expr), data_type) {
@@ -283,7 +326,7 @@ fn range_offset(
                     span,
                 }),
                 ast::DataType::Interval { .. },
-            ) => plan_interval(&ast::Interval {
+            ) => offsets.interval(&ast::Interval {
                 value: sqlparser::arena::AstBox::new(ast::Expr::Value(ValueWithSpan {
                     value: ast::Value::SingleQuotedString(text),
                     span,
@@ -299,10 +342,10 @@ fn range_offset(
                     span: _,
                 }),
                 _,
-            ) => Ok(ScalarValue::Utf8(Some(text))),
-            (operand, _) => range_offset(operand, plan_interval),
+            ) => Ok(Some(ScalarValue::Utf8(Some(text)))),
+            (operand, _) => range_offset(operand, offsets),
         },
-        _ => invalid(),
+        _ => Ok(None),
     }
 }
 
@@ -329,9 +372,41 @@ fn convert_window_frame_units(value: ast::WindowFrameUnits) -> WindowFrameUnits 
 mod tests {
     use super::*;
     use datafusion_common::{DataFusionError, DataFusionSqlStateError};
+    use datafusion_expr::expr::Placeholder;
 
-    fn no_intervals(interval: &ast::Interval) -> Result<ScalarValue> {
-        plan_err!("unexpected interval {interval}")
+    /// Reads an interval offset as `interval`, and plans an offset the
+    /// query computes as a placeholder named by the offset's SQL.
+    struct TestOffsets {
+        interval: Option<ScalarValue>,
+    }
+
+    impl FrameOffsetPlanner for TestOffsets {
+        fn interval(&mut self, interval: &ast::Interval) -> Result<Option<ScalarValue>> {
+            match &self.interval {
+                Some(value) => Ok(Some(value.clone())),
+                None => plan_err!("unexpected interval {interval}"),
+            }
+        }
+
+        fn expression(
+            &mut self,
+            offset: &ast::Expr,
+            _units: WindowFrameUnits,
+        ) -> Result<Expr> {
+            Ok(computed(&offset.to_string()))
+        }
+
+        fn oracle_rules(&self) -> bool {
+            false
+        }
+    }
+
+    fn computed(sql: &str) -> Expr {
+        Expr::Placeholder(Placeholder::new_with_field(sql.to_string(), None))
+    }
+
+    fn no_intervals() -> TestOffsets {
+        TestOffsets { interval: None }
     }
 
     fn range_frame(start: ast::Expr) -> ast::WindowFrame {
@@ -352,7 +427,7 @@ mod tests {
             exclude: None,
         };
         assert_eq!(
-            convert_window_frame(start, &mut no_intervals)
+            convert_window_frame(start, &mut no_intervals())
                 .unwrap_err()
                 .strip_backtrace(),
             "Error during planning: Invalid window frame: start bound cannot be UNBOUNDED FOLLOWING"
@@ -365,7 +440,7 @@ mod tests {
             exclude: None,
         };
         assert_eq!(
-            convert_window_frame(end, &mut no_intervals)
+            convert_window_frame(end, &mut no_intervals())
                 .unwrap_err()
                 .strip_backtrace(),
             "Error during planning: Invalid window frame: end bound cannot be UNBOUNDED PRECEDING"
@@ -384,7 +459,7 @@ mod tests {
             )))),
             exclude: None,
         };
-        let frame = convert_window_frame(input, &mut no_intervals)?;
+        let frame = convert_window_frame(input, &mut no_intervals())?;
         assert_eq!(frame.units, WindowFrameUnits::Rows);
         assert_eq!(
             frame.start_bound,
@@ -397,8 +472,10 @@ mod tests {
         Ok(())
     }
 
-    /// A quoted ROWS or GROUPS offset reads as `bigint`, and an interval is
-    /// no row count.
+    /// A quoted ROWS or GROUPS offset reads as `bigint`: a negative one is
+    /// PostgreSQL's 22013, text that is no integer an error. An interval is
+    /// no constant row count: it is planned as an expression, whose type the
+    /// coercion of the frame then refuses.
     #[test]
     fn quoted_row_offsets_read_as_integers() -> Result<()> {
         let rows = |offset: ast::Expr| ast::WindowFrame {
@@ -410,13 +487,26 @@ mod tests {
         let string = |text: &str| {
             ast::Expr::value(ast::Value::SingleQuotedString(text.to_string()))
         };
-        let frame = convert_window_frame(rows(string(" 3")), &mut no_intervals)?;
+        let frame = convert_window_frame(rows(string(" 3")), &mut no_intervals())?;
         assert_eq!(
             frame.start_bound,
             WindowFrameBound::Preceding(ScalarValue::UInt64(Some(3)))
         );
-        assert!(convert_window_frame(rows(string("-1")), &mut no_intervals).is_err());
-        assert!(convert_window_frame(rows(string("1 day")), &mut no_intervals).is_err());
+        let negative = match convert_window_frame(rows(string("-1")), &mut no_intervals())
+        {
+            Err(DataFusionError::External(error)) => error
+                .downcast_ref::<DataFusionSqlStateError>()
+                .map(|error| (error.sqlstate.clone(), error.message.clone())),
+            _ => None,
+        };
+        assert_eq!(
+            negative,
+            Some((
+                "22013".to_string(),
+                "frame starting offset must not be negative".to_string()
+            ))
+        );
+        assert!(convert_window_frame(rows(string("1 day")), &mut no_intervals()).is_err());
         let interval = ast::Expr::Interval(ast::Interval {
             value: ast::AstBox::new(string("3")),
             leading_field: None,
@@ -424,7 +514,65 @@ mod tests {
             last_field: None,
             fractional_seconds_precision: None,
         });
-        assert!(convert_window_frame(rows(interval), &mut no_intervals).is_err());
+        let frame = convert_window_frame(rows(interval.clone()), &mut no_intervals())?;
+        assert_eq!(
+            frame.start_bound,
+            WindowFrameBound::PrecedingExpr(Box::new(computed(&interval.to_string())))
+        );
+        Ok(())
+    }
+
+    /// An offset that is no constant of the frame's offset type is planned
+    /// as the expression the query computes when it runs: a bind parameter,
+    /// an expression over one, a fraction of a row count, and a negative
+    /// count, which PostgreSQL raises when the window starts.
+    #[test]
+    fn non_constant_offsets_are_computed_when_the_query_runs() -> Result<()> {
+        let placeholder =
+            || ast::Expr::value(ast::Value::Placeholder("$1".to_string()));
+        let number =
+            |text: &str| ast::Expr::value(ast::Value::Number(text.to_string(), false));
+        let negative_one = ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr: ast::AstBox::new(number("1")),
+            op_token: ast::AttachedToken::empty(),
+        };
+        let bind_plus_one = ast::Expr::BinaryOp {
+            left: ast::AstBox::new(placeholder()),
+            op: ast::BinaryOperator::Plus,
+            right: ast::AstBox::new(number("1")),
+        };
+        for units in [
+            ast::WindowFrameUnits::Rows,
+            ast::WindowFrameUnits::Groups,
+            ast::WindowFrameUnits::Range,
+        ] {
+            let is_range = units == ast::WindowFrameUnits::Range;
+            let mut offsets = vec![placeholder(), bind_plus_one.clone()];
+            if !is_range {
+                offsets.push(number("1.5"));
+                offsets.push(negative_one.clone());
+            }
+            for offset in offsets {
+                let frame = ast::WindowFrame {
+                    units: units.clone(),
+                    start_bound: ast::WindowFrameBound::Preceding(None),
+                    end_bound: Some(ast::WindowFrameBound::Following(Some(
+                        ast::AstBox::new(offset.clone()),
+                    ))),
+                    exclude: None,
+                };
+                let frame = convert_window_frame(frame, &mut no_intervals())?;
+                assert_eq!(
+                    frame.end_bound,
+                    WindowFrameBound::FollowingExpr(Box::new(computed(
+                        &offset.to_string()
+                    ))),
+                    "{units:?} {offset}"
+                );
+                assert!(!frame.is_causal());
+            }
+        }
         Ok(())
     }
 
@@ -441,7 +589,7 @@ mod tests {
                 end_bound: None,
                 exclude: None,
             };
-            let sqlstate = match convert_window_frame(frame, &mut no_intervals) {
+            let sqlstate = match convert_window_frame(frame, &mut no_intervals()) {
                 Err(DataFusionError::External(error)) => error
                     .downcast_ref::<DataFusionSqlStateError>()
                     .map(|error| error.sqlstate.clone()),
@@ -513,8 +661,12 @@ mod tests {
             ),
         ];
         for (offset, expected) in cases {
-            let frame =
-                convert_window_frame(range_frame(offset), &mut |_| Ok(interval.clone()))?;
+            let frame = convert_window_frame(
+                range_frame(offset),
+                &mut TestOffsets {
+                    interval: Some(interval.clone()),
+                },
+            )?;
             assert_eq!(frame.start_bound, WindowFrameBound::Preceding(expected));
         }
         Ok(())

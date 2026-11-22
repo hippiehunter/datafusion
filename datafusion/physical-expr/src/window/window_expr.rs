@@ -457,11 +457,16 @@ pub(crate) fn is_end_bound_safe(
 ///
 /// A `Result` indicating whether the end bound is safe for row-based window frames.
 fn is_end_bound_safe_for_rows(end_bound: &WindowFrameBound) -> Result<bool> {
-    if let WindowFrameBound::Following(value) = end_bound {
-        let zero = ScalarValue::new_zero(&value.data_type());
-        Ok(zero.map(|zero| value.eq(&zero)).unwrap_or(false))
-    } else {
-        Ok(true)
+    match end_bound {
+        WindowFrameBound::Following(value) => {
+            let zero = ScalarValue::new_zero(&value.data_type());
+            Ok(zero.map(|zero| value.eq(&zero)).unwrap_or(false))
+        }
+        // An offset computed when the query runs may reach past the row.
+        WindowFrameBound::FollowingExpr(_) => Ok(false),
+        WindowFrameBound::Preceding(_)
+        | WindowFrameBound::PrecedingExpr(_)
+        | WindowFrameBound::CurrentRow => Ok(true),
     }
 }
 
@@ -517,6 +522,10 @@ fn is_end_bound_safe_for_range(
                     .add(delta)
                     .map(|value| most_recent_row_value > value)
             }
+        }
+        // An offset computed when the query runs is unknown here.
+        WindowFrameBound::PrecedingExpr(_) | WindowFrameBound::FollowingExpr(_) => {
+            Ok(false)
         }
     }
 }

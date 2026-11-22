@@ -27,6 +27,7 @@ use std::vec;
 
 use arrow::datatypes::{TimeUnit::Nanosecond, *};
 use common::{MockContextProvider, SEQUENCE_ROWS_DRAW};
+use datafusion_common::error::FunctionCallFailureKind;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DFSchema, DataFusionError, DataFusionSqlStateError, Result, TableReference,
@@ -246,6 +247,71 @@ fn record_stream_expands_fields_without_duplicating_its_call() {
             Ok(TreeNodeRecursion::Continue)
         }).unwrap();
         count
+    }
+}
+
+/// PostgreSQL reads a multi-argument `unnest` in FROM as `ROWS FROM` of
+/// one-argument `unnest` calls, so a one-argument overload returning records
+/// composes with the others: each argument is one call, planned once.
+#[test]
+fn multi_argument_unnest_in_from_is_rows_from_of_one_argument_calls() {
+    let fields = Fields::from(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, true),
+    ]);
+    let rows_type = DataType::new_list(DataType::Struct(fields), false);
+    let mut context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    context.state.row_stream_function = Some(Arc::new(make_udf(
+        "unnest",
+        vec![DataType::Int64],
+        rows_type,
+    )));
+    for (sql, names) in [
+        (
+            "SELECT * FROM unnest(1, 2)",
+            vec!["id", "label", "id", "label"],
+        ),
+        (
+            "SELECT * FROM unnest(1, 2) WITH ORDINALITY AS t(a, b, c, d, n)",
+            vec!["a", "b", "c", "d", "n"],
+        ),
+        (
+            "SELECT * FROM ROWS FROM (unnest(1, 2), unnest(3))",
+            vec!["id", "label", "id", "label", "id", "label"],
+        ),
+    ] {
+        let stmt = DFParser::parse_sql(sql).unwrap().pop_front().unwrap();
+        let plan = SqlToRel::new(&context).statement_to_plan(stmt).unwrap();
+        assert_eq!(
+            plan.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>(),
+            names,
+            "{sql}"
+        );
+        let mut argument_counts = Vec::new();
+        plan.apply(|node| {
+            for expr in node.expressions() {
+                expr.apply(|expr| {
+                    if let datafusion_expr::Expr::ScalarFunction(f) = expr
+                        && f.func.name() == "unnest"
+                    {
+                        argument_counts.push(f.args.len());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert!(
+            argument_counts.len() == names.len() / 2 && argument_counts.iter().all(|n| *n == 1),
+            "{sql}: {argument_counts:?}"
+        );
     }
 }
 
@@ -7630,14 +7696,25 @@ fn error_message_test(sql: &str, err_msg_starts_with: &str) {
 
 #[test]
 fn test_error_message_invalid_scalar_function_signature() {
-    error_message_test(
-        "select sqrt()",
-        "Error during planning: 'sqrt' does not support zero arguments",
-    );
-    error_message_test(
-        "select sqrt(1, 2)",
-        "Error during planning: Failed to coerce arguments",
-    );
+    // A call its function takes no such count of is refused as that call,
+    // typed, for whoever words it to name: the written name, the argument
+    // types, and the counts the function takes.
+    for (sql, count) in [("select sqrt()", 0), ("select sqrt(1, 2)", 2)] {
+        let error = logical_plan(sql).expect_err("query should have failed");
+        let failure = error
+            .function_call_failure()
+            .unwrap_or_else(|| panic!("{sql}: an untyped refusal {error}"));
+        assert_eq!(failure.name_parts, vec!["sqrt".to_string()], "{sql}");
+        assert_eq!(failure.argument_types.len(), count, "{sql}");
+        assert!(
+            matches!(
+                failure.kind,
+                FunctionCallFailureKind::ArgumentCount(accepted) if !accepted.accepts(count)
+            ),
+            "{sql}: {:?}",
+            failure.kind
+        );
+    }
 }
 
 #[test]
@@ -8394,7 +8471,10 @@ mod postgres_clause_analysis {
     use datafusion_functions_aggregate::count::count_udaf;
     use datafusion_functions_aggregate::percentile_cont::percentile_cont_udaf;
     use datafusion_sql::parser::DFParser;
-    use datafusion_sql::planner::{ExprPlanner, PlannerResult, RawCastExpr, SqlToRel};
+    use datafusion_sql::planner::{
+        ExprPlanner, PlannerResult, RawCastExpr, SqlJsonAggregate, SqlJsonFunction,
+        SqlJsonItemType, SqlJsonKeyword, SqlJsonKeywordCall, SqlToRel,
+    };
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{logical_plan, make_udf};
@@ -8402,8 +8482,8 @@ mod postgres_clause_analysis {
 
     const WRITTEN_CAST_KEY: &str = "test.written_cast";
 
-    /// An aggregate registered under a SQL/JSON aggregate's name, which
-    /// planning resolves and never runs.
+    /// The aggregate a SQL/JSON aggregate form is implemented by, which
+    /// planning reaches and never runs.
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct JsonAggregateStub {
         name: &'static str,
@@ -8439,19 +8519,136 @@ mod postgres_clause_analysis {
                 signature: Signature::variadic_any(Volatility::Immutable),
             }))
         };
+        // The forms are implemented outside the callable functions: no
+        // function or aggregate of these names is registered.
         MockSessionState::default()
-            .with_scalar_function(Arc::new(make_udf(
-                "json_member_key",
-                vec![DataType::Utf8],
-                DataType::Utf8,
-            )))
-            .with_scalar_function(Arc::new(make_udf(
-                "json_member_value",
-                vec![DataType::Int32],
-                DataType::Utf8,
-            )))
-            .with_aggregate_function(aggregate("json_objectagg"))
-            .with_aggregate_function(aggregate("json_arrayagg"))
+            .with_sql_json_function(
+                SqlJsonFunction::MemberKey,
+                Arc::new(make_udf("json_member_key", vec![DataType::Utf8], DataType::Utf8)),
+            )
+            .with_sql_json_function(
+                SqlJsonFunction::MemberValue,
+                Arc::new(make_udf(
+                    "json_member_value",
+                    vec![DataType::Int32],
+                    DataType::Utf8,
+                )),
+            )
+            .with_sql_json_aggregate(SqlJsonAggregate::ObjectAgg, aggregate("json_objectagg"))
+            .with_sql_json_aggregate(SqlJsonAggregate::ArrayAgg, aggregate("json_arrayagg"))
+    }
+
+    /// The SQL/JSON aggregates are grammar: only the unquoted, unqualified
+    /// keyword plans the form, and a quoted or schema-qualified call of the
+    /// name is an ordinary call no function answers to, as PostgreSQL
+    /// refuses it with 42883 (astrm/ora/W0D/03 A9, A10; astrm/ora/FORK2/01
+    /// N19-N22).
+    #[test]
+    fn sql_json_aggregates_are_reached_by_their_grammar_only() -> Result<()> {
+        for sql in [
+            "SELECT JSON_ARRAYAGG(age) FROM person",
+            "SELECT json_arrayagg(age) FROM person",
+            "SELECT JSON_OBJECTAGG(first_name : age) FROM person",
+            "SELECT JSON_ARRAYAGG(age) OVER (PARTITION BY state) FROM person",
+        ] {
+            plan_with_state(sql, sql_json_state())?;
+        }
+        for sql in [
+            "SELECT \"json_arrayagg\"(age) FROM person",
+            "SELECT pg_catalog.json_arrayagg(age) FROM person",
+            "SELECT \"json_objectagg\"(first_name, age) FROM person",
+            "SELECT pg_catalog.json_objectagg(first_name, age) FROM person",
+            "SELECT \"json_member_value\"(age) FROM person",
+        ] {
+            assert!(plan_with_state(sql, sql_json_state()).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    /// `IS JSON` is grammar: its implementation is the one the provider hands
+    /// the planner for the item type and the uniqueness constraint, and no
+    /// function of a predicate's name is reached by the predicate or by a
+    /// call (PostgreSQL 18: astrm/ora/FORK2/07 M1).
+    #[test]
+    fn is_json_is_reached_through_its_typed_hook() -> Result<()> {
+        let predicate = Arc::new(make_udf(
+            "object_with_unique_keys_predicate",
+            vec![DataType::Utf8],
+            DataType::Boolean,
+        ));
+        let state = || {
+            sql_json_state().with_sql_json_predicate(
+                SqlJsonItemType::Object,
+                true,
+                Arc::clone(&predicate),
+            )
+        };
+        let plan = plan_with_state(
+            "SELECT first_name IS JSON OBJECT WITH UNIQUE KEYS FROM person",
+            state(),
+        )?;
+        assert!(
+            format!("{plan}").contains("object_with_unique_keys_predicate"),
+            "{plan}"
+        );
+        for sql in [
+            "SELECT first_name IS JSON OBJECT FROM person",
+            "SELECT first_name IS JSON FROM person",
+            "SELECT object_with_unique_keys_predicate(first_name) FROM person",
+            "SELECT is_json_object_with_unique_keys(first_name) FROM person",
+        ] {
+            assert!(plan_with_state(sql, state()).is_err(), "{sql}");
+        }
+        Ok(())
+    }
+
+    /// How a call naming a SQL/JSON keyword reads where it is no form is the
+    /// provider's dialect data: by default an ordinary call; the form itself
+    /// for a keyword Oracle reads quoted as its built-in
+    /// (astrm/ora/FORK2/08 Q16); and for PostgreSQL's unquoted
+    /// `json_object(...)` the function of that name in `pg_catalog`,
+    /// whatever else the search path holds (astrm/ora/FORK2/01 N25).
+    #[test]
+    fn a_sql_json_keyword_call_reads_as_the_provider_says() -> Result<()> {
+        let quoted = "SELECT \"json_arrayagg\"(age) FROM person";
+        assert!(plan_with_state(quoted, sql_json_state()).is_err());
+        let form = || {
+            sql_json_state().with_sql_json_keyword_call(
+                SqlJsonKeyword::JsonArrayAgg,
+                true,
+                SqlJsonKeywordCall::Form,
+            )
+        };
+        let plan = plan_with_state(quoted, form())?;
+        assert!(format!("{plan}").contains("json_arrayagg"), "{plan}");
+        // A qualified name is never the form, whatever a quoted one reads as.
+        assert!(
+            plan_with_state("SELECT pg_catalog.json_arrayagg(age) FROM person", form())
+                .is_err()
+        );
+        let system = Arc::new(make_udf(
+            "pg_catalog.json_object",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+        ));
+        let user = Arc::new(make_udf("json_object", vec![DataType::Utf8], DataType::Utf8));
+        let state = || {
+            sql_json_state()
+                .with_scalar_function(Arc::clone(&system))
+                .with_scalar_function(Arc::clone(&user))
+        };
+        let plan = plan_with_state("SELECT json_object(first_name) FROM person", state())?;
+        assert!(!format!("{plan}").contains("pg_catalog.json_object"), "{plan}");
+        let plan = plan_with_state(
+            "SELECT json_object(first_name) FROM person",
+            state().with_sql_json_keyword_call(
+                SqlJsonKeyword::JsonObject,
+                false,
+                SqlJsonKeywordCall::SchemaCall("pg_catalog"),
+            ),
+        )?;
+        assert!(format!("{plan}").contains("pg_catalog.json_object"), "{plan}");
+        Ok(())
     }
 
     /// Marks a written cast the way a host records how an expression was

@@ -16,9 +16,9 @@
 // under the License.
 
 use crate::{logical_plan, logical_plan_with_dialect};
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion_common::{
-    ParamValues, ScalarValue, assert_contains,
+    DataFusionError, DataFusionSqlStateError, ParamValues, ScalarValue, assert_contains,
     metadata::{ScalarAndMetadata, format_type_and_metadata},
 };
 use datafusion_expr::{LogicalPlan, Prepare, Statement};
@@ -1091,4 +1091,113 @@ fn test_prepare_statement_bad_list_idx() {
         err.to_string(),
         "Error during planning: Failed to parse placeholder id: invalid digit found in string"
     );
+}
+
+/// A parameter as a window frame offset is typed by its frame, as
+/// PostgreSQL types it (`pg_prepared_statements.parameter_types`): a ROWS
+/// or GROUPS count is a `bigint`, a RANGE offset the in-range type of the
+/// ORDER BY key (the key's own integer type, `float8`, an interval for a
+/// timestamp), and an expression over a parameter types it by its operand.
+/// The offset stays an expression of the plan, which binding a value
+/// reaches.
+#[test]
+fn frame_offset_parameters_take_their_frame_offset_type() {
+    let interval = DataType::Interval(IntervalUnit::MonthDayNano);
+    for (sql, expected) in [
+        (
+            "SELECT sum(age) OVER (ORDER BY age ROWS $1 PRECEDING) FROM person",
+            vec![("$1", DataType::Int64)],
+        ),
+        (
+            "SELECT count(*) OVER (ORDER BY age GROUPS BETWEEN $1 PRECEDING AND $2 FOLLOWING) FROM person",
+            vec![("$1", DataType::Int64), ("$2", DataType::Int64)],
+        ),
+        (
+            "SELECT sum(age) OVER (ORDER BY age RANGE BETWEEN CURRENT ROW AND $1 FOLLOWING) FROM person",
+            vec![("$1", DataType::Int32)],
+        ),
+        (
+            "SELECT sum(age) OVER (ORDER BY salary RANGE $1 PRECEDING) FROM person",
+            vec![("$1", DataType::Float64)],
+        ),
+        (
+            "SELECT count(*) OVER (ORDER BY birth_date RANGE $1 PRECEDING) FROM person",
+            vec![("$1", interval.clone())],
+        ),
+        (
+            "SELECT sum(age) OVER (ORDER BY age ROWS $1 + 1 PRECEDING) FROM person",
+            vec![("$1", DataType::Int32)],
+        ),
+    ] {
+        let plan = logical_plan(sql).unwrap();
+        let expected: HashMap<String, Option<DataType>> = expected
+            .into_iter()
+            .map(|(id, data_type)| (id.to_string(), Some(data_type)))
+            .collect();
+        assert_eq!(plan.get_parameter_types().unwrap(), expected, "{sql}");
+    }
+
+    let plan =
+        logical_plan("SELECT sum(age) OVER (ORDER BY age ROWS $1 PRECEDING) FROM person")
+            .unwrap();
+    assert_contains!(plan.to_string(), "ROWS BETWEEN $1 PRECEDING AND CURRENT ROW");
+    let bound = plan
+        .with_param_values(vec![ScalarValue::Int64(Some(2))])
+        .unwrap();
+    assert_contains!(
+        bound.to_string(),
+        "ROWS BETWEEN Int64(2) PRECEDING AND CURRENT ROW"
+    );
+}
+
+/// Under PostgreSQL's rules a text parameter is no ROWS count (SQLSTATE
+/// 42804, as its coercion to bigint reports).
+#[test]
+fn a_text_rows_offset_is_refused() {
+    let error = logical_plan(
+        "PREPARE p(TEXT) AS SELECT sum(age) OVER (ORDER BY age ROWS $1 PRECEDING) FROM person",
+    )
+    .unwrap_err();
+    let refused = match error.find_root() {
+        DataFusionError::External(error) => error
+            .downcast_ref::<DataFusionSqlStateError>()
+            .map(|error| (error.sqlstate.clone(), error.message.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        refused,
+        Some((
+            "42804".to_string(),
+            "argument of ROWS must be type bigint, not type text".to_string()
+        ))
+    );
+}
+
+/// As in PostgreSQL, a frame offset may not read a column of the row
+/// (SQLSTATE 42P10).
+#[test]
+fn frame_offset_reading_a_column_is_refused() {
+    for (sql, units) in [
+        (
+            "SELECT sum(age) OVER (ORDER BY age ROWS age PRECEDING) FROM person",
+            "ROWS",
+        ),
+        (
+            "SELECT sum(age) OVER (ORDER BY age RANGE BETWEEN CURRENT ROW AND age + 1 FOLLOWING) FROM person",
+            "RANGE",
+        ),
+    ] {
+        let error = logical_plan(sql).unwrap_err();
+        let sqlstate = match error.find_root() {
+            DataFusionError::External(error) => error
+                .downcast_ref::<DataFusionSqlStateError>()
+                .map(|error| error.sqlstate.clone()),
+            _ => None,
+        };
+        assert_eq!(sqlstate.as_deref(), Some("42P10"), "{sql}");
+        assert_contains!(
+            error.to_string(),
+            format!("argument of {units} must not contain variables")
+        );
+    }
 }

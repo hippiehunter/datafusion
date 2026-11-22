@@ -57,7 +57,7 @@ impl<T> ParserResultExt<T> for Result<T, ParserError> {
 macro_rules! parser_err {
     ($MSG:expr $(; diagnostic = $DIAG:expr)?) => {{
 
-        let err = parser_error(&ParserError::ParserError($MSG.to_string()));
+        let err = parser_error(&ParserError::unlocated($MSG.to_string()));
         $(
             let err = err.with_diagnostic($DIAG);
         )?
@@ -1333,9 +1333,8 @@ impl<'a> DFParser<'a> {
                             columns.extend(cols);
 
                             if !cons.is_empty() {
-                                return sql_err!(ParserError::ParserError(
-                                    "Constraints on Partition Columns are not supported"
-                                        .to_string(),
+                                return sql_err!(ParserError::unlocated(
+                                    "Constraints on Partition Columns are not supported",
                                 ));
                             }
                         }
@@ -1360,13 +1359,13 @@ impl<'a> DFParser<'a> {
 
         // Validations: location and file_type are required
         if builder.file_type.is_none() {
-            return sql_err!(ParserError::ParserError(
-                "Missing STORED AS clause in CREATE EXTERNAL TABLE statement".into(),
+            return sql_err!(ParserError::unlocated(
+                "Missing STORED AS clause in CREATE EXTERNAL TABLE statement",
             ));
         }
         if builder.location.is_none() {
-            return sql_err!(ParserError::ParserError(
-                "Missing LOCATION clause in CREATE EXTERNAL TABLE statement".into(),
+            return sql_err!(ParserError::unlocated(
+                "Missing LOCATION clause in CREATE EXTERNAL TABLE statement",
             ));
         }
 

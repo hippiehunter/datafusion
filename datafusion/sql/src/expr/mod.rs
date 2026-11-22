@@ -43,8 +43,8 @@ use datafusion_expr::{
 
 use crate::planner::{
     PlannerContext, PlannerResult, RawBinaryExpr, RawCastExpr, RawDistinctFromExpr,
-    RawFieldAccessExpr, RawSubscriptExpr, SqlSyntaxCall, SqlToRel, SubscriptStep,
-    TrimSide, claimed_cast,
+    RawFieldAccessExpr, RawSubscriptExpr, SqlJsonItemType, SqlSyntaxCall, SqlToRel,
+    SubscriptStep, TrimSide, claimed_cast,
 };
 
 mod binary_op;
@@ -465,15 +465,11 @@ impl SqlToRel<'_> {
             operand = typed;
         }
         let (_, operand_field) = operand.to_field(schema)?;
+        let slot = Expr::quantified_operand(&operand_field);
         let comparisons = elements
             .into_iter()
             .map(|element| {
-                self.build_logical_expr(
-                    compare_op.clone(),
-                    Expr::QuantifiedOperand(Arc::clone(&operand_field)),
-                    element,
-                    schema,
-                )
+                self.build_logical_expr(compare_op.clone(), slot.clone(), element, schema)
             })
             .collect::<Result<Vec<_>>>()?;
         let source = QuantifiedSource::Comparisons(comparisons);
@@ -856,14 +852,19 @@ impl SqlToRel<'_> {
                     planner_context,
                 )?;
 
-                // The predicate type and the uniqueness constraint are
-                // independent, so each combination names its own function.
-                let base = match json_predicate_type {
-                    Some(sqlparser::ast::JsonPredicateType::Array) => "is_json_array",
-                    Some(sqlparser::ast::JsonPredicateType::Object) => "is_json_object",
-                    Some(sqlparser::ast::JsonPredicateType::Scalar) => "is_json_scalar",
-                    Some(sqlparser::ast::JsonPredicateType::Value) => "is_json_value",
-                    None => "is_json",
+                // The predicate is grammar: the context provider hands the
+                // planner its implementation for the item type and the
+                // uniqueness constraint, which no ordinary call reaches.
+                let item_type = match json_predicate_type {
+                    Some(sqlparser::ast::JsonPredicateType::Array) => SqlJsonItemType::Array,
+                    Some(sqlparser::ast::JsonPredicateType::Object) => {
+                        SqlJsonItemType::Object
+                    }
+                    Some(sqlparser::ast::JsonPredicateType::Scalar) => {
+                        SqlJsonItemType::Scalar
+                    }
+                    Some(sqlparser::ast::JsonPredicateType::Value) => SqlJsonItemType::Value,
+                    None => SqlJsonItemType::Any,
                 };
                 let unique = matches!(
                     unique_keys,
@@ -871,25 +872,16 @@ impl SqlToRel<'_> {
                         sqlparser::ast::JsonPredicateUniqueKeyConstraint::WithUniqueKeys
                     )
                 );
-                let owned_name;
-                let func_name = if unique {
-                    owned_name = format!("{base}_with_unique_keys");
-                    owned_name.as_str()
-                } else {
-                    base
+                let Some(func) = self
+                    .context_provider
+                    .get_sql_json_predicate(item_type, unique)
+                else {
+                    return not_impl_err!(
+                        "IS JSON {item_type:?} (unique keys: {unique}) is not implemented"
+                    );
                 };
-
-                // Try to get the function from the context provider
-                let is_json_expr = if let Some(func) =
-                    self.context_provider.get_function_meta(func_name)
-                {
-                    Expr::ScalarFunction(ScalarFunction::new_udf(func, vec![inner_expr]))
-                } else {
-                    // Fall back to a stub function call if the function is not registered
-                    not_impl_err!(
-                        "IS JSON predicate function '{func_name}' not registered"
-                    )?
-                };
+                let is_json_expr =
+                    Expr::ScalarFunction(ScalarFunction::new_udf(func, vec![inner_expr]));
 
                 // Apply negation if needed
                 if *negated {

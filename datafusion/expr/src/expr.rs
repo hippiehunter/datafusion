@@ -28,7 +28,10 @@ use crate::expr_fn::binary_expr;
 use crate::function::WindowFunctionSimplification;
 use crate::logical_plan::Subquery;
 use crate::{AggregateUDF, Volatility};
-use crate::{ExprSchemable, Operator, Signature, WindowFrame, WindowUDF};
+use crate::{
+    ExprSchemable, Operator, Signature, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowUDF,
+};
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cse::{HashNode, NormalizeEq, Normalizeable};
@@ -37,7 +40,7 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, HashMap, Result, ScalarValue, Spans, TableReference,
+    Column, DFSchema, HashMap, Result, ScalarValue, Spans, TableReference, internal_err,
 };
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
 
@@ -365,7 +368,12 @@ pub enum Expr {
     /// [`AllExpr`] whose source is [`QuantifiedSource::Comparisons`], in the
     /// comparisons of that source: the operand evaluated once by the
     /// quantified comparison, typed as the field it carries. It appears
-    /// nowhere else.
+    /// nowhere else. The field is the operand's type, nullability and
+    /// metadata under the name [`QUANTIFIED_OPERAND_NAME`], built by
+    /// [`Expr::quantified_operand`]: the operand's own name is no part of the
+    /// slot, so a stored comparison list equals the same list planned again
+    /// after its operand column is renamed. Its type is the operand's type
+    /// ([`QuantifiedSource::check_operand_slots`]).
     QuantifiedOperand(FieldRef),
     /// Scalar subquery
     ScalarSubquery(Subquery),
@@ -1299,6 +1307,66 @@ pub enum QuantifiedSource {
     Comparisons(Vec<Expr>),
 }
 
+impl QuantifiedSource {
+    /// Check that every slot of `comparisons` stands for an operand of type
+    /// `operand`: each [`Expr::QuantifiedOperand`] they read (a list nested
+    /// in an element reads its own operand's slots, and is checked when it
+    /// is typed) has the operand's type. A comparison was planned for the
+    /// pair (operand type, element type); a pass that changes the operand's
+    /// type without planning the comparisons again for the new pair leaves
+    /// them comparing a value of another type, which this refuses rather
+    /// than let a conversion chosen for the old pair run.
+    pub fn check_operand_slots(comparisons: &[Expr], operand: &DataType) -> Result<()> {
+        fn check(expr: &Expr, operand: &DataType) -> Result<()> {
+            expr.apply(|expr| match expr {
+                Expr::QuantifiedOperand(slot) => {
+                    if slot.data_type() != operand {
+                        return internal_err!(
+                            "a quantified comparison list reads its operand as {} but the operand is {operand}",
+                            slot.data_type()
+                        );
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                }
+                Expr::AnyExpr(AnyExpr {
+                    expr: nested,
+                    source: QuantifiedSource::Comparisons(_),
+                    ..
+                })
+                | Expr::AllExpr(AllExpr {
+                    expr: nested,
+                    source: QuantifiedSource::Comparisons(_),
+                    ..
+                }) => {
+                    check(nested, operand)?;
+                    Ok(TreeNodeRecursion::Jump)
+                }
+                _ => Ok(TreeNodeRecursion::Continue),
+            })
+            .map(|_| ())
+        }
+        comparisons
+            .iter()
+            .try_for_each(|comparison| check(comparison, operand))
+    }
+}
+
+impl Expr {
+    /// The slot ([`Expr::QuantifiedOperand`]) standing for an operand whose
+    /// field is `operand` in the comparisons of its list: the operand's type,
+    /// nullability and metadata, under [`QUANTIFIED_OPERAND_NAME`].
+    pub fn quantified_operand(operand: &Field) -> Expr {
+        Expr::QuantifiedOperand(Arc::new(
+            Field::new(
+                QUANTIFIED_OPERAND_NAME,
+                operand.data_type().clone(),
+                operand.is_nullable(),
+            )
+            .with_metadata(operand.metadata().clone()),
+        ))
+    }
+}
+
 /// ANY comparison expression (x op ANY(...))
 ///
 /// ANY and SOME are semantically equivalent per SQL standard.
@@ -2123,6 +2191,9 @@ impl Expr {
                 | Expr::SimilarTo(Like { expr, pattern, .. }) => {
                     rewrite_placeholder(pattern.as_mut(), expr.as_ref(), schema)?;
                 }
+                Expr::WindowFunction(window) => {
+                    infer_frame_offset_placeholders(&mut window.params, schema)?;
+                }
                 Expr::Placeholder(_) => {
                     has_placeholder = true;
                 }
@@ -2834,6 +2905,55 @@ fn rewrite_placeholder(expr: &mut Expr, other: &Expr, schema: &DFSchema) -> Resu
             }
         }
     };
+    Ok(())
+}
+
+/// Give a bare parameter of unspecified type written as a frame offset the
+/// type its frame measures by ([`WindowFrameUnits::computed_offset_type`]),
+/// as PostgreSQL types `ROWS $1 PRECEDING` (`bigint`) and `RANGE $1
+/// PRECEDING` (the ORDER BY key's offset type: the key's own field, metadata
+/// included, when the offset is of the key's type).
+fn infer_frame_offset_placeholders(
+    params: &mut WindowFunctionParams,
+    schema: &DFSchema,
+) -> Result<()> {
+    let untyped = |bound: &WindowFrameBound| {
+        matches!(
+            bound.computed_offset(),
+            Some(Expr::Placeholder(Placeholder { field: None, .. }))
+        )
+    };
+    let frame = &mut params.window_frame;
+    if !untyped(&frame.start_bound) && !untyped(&frame.end_bound) {
+        return Ok(());
+    }
+    let key = match (frame.units, params.order_by.as_slice()) {
+        (WindowFrameUnits::Range, [key]) => Some(key.expr.to_field(schema)?.1),
+        _ => None,
+    };
+    let Some(offset_type) = frame
+        .units
+        .computed_offset_type(key.as_ref().map(|key| key.data_type()))
+    else {
+        return Ok(());
+    };
+    let field: FieldRef = match key {
+        Some(key) if *key.data_type() == offset_type => {
+            key.as_ref().clone().with_nullable(true).into()
+        }
+        _ => Arc::new(Field::new("", offset_type, true)),
+    };
+    for bound in [&mut frame.start_bound, &mut frame.end_bound] {
+        if let WindowFrameBound::PrecedingExpr(offset)
+        | WindowFrameBound::FollowingExpr(offset) = bound
+            && let Expr::Placeholder(Placeholder {
+                field: placeholder @ None,
+                ..
+            }) = offset.as_mut()
+        {
+            *placeholder = Some(Arc::clone(&field));
+        }
+    }
     Ok(())
 }
 

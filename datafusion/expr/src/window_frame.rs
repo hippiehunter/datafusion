@@ -23,10 +23,12 @@
 //! - An ending frame boundary,
 //! - An EXCLUDE clause.
 
-use crate::{expr::Sort, lit};
+use crate::{Expr, expr::Sort, lit};
 use std::fmt::{self, Formatter};
 use std::hash::Hash;
 
+use arrow::datatypes::{DataType, IntervalUnit};
+use datafusion_common::tree_node::{Transformed, TreeNodeContainer, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, plan_err};
 
 /// The frame specification determines which output rows are read by an aggregate
@@ -157,25 +159,12 @@ impl WindowFrame {
     /// `3 ROWS PRECEDING AND 2 ROWS FOLLOWING` -->
     /// `2 ROWS PRECEDING AND 3 ROWS FOLLOWING`
     pub fn reverse(&self) -> Self {
-        let start_bound = match &self.end_bound {
-            WindowFrameBound::Preceding(value) => {
-                WindowFrameBound::Following(value.clone())
-            }
-            WindowFrameBound::Following(value) => {
-                WindowFrameBound::Preceding(value.clone())
-            }
-            WindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
-        };
-        let end_bound = match &self.start_bound {
-            WindowFrameBound::Preceding(value) => {
-                WindowFrameBound::Following(value.clone())
-            }
-            WindowFrameBound::Following(value) => {
-                WindowFrameBound::Preceding(value.clone())
-            }
-            WindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
-        };
-        Self::new_bounds_with_exclusion(self.units, start_bound, end_bound, self.exclude)
+        Self::new_bounds_with_exclusion(
+            self.units,
+            self.end_bound.reverse(),
+            self.start_bound.reverse(),
+            self.exclude,
+        )
     }
 
     /// Get whether window frame is causal
@@ -216,6 +205,9 @@ impl WindowFrame {
                         zero.map(|zero| value.eq(&zero)).unwrap_or(false)
                     }
                 }
+                // An offset computed when the query runs may reach past the
+                // current row.
+                WindowFrameBound::FollowingExpr(_) => false,
                 _ => true,
             },
             WindowFrameUnits::Range | WindowFrameUnits::Groups => match &end_bound {
@@ -322,14 +314,55 @@ pub enum WindowFrameBound {
     /// 5. UNBOUNDED FOLLOWING
     ///    The frame boundary is the last row in the partition.
     Following(ScalarValue),
+    /// 2. `<expr>` PRECEDING whose offset the query computes when it runs: a
+    ///    bind parameter, or any other expression that reads no column of the
+    ///    row, evaluated once each time the window starts. Its value must be a
+    ///    non-null, non-negative value of the frame's offset type
+    ///    ([`WindowFrameUnits::computed_offset_type`]); the engine evaluating
+    ///    the frame raises the error for one that is not.
+    PrecedingExpr(Box<Expr>),
+    /// 4. `<expr>` FOLLOWING whose offset the query computes when it runs.
+    FollowingExpr(Box<Expr>),
 }
 
 impl WindowFrameBound {
     pub fn is_unbounded(&self) -> bool {
         match self {
             WindowFrameBound::Preceding(elem) => elem.is_null(),
-            WindowFrameBound::CurrentRow => false,
+            WindowFrameBound::CurrentRow
+            | WindowFrameBound::PrecedingExpr(_)
+            | WindowFrameBound::FollowingExpr(_) => false,
             WindowFrameBound::Following(elem) => elem.is_null(),
+        }
+    }
+
+    /// The bound at the same distance on the other side of the current row.
+    pub fn reverse(&self) -> Self {
+        match self {
+            WindowFrameBound::Preceding(value) => {
+                WindowFrameBound::Following(value.clone())
+            }
+            WindowFrameBound::Following(value) => {
+                WindowFrameBound::Preceding(value.clone())
+            }
+            WindowFrameBound::PrecedingExpr(offset) => {
+                WindowFrameBound::FollowingExpr(offset.clone())
+            }
+            WindowFrameBound::FollowingExpr(offset) => {
+                WindowFrameBound::PrecedingExpr(offset.clone())
+            }
+            WindowFrameBound::CurrentRow => WindowFrameBound::CurrentRow,
+        }
+    }
+
+    /// The offset expression of a bound computed when the query runs.
+    pub fn computed_offset(&self) -> Option<&Expr> {
+        match self {
+            WindowFrameBound::PrecedingExpr(offset)
+            | WindowFrameBound::FollowingExpr(offset) => Some(offset),
+            WindowFrameBound::Preceding(_)
+            | WindowFrameBound::CurrentRow
+            | WindowFrameBound::Following(_) => None,
         }
     }
 }
@@ -352,7 +385,77 @@ impl fmt::Display for WindowFrameBound {
                     write!(f, "{n} FOLLOWING")
                 }
             }
+            WindowFrameBound::PrecedingExpr(offset) => write!(f, "{offset} PRECEDING"),
+            WindowFrameBound::FollowingExpr(offset) => write!(f, "{offset} FOLLOWING"),
         }
+    }
+}
+
+/// The offset expressions of a frame's bounds are children of the window
+/// call that holds the frame: a rewrite of the call's expressions (binding a
+/// parameter, inferring its type, coercing it) reaches them.
+impl<'a> TreeNodeContainer<'a, Expr> for WindowFrameBound {
+    fn apply_elements<F: FnMut(&'a Expr) -> Result<TreeNodeRecursion>>(
+        &'a self,
+        f: F,
+    ) -> Result<TreeNodeRecursion> {
+        match self {
+            WindowFrameBound::PrecedingExpr(offset)
+            | WindowFrameBound::FollowingExpr(offset) => offset.apply_elements(f),
+            WindowFrameBound::Preceding(_)
+            | WindowFrameBound::CurrentRow
+            | WindowFrameBound::Following(_) => Ok(TreeNodeRecursion::Continue),
+        }
+    }
+
+    fn map_elements<F: FnMut(Expr) -> Result<Transformed<Expr>>>(
+        self,
+        f: F,
+    ) -> Result<Transformed<Self>> {
+        Ok(match self {
+            WindowFrameBound::PrecedingExpr(offset) => offset
+                .map_elements(f)?
+                .update_data(WindowFrameBound::PrecedingExpr),
+            WindowFrameBound::FollowingExpr(offset) => offset
+                .map_elements(f)?
+                .update_data(WindowFrameBound::FollowingExpr),
+            bound => Transformed::no(bound),
+        })
+    }
+}
+
+impl<'a> TreeNodeContainer<'a, Expr> for WindowFrame {
+    fn apply_elements<F: FnMut(&'a Expr) -> Result<TreeNodeRecursion>>(
+        &'a self,
+        mut f: F,
+    ) -> Result<TreeNodeRecursion> {
+        self.start_bound
+            .apply_elements(&mut f)?
+            .visit_sibling(|| self.end_bound.apply_elements(f))
+    }
+
+    fn map_elements<F: FnMut(Expr) -> Result<Transformed<Expr>>>(
+        self,
+        f: F,
+    ) -> Result<Transformed<Self>> {
+        let Self {
+            units,
+            start_bound,
+            end_bound,
+            exclude,
+            causal,
+        } = self;
+        (start_bound, end_bound)
+            .map_elements(f)?
+            .map_data(|(start_bound, end_bound)| {
+                Ok(Self {
+                    units,
+                    start_bound,
+                    end_bound,
+                    exclude,
+                    causal,
+                })
+            })
     }
 }
 
@@ -373,6 +476,40 @@ pub enum WindowFrameUnits {
     /// by counting "groups" relative to the current group. A "group" is a set of rows that all have
     /// equivalent values for all all terms of the window ORDER BY clause.
     Groups,
+}
+
+impl WindowFrameUnits {
+    /// The type of an offset a frame of these units computes when the query
+    /// runs, as PostgreSQL types it: a ROWS or GROUPS offset counts rows or
+    /// groups as a `bigint`; a RANGE offset over the single ORDER BY key of
+    /// type `key` is a number of the key's own type for an integer or exact
+    /// numeric key, a `float8` for a floating-point key, and an interval for
+    /// a date, time, timestamp or interval key. `None` for a RANGE key with
+    /// no in-range arithmetic.
+    pub fn computed_offset_type(self, key: Option<&DataType>) -> Option<DataType> {
+        match self {
+            WindowFrameUnits::Rows | WindowFrameUnits::Groups => Some(DataType::Int64),
+            WindowFrameUnits::Range => match key? {
+                DataType::Dictionary(_, value) => self.computed_offset_type(Some(value)),
+                key if key.is_integer() => Some(key.clone()),
+                key if key.is_floating() => Some(DataType::Float64),
+                key @ (DataType::Decimal32(_, _)
+                | DataType::Decimal64(_, _)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+                | DataType::LargeBinary) => Some(key.clone()),
+                DataType::Date32
+                | DataType::Date64
+                | DataType::Timestamp(_, _)
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Interval(_) => {
+                    Some(DataType::Interval(IntervalUnit::MonthDayNano))
+                }
+                _ => None,
+            },
+        }
+    }
 }
 
 /// EXCLUDE clause for a window frame.

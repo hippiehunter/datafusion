@@ -15,140 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Session provider abstraction.
+//! The settings a function evaluation runs under.
 //!
-//! Session-bound scalar UDFs (advisory locks, `current_user`, `now()`,
-//! `current_setting`, `set_config`, ...) need per-session state at invoke
-//! time. Baking session state into the UDF's `self` makes the resulting
-//! `Arc<ScalarUDF>` per-session, which breaks plan caching — any cached
-//! logical plan embeds the first session's UDF instance, and later sessions
-//! hitting the cache get stale state.
+//! A scalar function whose result depends on a setting of the executing
+//! session (`to_tsvector(text)` on `default_text_search_config`, a datetime
+//! output on `DateStyle`) must read the setting when it runs: a function
+//! instance that captured one session's value makes every plan that holds it
+//! that session's, so a cached or shared plan answers with another
+//! session's or an older value.
 //!
-//! `SessionProvider` decouples the UDF from the session: embedding DBs
-//! implement this trait on their own session type, plumb an
-//! `Arc<dyn SessionProvider>` into [`crate::execution_props::ExecutionProps`],
-//! and it flows through [`crate::udf::ScalarFunctionArgs::session`] at
-//! invoke time. UDFs stay stateless singletons safe to cache.
+//! `SessionProvider` is how the value reaches the function instead: the
+//! embedding database resolves the settings a statement executes under once
+//! and threads them into [`crate::udf::ScalarFunctionArgs::session`] at every
+//! invocation. The function itself stays one stateless instance that any
+//! plan of any session may hold.
 
-use datafusion_common::instant::Instant;
+use std::any::Any;
 use std::fmt::Debug;
-use std::sync::Arc;
 
-use datafusion_common::Result;
-
-/// Ambient per-session context available to scalar UDFs at invoke time.
+/// The settings of the statement a function evaluation belongs to.
 ///
-/// Implementors represent "the session this query is executing on behalf of".
-/// The trait methods expose the subset of session state that any
-/// session-bound scalar function might need to consult. Each embedding
-/// database implements the trait on its own session type; DataFusion never
-/// constructs an instance directly.
-///
-/// The returned references point at data held inside the session and are
-/// expected to be cheap to obtain (clones of `Arc`s, direct field reads).
-/// Implementations must be `Send + Sync` because `Arc<dyn SessionProvider>`
-/// is threaded through physical expression evaluation.
+/// `Send + Sync` because an `Arc<dyn SessionProvider>` is shared by every
+/// evaluation of the statement, on any thread.
 pub trait SessionProvider: Debug + Send + Sync {
-    /// Opaque session identifier used by session-scoped primitives (e.g.,
-    /// advisory lock registries keyed by session). Must be non-zero for an
-    /// active session; zero is reserved for "no session".
-    fn session_id(&self) -> u64;
-
-    /// IANA timezone name (or fixed offset like "+05:30") used for
-    /// `now()`-family UDFs and for displaying `timestamptz` values.
-    fn timezone(&self) -> &str;
-
-    /// Authenticated role name for the session.
-    fn current_user(&self) -> &str;
-
-    /// Name of the database the session is connected to.
-    fn current_database(&self) -> &str;
-
-    /// Whether the current role is a superuser.
-    fn is_superuser(&self) -> bool;
-
-    /// Currently active transaction identifier, if the session is inside a
-    /// transaction block; `None` otherwise.
-    fn active_txn_id(&self) -> Option<u64>;
-
-    /// Schema search path in order of precedence.
-    fn search_path(&self) -> &[String];
-
-    /// Deadline after which the currently executing statement should abort.
-    /// Returns `None` when no deadline is set for this statement.
-    fn statement_deadline(&self) -> Option<Instant>;
-
-    /// Read a session configuration variable by name (case-insensitive).
-    /// Returns the current string value, or `None` if the variable is not
-    /// set on the session.
-    fn session_var(&self, name: &str) -> Option<String>;
-
-    /// Set a session configuration variable. `is_local = true` scopes the
-    /// change to the current transaction (rolled back on ROLLBACK).
-    /// Returns the normalized value that was stored, or an error if the
-    /// variable name/value is rejected.
-    fn set_session_var(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
-
-    /// Raw pointer to the session's execution runtime context, used by
-    /// PL/pgSQL UDFs that need exception-block savepoint integration
-    /// (deferred constraint truncation, cascade queue rollback, FK
-    /// probe cache cleanup). The caller casts to the concrete type.
-    /// Returns null when no runtime context is available.
-    fn runtime_ctx_ptr(&self) -> *mut () {
-        std::ptr::null_mut()
-    }
-}
-
-/// A no-op `SessionProvider` useful for tests, ad-hoc expression evaluation
-/// outside a user session, and DataFusion's own test suite. Every method
-/// returns an empty / zero / sentinel value; session-bound UDFs invoked
-/// through this provider are expected to fail loudly.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoSession;
-
-impl SessionProvider for NoSession {
-    fn session_id(&self) -> u64 {
-        0
-    }
-    fn timezone(&self) -> &str {
-        "UTC"
-    }
-    fn current_user(&self) -> &str {
-        ""
-    }
-    fn current_database(&self) -> &str {
-        ""
-    }
-    fn is_superuser(&self) -> bool {
-        false
-    }
-    fn active_txn_id(&self) -> Option<u64> {
-        None
-    }
-    fn search_path(&self) -> &[String] {
-        &[]
-    }
-    fn statement_deadline(&self) -> Option<Instant> {
-        None
-    }
-    fn session_var(&self, _name: &str) -> Option<String> {
-        None
-    }
-    fn set_session_var(
-        &self,
-        _name: &str,
-        _value: &str,
-        _is_local: bool,
-    ) -> Result<String> {
-        Err(datafusion_common::DataFusionError::Execution(
-            "no active session: set_session_var is not supported on NoSession"
-                .to_string(),
-        ))
-    }
-}
-
-/// Convenience: an `Arc<dyn SessionProvider>` wrapping a shared
-/// [`NoSession`] singleton, returned by default constructors.
-pub fn no_session() -> Arc<dyn SessionProvider> {
-    Arc::new(NoSession)
+    /// The concrete settings, for the embedding database's own functions to
+    /// read through its typed accessors. A setting is read there, not through
+    /// this trait, so the embedding database decides how a change made
+    /// earlier in the same statement (PostgreSQL's `set_config`) is seen.
+    fn as_any(&self) -> &dyn Any;
 }

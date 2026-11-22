@@ -64,7 +64,10 @@ use datafusion_expr::{
     WindowUDFImpl,
 };
 use datafusion_sql::parser::DFParser;
-use datafusion_sql::planner::{ContextProvider, ExprPlanner, ParserOptions, SqlToRel};
+use datafusion_sql::planner::{
+    ContextProvider, ExprPlanner, ParserOptions, SqlJsonAggregate, SqlJsonFunction,
+    SqlJsonItemType, SqlToRel,
+};
 use sqlparser::dialect::{Dialect, MsSqlDialect, PostgreSqlDialect};
 
 // Import aggregate function stubs from datafusion_expr::test::function_stub
@@ -2777,6 +2780,57 @@ impl<'a, F: ConformanceFunctionProvider> ContextProvider
 
     fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
         self.function_provider.get_aggregate_function(name)
+    }
+
+    /// The conformance functions implement the SQL/JSON forms under the
+    /// names the reference provider registers them by.
+    fn get_sql_json_function(&self, function: SqlJsonFunction) -> Option<Arc<ScalarUDF>> {
+        self.function_provider.get_scalar_function(match function {
+            SqlJsonFunction::Document => "json_constructor",
+            SqlJsonFunction::Scalar => "json_scalar_constructor",
+            SqlJsonFunction::Serialize => "json_serialize_constructor",
+            SqlJsonFunction::Object => "json_object_constructor",
+            SqlJsonFunction::Array => "json_array_constructor",
+            SqlJsonFunction::MemberValue => "json_member_value",
+            SqlJsonFunction::MemberKey => "json_member_key",
+            SqlJsonFunction::Value => "json_value",
+            SqlJsonFunction::Query => "json_query",
+            SqlJsonFunction::Exists => "json_exists",
+            SqlJsonFunction::Passing => "jsonb_build_object",
+            SqlJsonFunction::ToBytea => "convert_to",
+            SqlJsonFunction::FromBytea => "convert_from",
+            SqlJsonFunction::Equal => "json_equal",
+        })
+    }
+
+    fn get_sql_json_predicate(
+        &self,
+        item_type: SqlJsonItemType,
+        unique_keys: bool,
+    ) -> Option<Arc<ScalarUDF>> {
+        let base = match item_type {
+            SqlJsonItemType::Any => "is_json",
+            SqlJsonItemType::Value => "is_json_value",
+            SqlJsonItemType::Object => "is_json_object",
+            SqlJsonItemType::Array => "is_json_array",
+            SqlJsonItemType::Scalar => "is_json_scalar",
+        };
+        if unique_keys {
+            self.function_provider
+                .get_scalar_function(&format!("{base}_with_unique_keys"))
+        } else {
+            self.function_provider.get_scalar_function(base)
+        }
+    }
+
+    fn get_sql_json_aggregate(
+        &self,
+        aggregate: SqlJsonAggregate,
+    ) -> Option<Arc<AggregateUDF>> {
+        self.function_provider.get_aggregate_function(match aggregate {
+            SqlJsonAggregate::ArrayAgg => "json_arrayagg",
+            SqlJsonAggregate::ObjectAgg => "json_objectagg",
+        })
     }
 
     fn get_variable_type(&self, _: &[String]) -> Option<DataType> {

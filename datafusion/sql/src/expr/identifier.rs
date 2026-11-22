@@ -358,19 +358,16 @@ impl SqlToRel<'_> {
                     continue;
                 }
                 let refused = |detail: Option<String>, hint: Option<String>| {
-                    DataFusionError::External(Box::new(DataFusionSqlStateError {
-                        sqlstate: "42P01".to_string(),
-                        message: format!(
+                    missing_from_entry_error(
+                        relation,
+                        column,
+                        format!(
                             "invalid reference to FROM-clause entry for table \"{}\"",
                             relation.table()
                         ),
                         detail,
                         hint,
-                        missing_from_entry: Some(Box::new(MissingFromEntryReference {
-                            qualifier: relation.clone(),
-                            column: column.map(str::to_owned),
-                        })),
-                    }))
+                    )
                 };
                 if reachable
                     && planner_context.is_relation_alias(&range_variable)
@@ -394,6 +391,38 @@ impl SqlToRel<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The FROM-entry rule for the select-list wildcard `qualifier.*`, whose
+    /// columns are those of a FROM item of this query level (`schema`): the
+    /// errors of [`Self::check_from_entry_reference`], and PostgreSQL's
+    /// `errorMissingRTE` "missing FROM-clause entry" when no FROM item of this
+    /// level answers to `qualifier` (`SELECT x.* FROM t`). Both carry the
+    /// reference with no column ([`MissingFromEntryReference`]), which is how
+    /// a client names the condition: Oracle reports a wildcard whose qualifier
+    /// names a schema as "table name not in FROM list" (ORA-00964) and one
+    /// whose qualifier is a bare name as that name being an invalid
+    /// identifier (ORA-00904).
+    pub(crate) fn check_wildcard_qualifier(
+        &self,
+        qualifier: &TableReference,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<()> {
+        self.check_from_entry_reference(qualifier, None, schema, planner_context)?;
+        if !schema.fields_indices_with_qualified(qualifier).is_empty() {
+            return Ok(());
+        }
+        Err(missing_from_entry_error(
+            qualifier,
+            None,
+            format!(
+                "missing FROM-clause entry for table \"{}\"",
+                qualifier.table()
+            ),
+            None,
+            None,
+        ))
     }
 
     pub(crate) fn sql_compound_identifier_to_expr(
@@ -694,6 +723,29 @@ fn search_dfschema<'ids, 'schema>(
 }
 
 /// The range variables that qualify the columns of `scope`, in order.
+/// PostgreSQL's `errorMissingRTE` (42P01) for a reference qualified by
+/// `qualifier`: `column` is the column it qualifies, `None` for
+/// `qualifier.*`.
+fn missing_from_entry_error(
+    qualifier: &TableReference,
+    column: Option<&str>,
+    message: String,
+    detail: Option<String>,
+    hint: Option<String>,
+) -> DataFusionError {
+    DataFusionError::External(Box::new(DataFusionSqlStateError {
+        sqlstate: "42P01".to_string(),
+        message,
+        detail,
+        hint,
+        missing_from_entry: Some(Box::new(MissingFromEntryReference {
+            qualifier: qualifier.clone(),
+            column: column.map(str::to_owned),
+        })),
+        function_call: None,
+    }))
+}
+
 fn range_variables(scope: &DFSchema) -> Vec<TableReference> {
     let mut seen: Vec<TableReference> = Vec::new();
     for (qualifier, _) in scope.iter() {

@@ -32,7 +32,9 @@ use datafusion_common::{
     DFSchema, DataFusionError, DataFusionSqlStateError, MissingFromEntryReference, Result,
     ScalarValue, TableReference, internal_err,
 };
-use datafusion_expr::expr::{AllExpr, AnyExpr, QuantifiedSource, ScalarFunction};
+use datafusion_expr::expr::{
+    AllExpr, AnyExpr, QUANTIFIED_OPERAND_NAME, QuantifiedSource, ScalarFunction,
+};
 use datafusion_expr::utils::{
     ORACLE_VECTOR_DIMENSION_COUNT, ORACLE_VECTOR_ELEMENT_FORMAT, ORACLE_VECTOR_METRIC,
     ORACLE_VECTOR_STORAGE, oracle_vector_keyword,
@@ -758,6 +760,76 @@ fn quantified_list_elements_are_typed_as_written_comparisons() {
     assert_eq!(list, alone[..2].to_vec());
 }
 
+/// The slot carries the operand's type, nullability and metadata under one
+/// fixed name: the operand's own name is no part of a comparison, so the
+/// same list over a renamed operand plans the same comparisons.
+#[test]
+fn quantified_operand_slot_is_named_for_the_slot_not_the_operand() {
+    let comparisons = |sql: &str| {
+        let predicate = filtered_list(sql);
+        let (_, _, _, comparisons) = quantified_list(&predicate);
+        comparisons.to_vec()
+    };
+    let written = comparisons("SELECT id FROM person WHERE age > ANY (1, 2)");
+    for sql in [
+        "SELECT id FROM (SELECT id, age AS years FROM person) p WHERE years > ANY (1, 2)",
+        "SELECT id FROM (SELECT id, age AS \"Age\" FROM person) p WHERE \"Age\" > ANY (1, 2)",
+    ] {
+        assert_eq!(comparisons(sql), written, "{sql}");
+    }
+    for comparison in &written {
+        comparison
+            .apply(|expr| {
+                if let Expr::QuantifiedOperand(slot) = expr {
+                    assert_eq!(slot.name(), QUANTIFIED_OPERAND_NAME);
+                    assert_eq!(slot.data_type(), &DataType::Int32);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("walk the comparison");
+    }
+}
+
+/// A comparison list whose slots no longer have its operand's type was not
+/// planned for the pair it compares: typing it refuses it, as the query and
+/// its condition are typed, rather than run conversions chosen for the old
+/// pair.
+#[test]
+fn a_slot_of_another_type_than_its_operand_is_refused() {
+    let schema = DFSchema::try_from_qualified_schema(
+        "person",
+        &arrow::datatypes::Schema::new(vec![Field::new("age", DataType::Int32, true)]),
+    )
+    .expect("schema");
+    let list = |slot_type: DataType| {
+        let slot = Expr::quantified_operand(&Field::new("age", slot_type, true));
+        let comparisons = vec![
+            slot.clone().gt(Expr::Literal(ScalarValue::Int32(Some(1)), None)),
+            slot.gt(Expr::Literal(ScalarValue::Int32(Some(2)), None)),
+        ];
+        Expr::AnyExpr(AnyExpr::new(
+            Box::new(col("person.age")),
+            Operator::Gt,
+            QuantifiedSource::Comparisons(comparisons),
+        ))
+    };
+    assert_eq!(list(DataType::Int32).get_type(&schema).expect("typed"), DataType::Boolean);
+    list(DataType::Int32).to_field(&schema).expect("typed");
+    let stale = list(DataType::Utf8);
+    assert!(stale.get_type(&schema).is_err());
+    assert!(stale.to_field(&schema).is_err());
+    // A list nested in an element reads its own operand's slots.
+    let nested = Expr::AnyExpr(AnyExpr::new(
+        Box::new(Expr::Literal(ScalarValue::Boolean(Some(true)), None)),
+        Operator::Eq,
+        QuantifiedSource::Comparisons(vec![
+            Expr::quantified_operand(&Field::new("", DataType::Boolean, true))
+                .eq(list(DataType::Int32)),
+        ]),
+    ));
+    assert_eq!(nested.get_type(&schema).expect("typed"), DataType::Boolean);
+}
+
 /// The same form wherever a condition is planned.
 #[test]
 fn quantified_list_in_every_clause() {
@@ -1070,6 +1142,63 @@ fn a_refused_qualified_reference_carries_the_reference() {
             }),
             "{sql}"
         );
+    }
+}
+
+/// A select-list wildcard whose qualifier no FROM item answers to is
+/// PostgreSQL's "missing FROM-clause entry" (astrm/ora/FORK2/02 M2, M5, M6),
+/// carried as the reference with no column, as the refusal of a hidden entry
+/// is (M1, M4): a client names the condition by it (Oracle, FORK2/03: a
+/// schema-qualified wildcard is ORA-00964 O1, O6, a bare one ORA-00904 O2,
+/// O4, O5), whatever the item is wrapped in.
+#[test]
+fn a_wildcard_whose_qualifier_names_no_entry_carries_the_reference() {
+    for (sql, qualifier, message) in [
+        (
+            "SELECT x.* FROM person e",
+            TableReference::bare("x"),
+            "missing FROM-clause entry for table \"x\"",
+        ),
+        (
+            "SELECT (x.*) FROM person e",
+            TableReference::bare("x"),
+            "missing FROM-clause entry for table \"x\"",
+        ),
+        (
+            "SELECT 1, other.person.* FROM orders",
+            TableReference::partial("other", "person"),
+            "missing FROM-clause entry for table \"person\"",
+        ),
+        (
+            "SELECT public.person.* FROM public.person e",
+            TableReference::partial("public", "person"),
+            "invalid reference to FROM-clause entry for table \"person\"",
+        ),
+        (
+            "SELECT (SELECT public.person.* FROM orders AS person) FROM person e",
+            TableReference::partial("public", "person"),
+            "invalid reference to FROM-clause entry for table \"person\"",
+        ),
+    ] {
+        let refusal = refused(postgres(sql), sql);
+        assert_eq!(refusal.sqlstate, "42P01", "{sql}");
+        assert_eq!(refusal.message, message, "{sql}");
+        assert_eq!(
+            refusal.missing_from_entry.as_deref(),
+            Some(&MissingFromEntryReference {
+                qualifier,
+                column: None,
+            }),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT e.* FROM person e",
+        "SELECT (e.*) FROM person e",
+        "SELECT person.* FROM public.person",
+        "SELECT public.person.*, e.* FROM public.person, person e",
+    ] {
+        planned(postgres(sql), sql);
     }
 }
 

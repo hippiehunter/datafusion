@@ -31,27 +31,32 @@
 //! uses the subquery's original result field.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::error::{
     sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
 };
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{
-    DFSchema, Result, ScalarValue, internal_err, not_impl_err, plan_err,
-};
+use datafusion_common::{DFSchema, Result, ScalarValue, not_impl_err, plan_err};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::logical_plan::SQL_JSON_RETURNING_METADATA_PREFIX;
-use datafusion_expr::{Expr, ExprSchemable, WindowFunctionDefinition, lit};
+use datafusion_expr::{
+    AggregateUDF, Expr, ExprSchemable, ScalarUDF, WindowFunctionDefinition, lit,
+};
 use sqlparser::ast::{
     CastKind, DataType as SQLDataType, DuplicateTreatment, Expr as SQLExpr,
     ExprWithAlias, Function as SQLFunction, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArgumentList, FunctionArguments, JsonEncoding,
     JsonFormatClause, JsonNullClause, JsonOnBehavior, JsonPredicateUniqueKeyConstraint,
-    JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause, OrderByExpr, Spanned,
+    Ident, JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause, ObjectName,
+    ObjectNamePart, OrderByExpr, Spanned,
 };
 
-use crate::planner::{PlannerContext, RawWindowExpr, SqlToRel};
+use crate::planner::{
+    PlannerContext, RawWindowExpr, SqlJsonAggregate, SqlJsonFunction, SqlJsonKeyword,
+    SqlJsonKeywordCall, SqlToRel,
+};
 use crate::utils::convert_parser_span;
 
 /// The clauses a SQL/JSON call carries.
@@ -271,43 +276,50 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Option<Expr>> {
-        let name = name.to_ascii_lowercase();
-        if !matches!(
-            name.as_str(),
-            "json"
-                | "json_scalar"
-                | "json_serialize"
-                | "json_object"
-                | "json_array"
-                | "json_arrayagg"
-                | "json_objectagg"
-                | "json_value"
-                | "json_query"
-                | "json_exists"
-                | "json_equal"
-        ) {
+        let Some(keyword) = SqlJsonKeyword::from_name(name) else {
             return Ok(None);
-        }
-        // The SQL/JSON forms are grammar: only the unquoted, unqualified
-        // keyword is one. `"json_arrayagg"(x)` and
-        // `pg_catalog.json_arrayagg(x)` call whatever function the name
-        // resolves to, as PostgreSQL reads them.
+        };
+        let name = keyword.name().to_string();
+        // The SQL/JSON forms are grammar: a qualified name is always an
+        // ordinary call (`pg_catalog.json_arrayagg(x)`), and how a quoted
+        // keyword reads is the dialect's data: an ordinary call in
+        // PostgreSQL, the form itself for some keywords in Oracle.
         let [part] = function.name.0.as_slice() else {
             return Ok(None);
         };
-        if part.as_ident().is_none_or(|ident| ident.quote_style.is_some()) {
+        let Some(ident) = part.as_ident() else {
             return Ok(None);
+        };
+        if ident.quote_style.is_some() {
+            match self
+                .context_provider
+                .sql_json_keyword_call(keyword, Some(&ident.value))?
+            {
+                SqlJsonKeywordCall::Form => {}
+                SqlJsonKeywordCall::Call => return Ok(None),
+                SqlJsonKeywordCall::SchemaCall(system_schema) => {
+                    return self
+                        .plan_sql_json_keyword_schema_call(
+                            system_schema,
+                            function,
+                            schema,
+                            planner_context,
+                        )
+                        .map(Some);
+                }
+            }
         }
         let FunctionArguments::List(list) = &function.args else {
             return Ok(None);
         };
-        if name == "json_equal" {
+        if keyword == SqlJsonKeyword::JsonEqual {
             return self.plan_json_equal(list, schema, planner_context);
         }
         let clauses = SqlJsonClauses::collect(&list.clauses)?;
-        // `json_object(text[])` is a distinct PostgreSQL function sharing the
-        // constructor's name; only the SQL/JSON spelling is planned here.
-        if name == "json_object"
+        // `json_object(text[])` is a distinct function sharing the
+        // constructor's name; only the SQL/JSON spelling is planned here,
+        // and which function the other spelling calls is the dialect's data.
+        if keyword == SqlJsonKeyword::JsonObject
             && !list.args.is_empty()
             && !list.args.iter().any(|arg| {
                 matches!(
@@ -319,7 +331,20 @@ impl SqlToRel<'_> {
             && clauses.absent_on_null.is_none()
             && !clauses.unique_keys
         {
-            return Ok(None);
+            match self.context_provider.sql_json_keyword_call(keyword, None)? {
+                SqlJsonKeywordCall::Form => {}
+                SqlJsonKeywordCall::Call => return Ok(None),
+                SqlJsonKeywordCall::SchemaCall(system_schema) => {
+                    return self
+                        .plan_sql_json_keyword_schema_call(
+                            system_schema,
+                            function,
+                            schema,
+                            planner_context,
+                        )
+                        .map(Some);
+                }
+            }
         }
         self.check_returning_format(&clauses)?;
         // The SQL/JSON aggregates take no DISTINCT: PostgreSQL's grammar has
@@ -402,16 +427,7 @@ impl SqlToRel<'_> {
                 None,
                 schema,
             )?;
-            let Some(convert_to) = self.context_provider.get_function_meta("convert_to")
-            else {
-                return internal_err!(
-                    "SQL/JSON RETURNING bytea requires the 'convert_to' function"
-                );
-            };
-            return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
-                convert_to,
-                vec![text, lit("UTF8")],
-            )));
+            return self.sql_json_form_call(SqlJsonFunction::ToBytea, vec![text, lit("UTF8")]);
         }
         self.finish_cast_expr(expr, &target, CastKind::Cast, None, schema)
     }
@@ -486,7 +502,7 @@ impl SqlToRel<'_> {
                 planner_context,
             )?);
         }
-        self.sql_json_function_call("jsonb_build_object", args)
+        self.sql_json_form_call(SqlJsonFunction::Passing, args)
     }
 
     /// The `RETURNING` type as a query function receives it: the written
@@ -519,13 +535,49 @@ impl SqlToRel<'_> {
         ))
     }
 
-    fn sql_json_function_call(&self, name: &str, args: Vec<Expr>) -> Result<Expr> {
-        let Some(func) = self.context_provider.get_function_meta(name) else {
-            return not_impl_err!(
-                "SQL/JSON requires the '{name}' function to be registered"
-            );
-        };
-        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(func, args)))
+    /// `function`, a call naming a SQL/JSON keyword, planned as a call of
+    /// the function of its name in `system_schema`
+    /// ([`SqlJsonKeywordCall::SchemaCall`]).
+    fn plan_sql_json_keyword_schema_call(
+        &self,
+        system_schema: &str,
+        function: &SQLFunction,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let mut call = function.clone();
+        call.name = ObjectName(
+            std::iter::once(ObjectNamePart::Identifier(Ident::new(system_schema)))
+                .chain(function.name.0.iter().cloned())
+                .collect(),
+        );
+        self.sql_function_to_expr(&call, schema, planner_context)
+    }
+
+    /// The implementation of a SQL/JSON grammar form, which no ordinary call
+    /// reaches.
+    fn sql_json_form(&self, function: SqlJsonFunction) -> Result<Arc<ScalarUDF>> {
+        match self.context_provider.get_sql_json_function(function) {
+            Some(func) => Ok(func),
+            None => not_impl_err!("SQL/JSON {function:?} is not implemented"),
+        }
+    }
+
+    /// The call of a SQL/JSON grammar form's implementation.
+    fn sql_json_form_call(&self, function: SqlJsonFunction, args: Vec<Expr>) -> Result<Expr> {
+        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+            self.sql_json_form(function)?,
+            args,
+        )))
+    }
+
+    /// The implementation of a SQL/JSON aggregate form, which no ordinary
+    /// call reaches.
+    fn sql_json_aggregate(&self, aggregate: SqlJsonAggregate) -> Result<Arc<AggregateUDF>> {
+        match self.context_provider.get_sql_json_aggregate(aggregate) {
+            Some(func) => Ok(func),
+            None => not_impl_err!("SQL/JSON {aggregate:?} is not implemented"),
+        }
     }
 
     /// The `ON EMPTY` / `ON ERROR` pair each query function receives: the
@@ -675,7 +727,7 @@ impl SqlToRel<'_> {
                         ));
                     }
                 }
-                self.sql_json_function_call("convert_from", vec![value, lit("UTF8")])?
+                self.sql_json_form_call(SqlJsonFunction::FromBytea, vec![value, lit("UTF8")])?
             }
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
                 if formatted.format.encoding.is_some() {
@@ -697,18 +749,21 @@ impl SqlToRel<'_> {
     }
 
     /// Oracle's condition `JSON_EQUAL(a, b [TRUE | FALSE | ERROR ON ERROR])`:
-    /// the function the context provider registers as `json_equal`, with the
-    /// `ON ERROR` behaviour, when the SQL writes one, as its third argument
-    /// (`'true'`, `'false'` or `'error'`). Without one a document that does
-    /// not parse makes the condition false. `None` when no such function is
-    /// registered: the call is then an ordinary one.
+    /// the implementation the context provider hands the planner for
+    /// [`SqlJsonFunction::Equal`], with the `ON ERROR` behaviour, when the SQL
+    /// writes one, as its third argument (`'true'`, `'false'` or `'error'`).
+    /// Without one a document that does not parse makes the condition false.
+    /// `None` when the embedding has no such condition: the call is then an
+    /// ordinary one.
     fn plan_json_equal(
         &self,
         list: &FunctionArgumentList,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Option<Expr>> {
-        let Some(json_equal) = self.context_provider.get_function_meta("json_equal")
+        let Some(json_equal) = self
+            .context_provider
+            .get_sql_json_function(SqlJsonFunction::Equal)
         else {
             return Ok(None);
         };
@@ -778,7 +833,7 @@ impl SqlToRel<'_> {
                 Some(behavior) => lit(behavior_name(behavior)),
                 None => null_text(),
             });
-            return self.sql_json_function_call(name, args);
+            return self.sql_json_form_call(SqlJsonFunction::Exists, args);
         }
         // Without a clause JSON_VALUE returns text and JSON_QUERY jsonb.
         let result_type = match (&clauses.returning, name) {
@@ -810,7 +865,12 @@ impl SqlToRel<'_> {
         let (on_empty, on_empty_default) =
             self.plan_behavior(&clauses.on_empty, &result_type, schema, planner_context)?;
         args.extend([on_empty, on_empty_default, on_error, on_error_default]);
-        self.sql_json_function_call(name, args)
+        let function = if name == "json_query" {
+            SqlJsonFunction::Query
+        } else {
+            SqlJsonFunction::Value
+        };
+        self.sql_json_form_call(function, args)
     }
 
     fn plan_sql_json_constructor(
@@ -840,8 +900,8 @@ impl SqlToRel<'_> {
             "json" => {
                 let value = first_value(self, planner_context)?;
                 let jsonb = self.is_jsonb_expr(&value, schema)?;
-                self.sql_json_function_call(
-                    "json_constructor",
+                self.sql_json_form_call(
+                    SqlJsonFunction::Document,
                     vec![
                         value,
                         lit(clauses.unique_keys),
@@ -853,7 +913,7 @@ impl SqlToRel<'_> {
             "json_scalar" => {
                 let value = first_value(self, planner_context)?;
                 let jsonb = self.is_jsonb_expr(&value, schema)?;
-                self.sql_json_function_call("json_scalar_constructor", vec![value])
+                self.sql_json_form_call(SqlJsonFunction::Scalar, vec![value])
                     .map(|expr| (expr, jsonb))
             }
             "json_serialize" => {
@@ -862,10 +922,7 @@ impl SqlToRel<'_> {
                     .returning
                     .as_ref()
                     .map_or_else(null_text, |data_type| lit(data_type.to_string()));
-                self.sql_json_function_call(
-                    "json_serialize_constructor",
-                    vec![value, returning],
-                )
+                self.sql_json_form_call(SqlJsonFunction::Serialize, vec![value, returning])
                 .map(|expr| (expr, false))
             }
             "json_object" => {
@@ -879,7 +936,7 @@ impl SqlToRel<'_> {
                         || self.is_jsonb_expr(&value, schema)?;
                     args.extend([key, value]);
                 }
-                self.sql_json_function_call("json_object_constructor", args)
+                self.sql_json_form_call(SqlJsonFunction::Object, args)
                     .map(|expr| (expr, jsonb))
             }
             _ => {
@@ -899,7 +956,7 @@ impl SqlToRel<'_> {
                     jsonb |= self.is_jsonb_expr(&value, schema)?;
                     args.push(value);
                 }
-                self.sql_json_function_call("json_array_constructor", args)
+                self.sql_json_form_call(SqlJsonFunction::Array, args)
                     .map(|expr| (expr, jsonb))
             }
         }
@@ -917,17 +974,12 @@ impl SqlToRel<'_> {
         let SQLExpr::Subquery(query) = subquery else {
             return plan_err!("JSON_ARRAY expects a query or a value list");
         };
-        let Some(aggregate) = self.context_provider.get_aggregate_meta("json_arrayagg")
-        else {
-            return not_impl_err!(
-                "SQL/JSON requires the 'json_arrayagg' aggregate to be registered"
-            );
-        };
+        let aggregate = self.sql_json_aggregate(SqlJsonAggregate::ArrayAgg)?;
         let (expr, input_field) = self.plan_scalar_subquery_aggregate(
             query.as_ref(),
             aggregate,
             vec![lit(absent_on_null)],
-            Some("json_member_value"),
+            Some(self.sql_json_form(SqlJsonFunction::MemberValue)?),
             schema,
             planner_context,
         )?;
@@ -935,12 +987,12 @@ impl SqlToRel<'_> {
     }
 
     /// `JSON_ARRAYAGG(value ...)` and `JSON_OBJECTAGG(key : value ...)` as a
-    /// call of the aggregate the context provider registers under the same
-    /// name, its clauses as arguments: `JSON_ARRAYAGG` takes the rendered
-    /// value and its null policy, `JSON_OBJECTAGG` the rendered key, the
-    /// rendered value, its key uniqueness and its null policy. The ORDER BY
-    /// and FILTER clauses are the call's own, and an OVER clause makes it a
-    /// window call.
+    /// call of the aggregate the context provider implements the form with
+    /// ([`SqlJsonAggregate`]), its clauses as arguments: `JSON_ARRAYAGG`
+    /// takes the rendered value and its null policy, `JSON_OBJECTAGG` the
+    /// rendered key, the rendered value, its key uniqueness and its null
+    /// policy. The ORDER BY and FILTER clauses are the call's own, and an
+    /// OVER clause makes it a window call.
     fn plan_sql_json_aggregate(
         &self,
         name: &str,
@@ -950,19 +1002,22 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, bool)> {
-        let Some(aggregate) = self.context_provider.get_aggregate_meta(name) else {
-            return not_impl_err!(
-                "SQL/JSON requires the '{name}' aggregate to be registered"
-            );
+        let form = if name == "json_arrayagg" {
+            SqlJsonAggregate::ArrayAgg
+        } else {
+            SqlJsonAggregate::ObjectAgg
         };
+        let aggregate = self.sql_json_aggregate(form)?;
         // `JSON_ARRAYAGG` omits nulls unless told otherwise, the opposite of
         // `json_agg`; `JSON_OBJECTAGG` keeps them, as `json_object_agg` does.
-        let absent_on_null = clauses.absent_on_null.unwrap_or(name == "json_arrayagg");
+        let absent_on_null = clauses
+            .absent_on_null
+            .unwrap_or(form == SqlJsonAggregate::ArrayAgg);
         // The member text an argument contributes depends on its declared
         // type, which only a scalar function sees. Rendering each argument
         // before it reaches the aggregate keeps the accumulator a plain
         // concatenation of `json` fragments.
-        let (args, jsonb) = if name == "json_arrayagg" {
+        let (args, jsonb) = if form == SqlJsonAggregate::ArrayAgg {
             let [value] = arguments.values.as_slice() else {
                 return plan_err!("JSON_ARRAYAGG takes one value expression");
             };
@@ -970,7 +1025,7 @@ impl SqlToRel<'_> {
             let jsonb = self.is_jsonb_expr(&value, schema)?;
             (
                 vec![
-                    self.sql_json_function_call("json_member_value", vec![value])?,
+                    self.sql_json_form_call(SqlJsonFunction::MemberValue, vec![value])?,
                     lit(absent_on_null),
                 ],
                 jsonb,
@@ -985,8 +1040,8 @@ impl SqlToRel<'_> {
                 || self.is_jsonb_expr(&value, schema)?;
             (
                 vec![
-                    self.sql_json_function_call("json_member_key", vec![key])?,
-                    self.sql_json_function_call("json_member_value", vec![value])?,
+                    self.sql_json_form_call(SqlJsonFunction::MemberKey, vec![key])?,
+                    self.sql_json_form_call(SqlJsonFunction::MemberValue, vec![value])?,
                     lit(clauses.unique_keys),
                     lit(absent_on_null),
                 ],

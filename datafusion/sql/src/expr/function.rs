@@ -32,8 +32,8 @@ use datafusion_common::{
     plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlanBuilder, Operator, SortExpr, Subquery, WindowFrame,
-    WindowFunctionDefinition, expr,
+    Expr, ExprSchemable, LogicalPlanBuilder, Operator, ScalarUDF, SortExpr, Subquery,
+    WindowFrame, WindowFunctionDefinition, expr,
     expr::{
         BinaryExpr, Case, NullTreatment, ScalarFunction, Unnest, WildcardOptions,
         WindowFunction,
@@ -107,45 +107,10 @@ fn into_labelled_value(argument: Expr) -> Expr {
     }
 }
 
-/// Suggest a valid function based on an invalid input function name
-///
-/// Returns `None` if no valid matches are found. This happens when there are no
-/// functions registered with the context.
-pub fn suggest_valid_function(
-    input_function_name: &str,
-    is_window_func: bool,
-    ctx: &dyn ContextProvider,
-) -> Option<String> {
-    let valid_funcs = if is_window_func {
-        // All aggregate functions and builtin window functions
-        let mut funcs = Vec::new();
-
-        funcs.extend(ctx.udaf_names());
-        funcs.extend(ctx.udwf_names());
-
-        funcs
-    } else {
-        // All scalar functions and aggregate functions
-        let mut funcs = Vec::new();
-
-        funcs.extend(ctx.udf_names());
-        funcs.extend(ctx.udaf_names());
-
-        funcs
-    };
-    find_closest_match(valid_funcs, input_function_name)
-}
-
-/// Find the closest matching string to the target string in the candidates list, using edit distance(case insensitive)
-/// Input `candidates` must not be empty otherwise an error is returned.
-fn find_closest_match(candidates: Vec<String>, target: &str) -> Option<String> {
-    let target = target.to_lowercase();
-    candidates.into_iter().min_by_key(|candidate| {
-        datafusion_common::utils::datafusion_strsim::levenshtein(
-            &candidate.to_lowercase(),
-            &target,
-        )
-    })
+/// `error`, a refusal of a call, reported at the call's name `span`.
+fn at_call_span(error: DataFusionError, span: Option<datafusion_common::Span>) -> DataFusionError {
+    let message = error.to_string();
+    error.with_diagnostic(Diagnostic::new_error(message, span))
 }
 
 fn convert_null_treatment(value: sqlparser::ast::NullTreatment) -> NullTreatment {
@@ -507,6 +472,13 @@ impl SqlToRel<'_> {
     /// Catalog keys contain identifier values, not their SQL quoting syntax.
     /// Apply the same configured folding to every component of a qualified name.
     fn normalized_function_name(&self, name: &ObjectName) -> Result<String> {
+        self.normalized_function_name_parts(name)
+            .map(|parts| parts.join("."))
+    }
+
+    /// Each part of a function's name as the configured folding reads it: a
+    /// quoted part as written, so a part may itself contain a `.`.
+    fn normalized_function_name_parts(&self, name: &ObjectName) -> Result<Vec<String>> {
         name.0
             .iter()
             .map(|part| {
@@ -517,8 +489,78 @@ impl SqlToRel<'_> {
                 };
                 Ok(self.ident_normalizer.normalize(ident.clone()))
             })
+            .collect()
+    }
+
+    /// The refusal, at `span`, of a call written `name_parts` over `args`
+    /// that no function answers to: the provider's report, or, where it
+    /// words none, [`crate::planner::undefined_function_error`].
+    fn undefined_function(
+        &self,
+        name_parts: &[String],
+        args: &[FunctionArg],
+        span: Option<datafusion_common::Span>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<DataFusionError> {
+        let mut unresolved_args = || {
+            self.function_args_to_expr_with_names(args, schema, planner_context)
+                .map(|(arguments, _)| arguments)
+        };
+        let error = match self.context_provider.undefined_function_error(
+            name_parts,
+            &mut unresolved_args,
+            schema,
+        )? {
+            Some(error) => error,
+            None => crate::planner::undefined_function_error(
+                name_parts,
+                &unresolved_args()?,
+                schema,
+            )?,
+        };
+        Ok(at_call_span(error, span))
+    }
+
+    /// Refuse the call `call`, written `name_parts`, when its function does
+    /// not take its arguments: the refusal its signature matching or its own
+    /// coercion raises, worded by the provider for the written name. An
+    /// argument the FROM clause cannot type yet (an ORDER BY key the select
+    /// list binds afterwards) leaves the call to the plan's own typing, which
+    /// reports the same failure under the function's name.
+    fn refuse_mismatched_call(
+        &self,
+        name_parts: &[String],
+        call: &ScalarFunction,
+        span: Option<datafusion_common::Span>,
+        schema: &DFSchema,
+    ) -> Result<()> {
+        let Ok(types) = call
+            .args
+            .iter()
+            .map(|argument| argument.get_type(schema))
             .collect::<Result<Vec<_>>>()
-            .map(|parts| parts.join("."))
+        else {
+            return Ok(());
+        };
+        let Err(error) =
+            datafusion_expr::type_coercion::functions::data_types_with_scalar_udf(
+                &types, &call.func,
+            )
+        else {
+            return Ok(());
+        };
+        let Some(failure) = error.function_call_failure() else {
+            return Ok(());
+        };
+        let error = self.context_provider.function_call_error(
+            name_parts,
+            failure,
+            &call.func,
+            &call.args,
+            schema,
+        )?;
+        Err(at_call_span(error, span))
     }
 
     pub(super) fn sql_function_to_expr(
@@ -534,6 +576,20 @@ impl SqlToRel<'_> {
             &mut |expression| self.sql_expr_to_logical_expr(expression, schema, planner_context),
         )? {
             return self.sql_function_to_expr(&rewritten, schema, planner_context);
+        }
+
+        // A name the dialect says names no function is an undefined
+        // function, whatever form or family its spelling would select.
+        let name_parts = self.normalized_function_name_parts(&function.name)?;
+        if !self.context_provider.function_name_may_resolve(&name_parts) {
+            let args = FunctionArgs::try_new(function)?.args;
+            return Err(self.undefined_function(
+                &name_parts,
+                args,
+                crate::utils::convert_parser_span(function.name.0[0].span()),
+                schema,
+                planner_context,
+            )?);
         }
 
         if let Some(arguments) = function
@@ -635,7 +691,8 @@ impl SqlToRel<'_> {
         // required ordering should be defined in OVER clause.
         let is_function_window = over.is_some();
         let sql_parser_span = object_name.0[0].span();
-        let name = self.normalized_function_name(object_name)?;
+        let name_parts = self.normalized_function_name_parts(object_name)?;
+        let name = name_parts.join(".");
         let call_form = |resolved| RawCallForm {
             name: name.clone(),
             name_span: crate::utils::convert_parser_span(sql_parser_span),
@@ -969,6 +1026,7 @@ impl SqlToRel<'_> {
                 }
             }
             let inner = ScalarFunction::new_udf(fm, resolved_args);
+            self.refuse_mismatched_call(&name_parts, &inner, call_span, schema)?;
 
             if let Some(written) = written_arguments {
                 return self
@@ -1342,33 +1400,13 @@ impl SqlToRel<'_> {
 
         // All function families have declined the call. Let its owner report
         // a dialect-specific error with the original argument identities.
-        let mut unresolved_args = || {
-            self.function_args_to_expr_with_names(args, schema, planner_context)
-                .map(|(arguments, _)| arguments)
-        };
-        if let Some(error) = self.context_provider.undefined_function_error(
-            &name,
-            &mut unresolved_args,
+        Err(self.undefined_function(
+            &name_parts,
+            args,
+            crate::utils::convert_parser_span(sql_parser_span),
             schema,
-        )? {
-            let span = crate::utils::convert_parser_span(sql_parser_span);
-            let message = error.to_string();
-            return Err(error.with_diagnostic(Diagnostic::new_error(message, span)));
-        }
-
-        // Could not find the relevant function, so return an error
-        if let Some(suggested_func_name) =
-            suggest_valid_function(&name, is_function_window, self.context_provider)
-        {
-            let span = crate::utils::convert_parser_span(sql_parser_span);
-            let mut diagnostic =
-                Diagnostic::new_error(format!("Invalid function '{name}'"), span);
-            diagnostic
-                .add_note(format!("Possible function '{suggested_func_name}'"), None);
-            plan_err!("Invalid function '{name}'.\nDid you mean '{suggested_func_name}'?"; diagnostic=diagnostic)
-        } else {
-            internal_err!("No functions registered with this context.")
-        }
+            planner_context,
+        )?)
     }
 
     pub(super) fn sql_fn_name_to_expr(
@@ -1763,7 +1801,11 @@ impl SqlToRel<'_> {
             .map(|window_frame| {
                 let window_frame = super::window_frame::convert_window_frame(
                     window_frame.clone(),
-                    &mut |interval| self.frame_offset_interval(interval, planner_context),
+                    &mut super::window_frame::WindowFrameOffsets {
+                        sql: self,
+                        schema,
+                        planner_context: &mut *planner_context,
+                    },
                 )?;
                 window_frame
                     .regularize_order_bys(&mut order_by)
@@ -1923,7 +1965,7 @@ impl SqlToRel<'_> {
     /// `extra_args` follow the aggregated column in the aggregate's argument
     /// list, for aggregates that take options after their value.
     ///
-    /// `value_wrapper` names a scalar function the projected column passes
+    /// `value_wrapper` is a scalar function the projected column passes
     /// through first, which is how an aggregate whose members are
     /// type-dependent text gets its arguments rendered before they reach the
     /// accumulator.
@@ -1934,7 +1976,7 @@ impl SqlToRel<'_> {
         query: &sqlparser::ast::Query,
         aggregate: std::sync::Arc<datafusion_expr::AggregateUDF>,
         extra_args: Vec<Expr>,
-        value_wrapper: Option<&str>,
+        value_wrapper: Option<std::sync::Arc<ScalarUDF>>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, FieldRef)> {
@@ -1978,10 +2020,7 @@ impl SqlToRel<'_> {
         let input_field = std::sync::Arc::clone(&sub_plan.schema().fields()[0]);
 
         let agg_arg = match value_wrapper {
-            Some(name) => {
-                let Some(func) = self.context_provider.get_function_meta(name) else {
-                    return not_impl_err!("the '{name}' function is not registered");
-                };
+            Some(func) => {
                 Expr::ScalarFunction(ScalarFunction::new_udf(func, vec![agg_arg]))
             }
             None => agg_arg,
@@ -2371,13 +2410,14 @@ mod scalar_subquery_aggregate_tests {
         }
         fn undefined_function_error(
             &self,
-            name: &str,
+            name_parts: &[String],
             args: &mut dyn FnMut() -> Result<Vec<Expr>>,
             schema: &DFSchema,
         ) -> Result<Option<DataFusionError>> {
             if !self.owns_missing_functions {
                 return Ok(None);
             }
+            let name = name_parts.join(".");
             let types = args()?
                 .iter()
                 .map(|argument| {
@@ -2395,8 +2435,20 @@ mod scalar_subquery_aggregate_tests {
                 format!("function {name}({types}) does not exist"),
             )))
         }
-        fn get_function_meta(&self, _: &str) -> Option<Arc<ScalarUDF>> {
-            None
+        fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+            (name == "pair").then(|| {
+                Arc::new(datafusion_expr::create_udf(
+                    "pair",
+                    vec![DataType::Int64, DataType::Int64],
+                    DataType::Int64,
+                    datafusion_expr::Volatility::Immutable,
+                    Arc::new(
+                        |args: &[datafusion_expr::ColumnarValue]| -> Result<
+                            datafusion_expr::ColumnarValue,
+                        > { Ok(args[0].clone()) },
+                    ),
+                ))
+            })
         }
         fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
             (name == "array_agg").then(array_agg_udaf)
@@ -2700,13 +2752,50 @@ mod scalar_subquery_aggregate_tests {
         );
     }
 
+    /// A provider that words no report of its own leaves PostgreSQL's: the
+    /// arguments are planned first, as PostgreSQL analyzes them before it
+    /// looks the function up, and a call of no function is the typed
+    /// undefined function, named as written, never a suggestion.
     #[test]
-    fn declined_missing_function_does_not_plan_arguments() {
+    fn a_declined_missing_function_is_the_typed_undefined_function() {
         let context = ArrayContext::default();
         let error = plan_with_context("SELECT absent(no_such_column) FROM t", &context)
             .unwrap_err();
-        assert!(error.to_string().contains("Invalid function 'absent'"));
-        assert!(!error.to_string().contains("No field named"));
+        assert!(error.to_string().contains("no_such_column"), "{error}");
+        let error = plan_with_context("SELECT \"Absent\".absent(a) FROM t", &context)
+            .unwrap_err();
+        let failure = error
+            .function_call_failure()
+            .expect("an undefined function is a typed call failure");
+        assert_eq!(failure.name_parts, ["Absent", "absent"]);
+        assert_eq!(
+            failure.kind,
+            datafusion_common::error::FunctionCallFailureKind::Undefined
+        );
+        assert_eq!(failure.argument_types.len(), 1);
+        assert!(!error.to_string().contains("Did you mean"), "{error}");
+    }
+
+    /// A call its function's signature does not take is refused where it is
+    /// planned, as the typed call failure named by the written name, by
+    /// count and by type alike.
+    #[test]
+    fn a_call_its_signature_does_not_take_is_refused_by_its_written_name() {
+        let context = ArrayContext::default();
+        let error = plan_with_context("SELECT PAIR(a) FROM t", &context).unwrap_err();
+        let failure = error.function_call_failure().expect("a typed call failure");
+        assert_eq!(failure.name_parts, ["pair"]);
+        assert_eq!(
+            failure.kind,
+            datafusion_common::error::FunctionCallFailureKind::ArgumentCount(
+                datafusion_common::error::AcceptedArgumentCount::exactly(2)
+            )
+        );
+        assert!(error.diagnostic().is_some(), "the refusal names the call");
+        let error =
+            plan_with_context("SELECT pair(a, a, a) FROM t", &context).unwrap_err();
+        let failure = error.function_call_failure().expect("a typed call failure");
+        assert_eq!(failure.argument_types.len(), 3);
     }
 
     #[test]
