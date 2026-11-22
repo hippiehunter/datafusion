@@ -17,8 +17,8 @@
 
 use crate::definition_plan::{SetReturningCall, WithQuery, as_definition_node};
 use crate::planner::{
-    ContextProvider, PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm,
-    RawWindowExpr, RoutineCallKind, SqlToRel,
+    PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm, RawWindowExpr,
+    RoutineCallKind, SqlToRel,
 };
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -2318,7 +2318,7 @@ fn written_argument_positions(
 mod scalar_subquery_aggregate_tests {
     use super::*;
     use crate::parser::{DFParser, Statement};
-    use crate::planner::{ExprPlanner, TypePlanner};
+    use crate::planner::{ContextProvider, ExprPlanner, TypePlanner};
     use arrow::array::Array;
     use arrow::datatypes::{Field, Schema};
     use datafusion_common::TableReference;

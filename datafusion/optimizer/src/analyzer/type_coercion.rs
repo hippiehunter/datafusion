@@ -1898,7 +1898,7 @@ mod test {
             WindowFrameBound::PrecedingExpr(Box::new(typed("$1", DataType::Int64)))
         );
         // A fraction and text are read by the engine in its dialect's terms.
-        for kept in [DataType::Float64, DataType::Decimal128(5, 2), DataType::Utf8] {
+        for kept in [DataType::Float64, DataType::Decimal128(5, 2), Utf8] {
             let frame =
                 coerce_window_frame(rows(typed("$1", kept.clone())), &schema, &order_k)?;
             assert_eq!(
@@ -1965,7 +1965,7 @@ mod test {
             WindowFrameBound::FollowingExpr(Box::new(typed("$1", DataType::Int64)))
         );
         assert!(
-            coerce_window_frame(range(typed("$1", DataType::Utf8)), &schema, &order_d)
+            coerce_window_frame(range(typed("$1", Utf8)), &schema, &order_d)
                 .is_err()
         );
         Ok(())
@@ -2384,7 +2384,7 @@ mod test {
         ));
 
         let err = Projection::try_new(vec![udaf], empty).err().unwrap();
-        assert_refused_argument_type(&err, "MY_AVG", &[DataType::Utf8]);
+        assert_refused_argument_type(&err, "MY_AVG", &[Utf8]);
         Ok(())
     }
 
@@ -2463,7 +2463,7 @@ mod test {
             None,
         ));
         let err = Projection::try_new(vec![agg_expr], empty).err().unwrap();
-        assert_refused_argument_type(&err, "avg", &[DataType::Utf8]);
+        assert_refused_argument_type(&err, "avg", &[Utf8]);
         Ok(())
     }
 
@@ -2874,7 +2874,6 @@ mod test {
         }
     }
 
-    #[test]
     /// The empty array of an `ARRAY(subquery)` constructor follows the
     /// aggregate it stands beside, though analysis gave the aggregate an
     /// element type no cast reaches from the one the constructor typed it

@@ -2185,7 +2185,7 @@ impl SqlToRel<'_> {
 
     /// The name an `XMLATTRIBUTES` entry or an `XMLFOREST` element takes: its
     /// alias when written, else the expression's own spelling.
-    fn xml_name_of(alias: Option<&sqlparser::ast::Ident>, value: &SQLExpr) -> String {
+    fn xml_name_of(alias: Option<&Ident>, value: &SQLExpr) -> String {
         match alias {
             Some(alias) => alias.value.clone(),
             None => value.to_string(),
