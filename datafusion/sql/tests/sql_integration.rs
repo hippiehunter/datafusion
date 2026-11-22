@@ -1697,12 +1697,14 @@ fn created_view_updatability(sql: &str) -> CreateViewUpdatability {
     }
 }
 
-/// PostgreSQL 18.6 (astrm/ora/UPDVIEW): a WITH clause, read or not, makes a
-/// view not automatically updatable, as any LIMIT, OFFSET or FETCH clause
-/// does, `OFFSET 0` and `LIMIT ALL` included; DISTINCT, GROUP BY and HAVING
-/// are reported before a WITH clause, and that before a LIMIT, which is
-/// reported before an aggregate over every row and a FROM clause that is not
-/// one relation. A derived table and VALUES are no relation read directly.
+/// PostgreSQL 18.6 (astrm/ora/UPDVIEW, updview.out and updview_reasons.out):
+/// a WITH clause, read or not, makes a view not automatically updatable, as
+/// any LIMIT, OFFSET or FETCH clause does, `OFFSET 0` and `LIMIT ALL`
+/// included. The reason reported is the first of DISTINCT, GROUP BY, HAVING,
+/// a set operation (UNION, INTERSECT or EXCEPT, with or without ALL), WITH,
+/// LIMIT or OFFSET, an aggregate, a window function, and a FROM clause that
+/// is not one relation. A derived table and VALUES are no relation read
+/// directly; a parenthesized query has the clauses it encloses.
 #[test]
 fn views_are_not_updatable_for_the_reason_postgresql_reports() {
     for (sql, reason) in [
@@ -1728,12 +1730,12 @@ fn views_are_not_updatable_for_the_reason_postgresql_reports() {
         ),
         (
             "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT j1_id FROM j1 GROUP BY j1_id",
-            CreateViewNotUpdatable::Grouping,
+            CreateViewNotUpdatable::GroupBy,
         ),
         (
             "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) \
              SELECT count(*) AS n FROM j1 HAVING count(*) > 0",
-            CreateViewNotUpdatable::Grouping,
+            CreateViewNotUpdatable::Having,
         ),
         (
             "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT a.j1_id FROM j1 a, j1 b",
@@ -1790,6 +1792,92 @@ fn views_are_not_updatable_for_the_reason_postgresql_reports() {
         (
             "CREATE VIEW v AS VALUES (1, 2)",
             CreateViewNotUpdatable::NotARelation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 GROUP BY j1_id",
+            CreateViewNotUpdatable::GroupBy,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 GROUP BY j1_id HAVING count(*) > 1",
+            CreateViewNotUpdatable::GroupBy,
+        ),
+        (
+            "CREATE VIEW v AS SELECT 1 AS one FROM j1 HAVING count(*) > 0",
+            CreateViewNotUpdatable::Having,
+        ),
+        (
+            "CREATE VIEW v AS SELECT count(*) AS n FROM j1 HAVING count(*) > 0",
+            CreateViewNotUpdatable::Having,
+        ),
+        (
+            "CREATE VIEW v AS SELECT count(*) AS n FROM j1",
+            CreateViewNotUpdatable::Aggregate,
+        ),
+        (
+            "CREATE VIEW v AS SELECT count(*) AS n, row_number() OVER () AS r FROM j1",
+            CreateViewNotUpdatable::Aggregate,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id, row_number() OVER () AS r FROM j1",
+            CreateViewNotUpdatable::WindowFunction,
+        ),
+        (
+            "CREATE VIEW v AS SELECT DISTINCT j1_id FROM j1 GROUP BY j1_id",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) \
+             SELECT j1_id FROM j1 GROUP BY j1_id HAVING count(*) > 1",
+            CreateViewNotUpdatable::GroupBy,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 GROUP BY j1_id LIMIT 1",
+            CreateViewNotUpdatable::GroupBy,
+        ),
+        (
+            "CREATE VIEW v AS SELECT count(*) AS n FROM j1 HAVING count(*) > 0 LIMIT 1",
+            CreateViewNotUpdatable::Having,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 UNION SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 UNION ALL SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 INTERSECT SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 EXCEPT SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) \
+             SELECT j1_id FROM j1 UNION SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 UNION SELECT j1_id FROM j1 LIMIT 1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT a.j1_id FROM j1 a, j1 b GROUP BY a.j1_id",
+            CreateViewNotUpdatable::GroupBy,
+        ),
+        (
+            "CREATE VIEW v AS SELECT count(*) AS n FROM j1 a, j1 b",
+            CreateViewNotUpdatable::Aggregate,
+        ),
+        (
+            "CREATE VIEW v AS (SELECT j1_id FROM j1 LIMIT 1)",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS (SELECT j1_id FROM j1 GROUP BY j1_id)",
+            CreateViewNotUpdatable::GroupBy,
         ),
     ] {
         assert_eq!(
@@ -1870,11 +1958,7 @@ fn a_view_over_one_relation_writes_its_base_columns_by_their_names() {
 #[test]
 fn a_planned_limit_is_a_clause_only_when_the_query_wrote_one() {
     let body = logical_plan("SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0").unwrap();
-    let barrier = QueryClauses {
-        with_clause: false,
-        limit_or_offset: false,
-        renamed_relation: false,
-    };
+    let barrier = QueryClauses::default();
     assert!(matches!(
         view_updatability(&body, barrier).unwrap(),
         CreateViewUpdatability::Updatable { .. }

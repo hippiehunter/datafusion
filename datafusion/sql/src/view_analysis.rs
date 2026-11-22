@@ -25,16 +25,20 @@ use datafusion_expr::{
     BoundSqlExpression, CreateViewColumn, CreateViewNotUpdatable, CreateViewUpdatability,
     Expr, LogicalPlan,
 };
-use sqlparser::ast::{Query, SetExpr, TableFactor};
+use sqlparser::ast::{GroupByExpr, Query, SetExpr, TableFactor};
 
 /// What the top-level query of a view wrote that its planned body does not
-/// show as a node of its own. The planned body inlines the queries of a WITH
-/// clause where they are read and keeps none of the unread ones; plans a
-/// LIMIT, OFFSET or FETCH clause as the Limit the engine also plans to keep a
-/// sorted query's order through SQL lowering; and plans the column names an
-/// alias gives one relation as the projection a derived table's select list
-/// also plans as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// show as a node of its own, or shows as a node other clauses also plan as.
+/// The planned body inlines the queries of a WITH clause where they are read
+/// and keeps none of the unread ones; plans a LIMIT, OFFSET or FETCH clause as
+/// the Limit the engine also plans to keep a sorted query's order through SQL
+/// lowering; plans DISTINCT, a `UNION` and an `INTERSECT` alike as a Distinct;
+/// plans GROUP BY and an aggregate over every row alike as an Aggregate, and
+/// HAVING as a Filter over it; and plans the column names an alias gives one
+/// relation as the projection a derived table's select list also plans as. A
+/// parenthesized query is the query it encloses, with the clauses written
+/// outside its parentheses as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueryClauses {
     /// The query has a WITH clause, whether or not it reads its queries.
     pub with_clause: bool,
@@ -43,46 +47,89 @@ pub struct QueryClauses {
     /// The query reads one relation named by its name under an alias that
     /// names the relation's columns: `FROM t AS x(a, b)`.
     pub renamed_relation: bool,
+    /// The query's select has a DISTINCT or DISTINCT ON clause.
+    pub distinct: bool,
+    /// The query's select has a GROUP BY clause.
+    pub group_by: bool,
+    /// The query's select has a HAVING clause.
+    pub having: bool,
+    /// The query is a UNION, INTERSECT or EXCEPT.
+    pub set_operation: bool,
 }
 
 impl QueryClauses {
     /// The clauses of `query`, as the SQL planner is given it: taken before
     /// the engine adds a clause of its own to the query it plans.
     pub fn of(query: &Query) -> Self {
-        let renamed_relation = match query.body.as_ref() {
-            SetExpr::Select(select) => match select.from.as_slice() {
-                [from] => {
-                    from.joins.is_empty()
-                        && matches!(
-                            &from.relation,
-                            TableFactor::Table {
-                                alias: Some(alias),
-                                args: None,
-                                ..
-                            } if !alias.columns.is_empty()
-                        )
-                }
-                _ => false,
-            },
-            _ => false,
-        };
-        Self {
+        let own = Self {
             with_clause: query.with.is_some(),
             limit_or_offset: query.limit_clause.is_some() || query.fetch.is_some(),
-            renamed_relation,
+            ..Self::default()
+        };
+        match query.body.as_ref() {
+            SetExpr::Select(select) => Self {
+                renamed_relation: match select.from.as_slice() {
+                    [from] => {
+                        from.joins.is_empty()
+                            && matches!(
+                                &from.relation,
+                                TableFactor::Table {
+                                    alias: Some(alias),
+                                    args: None,
+                                    ..
+                                } if !alias.columns.is_empty()
+                            )
+                    }
+                    _ => false,
+                },
+                distinct: select.distinct.is_some(),
+                group_by: writes_group_by(&select.group_by),
+                having: select.having.is_some(),
+                ..own
+            },
+            SetExpr::SetOperation { .. } => Self {
+                set_operation: true,
+                ..own
+            },
+            SetExpr::Query(enclosed) => {
+                let enclosed = Self::of(enclosed);
+                Self {
+                    with_clause: own.with_clause || enclosed.with_clause,
+                    limit_or_offset: own.limit_or_offset || enclosed.limit_or_offset,
+                    ..enclosed
+                }
+            }
+            _ => own,
         }
     }
 
     /// Why these clauses make a view not automatically updatable, as
-    /// PostgreSQL reports it: a WITH clause before a LIMIT or OFFSET.
+    /// PostgreSQL reports it: DISTINCT, then GROUP BY, HAVING, a set
+    /// operation, a WITH clause, and a LIMIT or OFFSET. Each of them is
+    /// reported before anything the planned body shows.
     fn reason(self) -> Option<CreateViewNotUpdatable> {
-        if self.with_clause {
-            Some(CreateViewNotUpdatable::WithClause)
-        } else if self.limit_or_offset {
-            Some(CreateViewNotUpdatable::LimitOffset)
-        } else {
-            None
+        [
+            (self.distinct, CreateViewNotUpdatable::Distinct),
+            (self.group_by, CreateViewNotUpdatable::GroupBy),
+            (self.having, CreateViewNotUpdatable::Having),
+            (self.set_operation, CreateViewNotUpdatable::SetOperation),
+            (self.with_clause, CreateViewNotUpdatable::WithClause),
+            (self.limit_or_offset, CreateViewNotUpdatable::LimitOffset),
+        ]
+        .into_iter()
+        .find_map(|(written, reason)| written.then_some(reason))
+    }
+}
+
+/// Whether a select's `group_by` is a written GROUP BY clause: an empty list
+/// of expressions is the select that wrote none.
+fn writes_group_by(group_by: &GroupByExpr) -> bool {
+    match group_by {
+        GroupByExpr::All(_) | GroupByExpr::Quantified { .. } => true,
+        GroupByExpr::Expressions(expressions, modifiers) => {
+            !expressions.is_empty() || !modifiers.is_empty()
         }
+        GroupByExpr::OracleVector(vectors) => !vectors.is_empty(),
     }
 }
 
@@ -95,15 +142,19 @@ impl QueryClauses {
 /// DISTINCT, grouping, aggregate, window function, LIMIT/OFFSET (an `OFFSET
 /// 0` and a `LIMIT ALL` included), set operation, join, derived table or
 /// WITH clause (read or not); a `WHERE` restricts the rows written. A reason
-/// is reported in PostgreSQL's order: DISTINCT, GROUP BY, HAVING and a set
-/// operation before a WITH clause, that before a LIMIT or OFFSET, and those
-/// before an aggregate over every row, a window function and the FROM
-/// clause. Each output column is its expression over the relation's columns,
-/// writable when it is one of them, named by the base column's name.
+/// is reported in PostgreSQL's order: the written clauses DISTINCT, GROUP BY,
+/// HAVING, a set operation, WITH, and LIMIT or OFFSET, in that order, before
+/// what the body shows: an aggregate, then a window function, then a FROM
+/// clause that is not one relation. Each output column is its expression
+/// over the relation's columns, writable when it is one of them, named by the
+/// base column's name.
 pub fn view_updatability(
     body: &LogicalPlan,
     clauses: QueryClauses,
 ) -> Result<CreateViewUpdatability> {
+    if let Some(reason) = clauses.reason() {
+        return Ok(CreateViewUpdatability::NotUpdatable(reason));
+    }
     let output = body.schema();
     let mut columns = (0..output.fields().len())
         .map(|index| Expr::Column(Column::from(output.qualified_field(index))))
@@ -131,23 +182,12 @@ pub fn view_updatability(
         LogicalPlan::Filter(filter) => (Some(filter.predicate.clone()), filter.input.as_ref()),
         other => (None, other),
     };
-    let (scan, base_names) =
-        match source(relation, restriction.is_some(), clauses.renamed_relation)? {
-            Source::Relation { scan, base_names } => match clauses.reason() {
-                Some(reason) => return Ok(CreateViewUpdatability::NotUpdatable(reason)),
-                None => (scan, base_names),
-            },
-            Source::NotARelation {
-                reason,
-                before_clauses,
-            } => {
-                let reason = match clauses.reason() {
-                    Some(clause) if !before_clauses => clause,
-                    _ => reason,
-                };
-                return Ok(CreateViewUpdatability::NotUpdatable(reason));
-            }
-        };
+    let (scan, base_names) = match source(relation, clauses.renamed_relation)? {
+        Source::Relation { scan, base_names } => (scan, base_names),
+        Source::NotARelation(reason) => {
+            return Ok(CreateViewUpdatability::NotUpdatable(reason));
+        }
+    };
     let relation_schema = relation.schema();
     let base_name = |column: &Column| -> Result<String> {
         let index = relation_schema.index_of_column(column)?;
@@ -213,24 +253,16 @@ enum Source<'a> {
         scan: &'a TableScan,
         base_names: Vec<String>,
     },
-    /// Anything else, and whether PostgreSQL reports `reason` before the
-    /// query's WITH, LIMIT and OFFSET clauses.
-    NotARelation {
-        reason: CreateViewNotUpdatable,
-        before_clauses: bool,
-    },
+    /// Anything else, and why it is not automatically updatable.
+    NotARelation(CreateViewNotUpdatable),
 }
 
-/// Where the rows of `relation`, the input of the view's `WHERE` when
-/// `restricted`, come from. `renamed_relation` says that the query names the
+/// Where the rows of `relation`, the input of the view's `WHERE` if it has
+/// one, come from. `renamed_relation` says that the query names the
 /// relation's columns in its alias, which plans as a projection beneath the
 /// alias that renames them; a derived table plans as a projection beneath its
 /// alias too, and is no relation read directly.
-fn source<'a>(
-    relation: &'a LogicalPlan,
-    restricted: bool,
-    renamed_relation: bool,
-) -> Result<Source<'a>> {
+fn source<'a>(relation: &'a LogicalPlan, renamed_relation: bool) -> Result<Source<'a>> {
     let read = |scan: &'a TableScan| Source::Relation {
         scan,
         base_names: scan
@@ -240,10 +272,7 @@ fn source<'a>(
             .map(|field| field.name().clone())
             .collect(),
     };
-    let not_a_relation = Source::NotARelation {
-        reason: CreateViewNotUpdatable::NotARelation,
-        before_clauses: false,
-    };
+    let not_a_relation = Source::NotARelation(CreateViewNotUpdatable::NotARelation);
     Ok(match relation {
         LogicalPlan::TableScan(scan) => read(scan),
         LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
@@ -259,18 +288,7 @@ fn source<'a>(
             }
             _ => not_a_relation,
         },
-        // A condition over the groups is the query's HAVING.
-        LogicalPlan::Aggregate(_) if restricted => Source::NotARelation {
-            reason: CreateViewNotUpdatable::Grouping,
-            before_clauses: true,
-        },
-        other => {
-            let (reason, before_clauses) = not_updatable_because(other);
-            Source::NotARelation {
-                reason,
-                before_clauses,
-            }
-        }
+        other => Source::NotARelation(not_updatable_because(other)),
     })
 }
 
@@ -294,21 +312,20 @@ fn renamed_columns(projection: &Projection, scan: &TableScan) -> Result<Option<V
 }
 
 /// Why a view whose rows come from `plan`, which is not one relation read
-/// directly, is not automatically updatable, and whether PostgreSQL reports
-/// it before the query's WITH, LIMIT and OFFSET clauses: DISTINCT, GROUP BY
-/// and a set operation are, an aggregate over every row, a window function
-/// and a FROM clause that is not one relation are not.
-fn not_updatable_because(plan: &LogicalPlan) -> (CreateViewNotUpdatable, bool) {
+/// directly, is not automatically updatable, for a query that wrote none of
+/// the clauses [`QueryClauses`] reports. PostgreSQL reports an aggregate
+/// before a window function and both before a FROM clause that is not one
+/// relation; the window functions of a query that aggregates are computed
+/// over its aggregate.
+fn not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
     match plan {
-        LogicalPlan::Distinct(_) => (CreateViewNotUpdatable::Distinct, true),
-        LogicalPlan::Aggregate(aggregate) => (
-            CreateViewNotUpdatable::Grouping,
-            !aggregate.group_expr.is_empty(),
-        ),
-        LogicalPlan::Union(_) => (CreateViewNotUpdatable::SetOperation, true),
-        LogicalPlan::Window(_) => (CreateViewNotUpdatable::WindowFunction, false),
-        LogicalPlan::Join(_) => (CreateViewNotUpdatable::Join, false),
+        LogicalPlan::Aggregate(_) => CreateViewNotUpdatable::Aggregate,
+        LogicalPlan::Window(window) => match not_updatable_because(window.input.as_ref()) {
+            CreateViewNotUpdatable::Aggregate => CreateViewNotUpdatable::Aggregate,
+            _ => CreateViewNotUpdatable::WindowFunction,
+        },
+        LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
         LogicalPlan::Filter(filter) => not_updatable_because(filter.input.as_ref()),
-        _ => (CreateViewNotUpdatable::NotARelation, false),
+        _ => CreateViewNotUpdatable::NotARelation,
     }
 }
