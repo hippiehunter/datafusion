@@ -649,6 +649,15 @@ pub enum CreateViewNotUpdatable {
     Join,
     NotARelation,
     NoUpdatableColumn,
+    /// Oracle's rules: the query bounds how many rows it returns, with a
+    /// FETCH clause or a ROWNUM bound in its WHERE.
+    RowLimit,
+    /// Oracle's rules: the rows come from a query block that cannot be
+    /// merged into the view's own query, because it skips or bounds rows: an
+    /// OFFSET clause of the view's query, or a derived table or WITH query
+    /// with a row limit or offset of its own. Its columns are not columns of
+    /// the base table.
+    UnmergeableRowSource,
 }
 
 /// One output column of an automatically updatable view.

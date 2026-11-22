@@ -45,7 +45,7 @@ use datafusion_sql::{
     parser::DFParser,
     planner::{ExprPlanner, NullOrdering, ParserOptions, PlannerResult, SqlToRel},
     unparser::plan_to_sql,
-    view_analysis::{QueryClauses, view_updatability},
+    view_analysis::{QueryClauses, ViewUpdateRules, view_updatability},
 };
 
 use crate::common::MockSessionState;
@@ -1960,7 +1960,11 @@ fn a_planned_limit_is_a_clause_only_when_the_query_wrote_one() {
     let body = logical_plan("SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0").unwrap();
     let barrier = QueryClauses::default();
     assert!(matches!(
-        view_updatability(&body, barrier).unwrap(),
+        view_updatability(&body, barrier, ViewUpdateRules::PostgreSql).unwrap(),
+        CreateViewUpdatability::Updatable { .. }
+    ));
+    assert!(matches!(
+        view_updatability(&body, barrier, ViewUpdateRules::Oracle).unwrap(),
         CreateViewUpdatability::Updatable { .. }
     ));
     let written = QueryClauses {
@@ -1968,9 +1972,213 @@ fn a_planned_limit_is_a_clause_only_when_the_query_wrote_one() {
         ..barrier
     };
     assert_eq!(
-        view_updatability(&body, written).unwrap(),
+        view_updatability(&body, written, ViewUpdateRules::PostgreSql).unwrap(),
         CreateViewUpdatability::NotUpdatable(CreateViewNotUpdatable::LimitOffset)
     );
+    assert_eq!(
+        view_updatability(&body, written, ViewUpdateRules::Oracle).unwrap(),
+        CreateViewUpdatability::NotUpdatable(
+            CreateViewNotUpdatable::UnmergeableRowSource
+        )
+    );
+}
+
+/// `query` decided under Oracle's rules, on its planned body and the clauses
+/// it wrote.
+fn oracle_view_updatability(query: &str) -> CreateViewUpdatability {
+    let body = logical_plan(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+    let mut statements =
+        DFParser::parse_sql_with_dialect(query, &PostgreSqlDialect {}).unwrap();
+    let clauses = match statements.pop_front() {
+        Some(datafusion_sql::parser::Statement::Statement(statement)) => {
+            match &*statement {
+                sqlparser::ast::Statement::Query(written) => QueryClauses::of(written),
+                other => panic!("{query} is not a query: {other}"),
+            }
+        }
+        other => panic!("{query} is not a query: {other:?}"),
+    };
+    view_updatability(&body, clauses, ViewUpdateRules::Oracle)
+        .unwrap_or_else(|error| panic!("{query}: {error}"))
+}
+
+/// Oracle 23ai (astrm/ora/VW4, FACTS 24-27, 37, 39, 40): a view over one
+/// table carries writes whether it reads the table directly, under an alias,
+/// through a derived table or a WITH query, or sorted; each view column
+/// writes the base column it is, and a computed column writes none while
+/// the view stays writable through the others. Each level's WHERE restricts
+/// the rows written, the outermost first.
+#[test]
+fn oracle_views_over_one_table_write_its_columns() {
+    for (query, expected) in [
+        (
+            "SELECT j1_id, j1_string FROM j1",
+            &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
+        ),
+        (
+            "SELECT j1_id, j1_id + 1 AS nxt FROM j1",
+            &[("j1_id", Some("j1_id")), ("nxt", None)][..],
+        ),
+        (
+            "SELECT j1_id, j1_string FROM j1 WHERE j1_id > 0",
+            &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
+        ),
+        (
+            "WITH w AS (SELECT j1_id, j1_string FROM j1) SELECT j1_id, j1_string FROM w",
+            &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
+        ),
+        (
+            "WITH w AS (SELECT j1_id FROM j1 WHERE j1_id > 0) \
+             SELECT t.j1_id, t.j1_string FROM j1 t WHERE t.j1_id IN (SELECT j1_id FROM w)",
+            &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
+        ),
+        (
+            "SELECT j1_id, j1_string FROM j1 ORDER BY j1_string",
+            &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1) d",
+            &[("j1_id", Some("j1_id"))][..],
+        ),
+        (
+            "SELECT k, s FROM (SELECT j1_id AS k, j1_string AS s FROM j1) d",
+            &[("k", Some("j1_id")), ("s", Some("j1_string"))][..],
+        ),
+        (
+            "SELECT k, nxt FROM (SELECT j1_id AS k, j1_id + 1 AS nxt FROM j1 ORDER BY j1_id) d",
+            &[("k", Some("j1_id")), ("nxt", None)][..],
+        ),
+        (
+            "SELECT * FROM j1 x",
+            &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
+        ),
+        // The zero offset the engine plans beneath a sorted derived table to
+        // keep its order is no clause of the derived table's.
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0) d",
+            &[("j1_id", Some("j1_id"))][..],
+        ),
+    ] {
+        let CreateViewUpdatability::Updatable {
+            source, columns, ..
+        } = oracle_view_updatability(query)
+        else {
+            panic!("{query}: a view over one table carries writes");
+        };
+        assert_eq!(source.table(), "j1", "{query}");
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.write_source.as_deref()))
+                .collect::<Vec<_>>(),
+            expected,
+            "{query}"
+        );
+    }
+    let CreateViewUpdatability::Updatable {
+        columns,
+        restriction,
+        ..
+    } = oracle_view_updatability(
+        "SELECT k FROM (SELECT j1_id AS k FROM j1 WHERE j1_id > 1) d WHERE k < 5",
+    )
+    else {
+        panic!("restricted derived tables over one table carry writes");
+    };
+    assert_eq!(columns[0].read_expression.to_string(), "j1_id");
+    assert_eq!(
+        restriction.map(|restriction| restriction.to_string()),
+        Some("j1_id < Int32(5) AND j1_id > Int32(1)".to_string())
+    );
+}
+
+/// Oracle 23ai (astrm/ora/VW4, FACTS 29-36, 38, 39 and 03): why a view over
+/// one table carries no write, in the reasons that choose Oracle's error.
+/// GROUP BY, an aggregate, an analytic function (the bound form of ROWNUM in
+/// the select list), a FETCH clause or the row limit a ROWNUM bound in WHERE
+/// binds as, UNION ALL and DISTINCT (a key in the select list or not, at
+/// the top or in a derived table) carry none (ORA-01732). An OFFSET, and a
+/// derived table with a row limit (the bound form of ROWNUM inside a derived
+/// table) or an offset of its own, leave no column of the table
+/// (ORA-01733, ORA-01752). A join is outside the single-table rules.
+#[test]
+fn oracle_views_carry_no_write_for_the_reason_oracle_reports() {
+    for (query, reason) in [
+        (
+            "SELECT j1_id, count(*) AS n FROM j1 GROUP BY j1_id",
+            CreateViewNotUpdatable::GroupBy,
+        ),
+        (
+            "SELECT count(*) AS n, max(j1_id) AS mx FROM j1",
+            CreateViewNotUpdatable::Aggregate,
+        ),
+        (
+            "SELECT j1_id, row_number() OVER (ORDER BY j1_id) AS rn FROM j1",
+            CreateViewNotUpdatable::WindowFunction,
+        ),
+        (
+            "SELECT j1_id, row_number() OVER () AS rn FROM j1",
+            CreateViewNotUpdatable::WindowFunction,
+        ),
+        (
+            "SELECT j1_id FROM j1 LIMIT 10",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id FROM j1 ORDER BY j1_id FETCH FIRST 10 ROWS ONLY",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id FROM j1 FETCH FIRST 10 ROWS ONLY",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0 ROWS",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM j1 OFFSET 1 ROWS",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 LIMIT 10) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 OFFSET 1 ROWS) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM j1 UNION ALL SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::SetOperation,
+        ),
+        (
+            "SELECT DISTINCT j1_id, j1_string FROM j1",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "SELECT DISTINCT j1_string FROM j1",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT DISTINCT j1_id FROM j1) d",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "WITH w AS (SELECT j1_id, count(*) AS n FROM j1 GROUP BY j1_id) SELECT j1_id FROM w",
+            CreateViewNotUpdatable::Aggregate,
+        ),
+        (
+            "SELECT a.j1_id FROM j1 a JOIN j1 b ON a.j1_id = b.j1_id",
+            CreateViewNotUpdatable::Join,
+        ),
+    ] {
+        assert_eq!(
+            oracle_view_updatability(query),
+            CreateViewUpdatability::NotUpdatable(reason),
+            "{query}"
+        );
+    }
 }
 
 /// A dialect's names for unaliased select items, as PostgreSQL names them in

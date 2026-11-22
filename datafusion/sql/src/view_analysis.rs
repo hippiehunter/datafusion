@@ -20,12 +20,24 @@
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result};
-use datafusion_expr::logical_plan::{Projection, TableScan};
+use datafusion_expr::logical_plan::{Limit, Projection, SkipType, SubqueryAlias, TableScan};
+use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     BoundSqlExpression, CreateViewColumn, CreateViewNotUpdatable, CreateViewUpdatability,
     Expr, LogicalPlan,
 };
-use sqlparser::ast::{GroupByExpr, Query, SetExpr, TableFactor};
+use sqlparser::ast::{GroupByExpr, LimitClause, LimitValue, Query, SetExpr, TableFactor};
+
+/// Whose rules decide whether a write through a view reaches its base
+/// relation. A database follows the rules of the system it is compatible
+/// with, for every view it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewUpdateRules {
+    /// PostgreSQL's automatic-update rules.
+    PostgreSql,
+    /// Oracle's rules for a view over one table.
+    Oracle,
+}
 
 /// What the top-level query of a view wrote that its planned body does not
 /// show as a node of its own, or shows as a node other clauses also plan as.
@@ -44,6 +56,10 @@ pub struct QueryClauses {
     pub with_clause: bool,
     /// The query has a LIMIT, OFFSET or FETCH clause, whatever its values.
     pub limit_or_offset: bool,
+    /// Of those clauses, the query has one that bounds how many rows it
+    /// returns: a FETCH clause, or a LIMIT with a count (not `LIMIT ALL`).
+    /// An OFFSET alone bounds nothing.
+    pub row_count: bool,
     /// The query reads one relation named by its name under an alias that
     /// names the relation's columns: `FROM t AS x(a, b)`.
     pub renamed_relation: bool,
@@ -64,6 +80,16 @@ impl QueryClauses {
         let own = Self {
             with_clause: query.with.is_some(),
             limit_or_offset: query.limit_clause.is_some() || query.fetch.is_some(),
+            row_count: query.fetch.is_some()
+                || matches!(
+                    query.limit_clause.as_deref(),
+                    Some(
+                        LimitClause::LimitOffset {
+                            limit: Some(LimitValue::Expr(_)),
+                            ..
+                        } | LimitClause::OffsetCommaLimit { .. }
+                    )
+                ),
             ..Self::default()
         };
         match query.body.as_ref() {
@@ -96,6 +122,7 @@ impl QueryClauses {
                 Self {
                     with_clause: own.with_clause || enclosed.with_clause,
                     limit_or_offset: own.limit_or_offset || enclosed.limit_or_offset,
+                    row_count: own.row_count || enclosed.row_count,
                     ..enclosed
                 }
             }
@@ -107,7 +134,7 @@ impl QueryClauses {
     /// PostgreSQL reports it: DISTINCT, then GROUP BY, HAVING, a set
     /// operation, a WITH clause, and a LIMIT or OFFSET. Each of them is
     /// reported before anything the planned body shows.
-    fn reason(self) -> Option<CreateViewNotUpdatable> {
+    fn postgresql_reason(self) -> Option<CreateViewNotUpdatable> {
         [
             (self.distinct, CreateViewNotUpdatable::Distinct),
             (self.group_by, CreateViewNotUpdatable::GroupBy),
@@ -115,6 +142,29 @@ impl QueryClauses {
             (self.set_operation, CreateViewNotUpdatable::SetOperation),
             (self.with_clause, CreateViewNotUpdatable::WithClause),
             (self.limit_or_offset, CreateViewNotUpdatable::LimitOffset),
+        ]
+        .into_iter()
+        .find_map(|(written, reason)| written.then_some(reason))
+    }
+
+    /// Why these clauses make a view not writable under Oracle's rules: a set
+    /// operation, DISTINCT, GROUP BY or HAVING; then a clause that bounds how
+    /// many rows the query returns; then an OFFSET that bounds none, whose
+    /// rows come from a query block Oracle cannot merge into the view's. A
+    /// WITH clause is no reason: the queries it names are read as derived
+    /// tables are. Each of them is reported before anything the planned body
+    /// shows.
+    fn oracle_reason(self) -> Option<CreateViewNotUpdatable> {
+        [
+            (self.set_operation, CreateViewNotUpdatable::SetOperation),
+            (self.distinct, CreateViewNotUpdatable::Distinct),
+            (self.group_by, CreateViewNotUpdatable::GroupBy),
+            (self.having, CreateViewNotUpdatable::Having),
+            (self.row_count, CreateViewNotUpdatable::RowLimit),
+            (
+                self.limit_or_offset,
+                CreateViewNotUpdatable::UnmergeableRowSource,
+            ),
         ]
         .into_iter()
         .find_map(|(written, reason)| written.then_some(reason))
@@ -134,10 +184,22 @@ fn writes_group_by(group_by: &GroupByExpr) -> bool {
 }
 
 /// Whether a write through a view reaches one base relation, and how,
-/// decided on `body`, the view's bound body (views it names left relations
-/// of their names), and `clauses`, what its top-level query wrote that the
-/// body does not show; never on its text. The rules are PostgreSQL's
-/// automatic-update rules: one relation (a table or an updatable view) read
+/// decided under `rules` on `body`, the view's bound body (views it names
+/// left relations of their names), and `clauses`, what its top-level query
+/// wrote that the body does not show; never on its text.
+pub fn view_updatability(
+    body: &LogicalPlan,
+    clauses: QueryClauses,
+    rules: ViewUpdateRules,
+) -> Result<CreateViewUpdatability> {
+    match rules {
+        ViewUpdateRules::PostgreSql => postgresql_view_updatability(body, clauses),
+        ViewUpdateRules::Oracle => oracle_view_updatability(body, clauses),
+    }
+}
+
+/// [`view_updatability`] under PostgreSQL's automatic-update rules: one
+/// relation (a table or an updatable view) read
 /// directly, under its own name or an alias that renames its columns; no
 /// DISTINCT, grouping, aggregate, window function, LIMIT/OFFSET (an `OFFSET
 /// 0` and a `LIMIT ALL` included), set operation, join, derived table or
@@ -148,11 +210,11 @@ fn writes_group_by(group_by: &GroupByExpr) -> bool {
 /// clause that is not one relation. Each output column is its expression
 /// over the relation's columns, writable when it is one of them, named by the
 /// base column's name.
-pub fn view_updatability(
+fn postgresql_view_updatability(
     body: &LogicalPlan,
     clauses: QueryClauses,
 ) -> Result<CreateViewUpdatability> {
-    if let Some(reason) = clauses.reason() {
+    if let Some(reason) = clauses.postgresql_reason() {
         return Ok(CreateViewUpdatability::NotUpdatable(reason));
     }
     let output = body.schema();
@@ -326,6 +388,183 @@ fn not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
         },
         LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
         LogicalPlan::Filter(filter) => not_updatable_because(filter.input.as_ref()),
+        _ => CreateViewNotUpdatable::NotARelation,
+    }
+}
+
+/// [`view_updatability`] under Oracle's rules for a view over one table, as
+/// Oracle 23ai decides them (astrm/ora/VW4, FACTS heading 2). The view reads
+/// one table directly, under an alias, or through derived tables and the
+/// queries of a WITH clause, which Oracle merges into the view's query: each
+/// level's projection maps the view's columns onto the table's, and each
+/// level's WHERE restricts the rows a write reaches. An ORDER BY is no
+/// reason. A set operation, DISTINCT, GROUP BY, HAVING, an aggregate, an
+/// analytic function (ROWNUM in the select list binds as one), a FETCH clause
+/// and a ROWNUM bound in the WHERE (which binds as the query's row limit)
+/// make the view carry no write. An OFFSET clause, or a derived table that
+/// skips or bounds rows, leaves the view's columns no columns of the table. A
+/// column computed from the table's columns is read but not written, and the
+/// view carries writes through its other columns.
+///
+/// Not decided here: a view over a join, which Oracle writes through its
+/// key-preserved table. The published profile does not claim it, and such a
+/// view carries no write. Two behaviours of the measured release are not
+/// imitated: an INSERT through a GROUP BY view reaching the base table, and a
+/// DISTINCT view whose select list includes the table's key carrying writes.
+/// A GROUP BY or DISTINCT view, at the top or in a derived table, carries no
+/// write.
+fn oracle_view_updatability(
+    body: &LogicalPlan,
+    clauses: QueryClauses,
+) -> Result<CreateViewUpdatability> {
+    if let Some(reason) = clauses.oracle_reason() {
+        return Ok(CreateViewUpdatability::NotUpdatable(reason));
+    }
+    let output = body.schema();
+    let mut columns = (0..output.fields().len())
+        .map(|index| Expr::Column(Column::from(output.qualified_field(index))))
+        .collect::<Vec<_>>();
+    // Each level's WHERE, outermost first, over the node the walk is at.
+    let mut restrictions = Vec::new();
+    let mut node = body;
+    let scan = loop {
+        match node {
+            LogicalPlan::Projection(projection) => {
+                columns = columns
+                    .into_iter()
+                    .map(|expression| through_projection(expression, projection))
+                    .collect::<Result<_>>()?;
+                restrictions = restrictions
+                    .into_iter()
+                    .map(|expression| through_projection(expression, projection))
+                    .collect::<Result<_>>()?;
+                node = projection.input.as_ref();
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                columns = columns
+                    .into_iter()
+                    .map(|expression| through_alias(expression, alias))
+                    .collect::<Result<_>>()?;
+                restrictions = restrictions
+                    .into_iter()
+                    .map(|expression| through_alias(expression, alias))
+                    .collect::<Result<_>>()?;
+                node = alias.input.as_ref();
+            }
+            LogicalPlan::Filter(filter) => {
+                restrictions.push(filter.predicate.clone());
+                node = filter.input.as_ref();
+            }
+            LogicalPlan::Sort(sort) if sort.fetch.is_none() => node = sort.input.as_ref(),
+            // The view's own LIMIT, OFFSET and FETCH clauses were refused
+            // above, so a Limit is the barrier the engine plans beneath a
+            // sorted query, or a clause of a derived table or a WITH query
+            // (with or without an alias) the view reads.
+            LogicalPlan::Limit(limit) => {
+                if !is_order_barrier(limit)? {
+                    return Ok(CreateViewUpdatability::NotUpdatable(
+                        CreateViewNotUpdatable::UnmergeableRowSource,
+                    ));
+                }
+                node = limit.input.as_ref();
+            }
+            LogicalPlan::TableScan(scan) => break scan,
+            other => {
+                return Ok(CreateViewUpdatability::NotUpdatable(
+                    oracle_not_updatable_because(other),
+                ));
+            }
+        }
+    };
+    let base_name = |column: &Column| -> Result<String> {
+        let index = scan.projected_schema.index_of_column(column)?;
+        Ok(scan.projected_schema.field(index).name().clone())
+    };
+    let over_base = |expression: Expr| -> Result<Expr> {
+        expression
+            .transform(|expression| match expression {
+                Expr::Column(column) => Ok(Transformed::yes(Expr::Column(
+                    Column::new_unqualified(base_name(&column)?),
+                ))),
+                other => Ok(Transformed::no(other)),
+            })
+            .map(|transformed| transformed.data)
+    };
+    let columns = output
+        .fields()
+        .iter()
+        .zip(columns)
+        .map(|(field, expression)| {
+            let expression = expression.unalias_nested().data;
+            let write_source = match &expression {
+                Expr::Column(column) => Some(base_name(column)?),
+                _ => None,
+            };
+            Ok(CreateViewColumn {
+                name: field.name().clone(),
+                write_source,
+                read_expression: BoundSqlExpression::new(over_base(expression)?),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(CreateViewUpdatability::Updatable {
+        source: scan.table_name.clone(),
+        columns,
+        restriction: conjunction(restrictions)
+            .map(over_base)
+            .transpose()?
+            .map(BoundSqlExpression::new),
+    })
+}
+
+/// `expression`, over the output of `alias`, as an expression over the
+/// alias's input: the alias names the same columns, position by position,
+/// under its own qualifier.
+fn through_alias(expression: Expr, alias: &SubqueryAlias) -> Result<Expr> {
+    expression
+        .transform(|expression| match expression {
+            Expr::Column(column) => {
+                let index = alias.schema.index_of_column(&column)?;
+                Ok(Transformed::yes(Expr::Column(Column::from(
+                    alias.input.schema().qualified_field(index),
+                ))))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .map(|transformed| transformed.data)
+}
+
+/// Whether `limit` is the zero offset the engine plans beneath a sorted query
+/// to keep its order through SQL lowering, rather than a clause a derived
+/// table or a WITH query wrote: no row count and a zero offset over the
+/// sorted rows, the projections above the sort included. A written `OFFSET
+/// 0` over a sorted derived table plans the same and is read as that barrier.
+fn is_order_barrier(limit: &Limit) -> Result<bool> {
+    Ok(limit.fetch.is_none()
+        && matches!(limit.get_skip_type()?, SkipType::Literal(0))
+        && is_sorted_beneath_projections(limit.input.as_ref()))
+}
+
+fn is_sorted_beneath_projections(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Sort(sort) => sort.fetch.is_none(),
+        LogicalPlan::Projection(projection) => {
+            is_sorted_beneath_projections(projection.input.as_ref())
+        }
+        _ => false,
+    }
+}
+
+/// Why a view whose rows come from `plan` carries no write under Oracle's
+/// rules, `plan` being no table, alias, derived table or WITH query read
+/// through its projections, restrictions and sort.
+fn oracle_not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
+    match plan {
+        LogicalPlan::Aggregate(_) => CreateViewNotUpdatable::Aggregate,
+        LogicalPlan::Window(_) => CreateViewNotUpdatable::WindowFunction,
+        LogicalPlan::Distinct(_) => CreateViewNotUpdatable::Distinct,
+        LogicalPlan::Union(_) => CreateViewNotUpdatable::SetOperation,
+        LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
         _ => CreateViewNotUpdatable::NotARelation,
     }
 }

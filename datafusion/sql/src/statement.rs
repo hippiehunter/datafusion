@@ -2004,9 +2004,13 @@ impl SqlToRel<'_> {
                     Self::naming_select_items(&query),
                     &columns,
                 )?;
+                // The SQL planner decides under PostgreSQL's rules; a host
+                // whose database follows another system's decides again on
+                // the body it records, under that system's rules.
                 let updatability = crate::view_analysis::view_updatability(
                     &plan,
                     crate::view_analysis::QueryClauses::of(&query),
+                    crate::view_analysis::ViewUpdateRules::PostgreSql,
                 )?;
 
                 Ok(LogicalPlan::Ddl(DdlStatement::CreateView(CreateView::new(
