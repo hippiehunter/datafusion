@@ -393,3 +393,52 @@ fn test_syntax_error() -> Result<()> {
         },
     }
 }
+
+/// Where the refusal of `sql` is reported, planned as an embedder that
+/// collects no spans plans it.
+fn refusal_start(sql: &'static str) -> Option<Location> {
+    let statement = DFParserBuilder::new(sql)
+        .build()
+        .expect("unable to create parser")
+        .parse_statement()
+        .expect("unable to parse query");
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let sql_to_rel = SqlToRel::new_with_options(&context, ParserOptions::default());
+    let error = sql_to_rel.statement_to_plan(statement).expect_err(sql);
+    error.diagnostic().and_then(|diag| diag.span).map(|span| span.start)
+}
+
+/// A reference whose qualifier no FROM item answers to is PostgreSQL's
+/// `errorMissingRTE`, reported at the first identifier the reference is
+/// written with whether or not spans are collected: the line and column
+/// PostgreSQL 18 reports (astrm/ora/UNKFN/16), on every path that refuses
+/// it (a column whose qualifier names no entry, a wildcard, an entry the
+/// reference cannot reach, a VALUES row).
+#[test]
+fn a_missing_from_entry_is_reported_where_its_reference_starts() {
+    for (sql, line, column) in [
+        ("SELECT q.id FROM person", 1, 8),
+        ("SELECT 1, q.* FROM person", 1, 11),
+        ("SELECT (q.*) FROM person", 1, 9),
+        ("SELECT s.q.id FROM person", 1, 8),
+        ("SELECT s.q.* FROM person", 1, 8),
+        ("SELECT person.id, q.id FROM person", 1, 19),
+        ("SELECT 'q.id', q.id FROM person", 1, 16),
+        ("SELECT \"Q\".id FROM person", 1, 8),
+        ("SELECT (SELECT q.id FROM person AS r) FROM person AS p", 1, 16),
+        ("SELECT id FROM person AS p WHERE q.id = 1", 1, 34),
+        ("SELECT 'é',\n  q.id FROM person", 2, 3),
+        ("SELECT 'é',\n  1, q.* FROM person", 2, 6),
+        ("SELECT public.person.id FROM public.person e", 1, 8),
+        ("SELECT 1, public.person.* FROM public.person e", 1, 11),
+        ("SELECT * FROM (VALUES (q.*)) v(x)", 1, 24),
+    ] {
+        assert_eq!(
+            refusal_start(sql),
+            Some(Location::new(line, column)),
+            "{sql}"
+        );
+    }
+}

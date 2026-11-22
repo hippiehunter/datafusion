@@ -1936,7 +1936,12 @@ impl SqlToRel<'_> {
             && let Some(object_name) = parenthesized_relation_wildcard(expr)
         {
             let qualifier = self.object_name_to_table_reference(object_name.clone())?;
-            self.check_wildcard_qualifier(&qualifier, plan.schema(), planner_context)?;
+            self.check_wildcard_qualifier(
+                &qualifier,
+                Self::wildcard_reference_span(object_name),
+                plan.schema(),
+                planner_context,
+            )?;
             return Ok(SelectExpr::QualifiedWildcard(
                 qualifier,
                 WildcardOptions::default(),
@@ -1997,8 +2002,14 @@ impl SqlToRel<'_> {
                         object_name
                     }
                 };
+                let reference_span = Self::wildcard_reference_span(&object_name);
                 let qualifier = self.object_name_to_table_reference(object_name)?;
-                self.check_wildcard_qualifier(&qualifier, plan.schema(), planner_context)?;
+                self.check_wildcard_qualifier(
+                    &qualifier,
+                    reference_span,
+                    plan.schema(),
+                    planner_context,
+                )?;
                 let planned_options =
                     self.plan_wildcard_options(plan, planner_context, options)?;
 

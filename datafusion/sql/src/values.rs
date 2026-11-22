@@ -92,12 +92,9 @@ impl SqlToRel<'_> {
                     let columns = self
                         .relation_columns(&relation, &row_schema, planner_context)?
                         .ok_or_else(|| {
-                            datafusion_common::sqlstate_datafusion_err(
-                                "42P01",
-                                format!(
-                                    "missing FROM-clause entry for table \"{}\"",
-                                    relation.table()
-                                ),
+                            Self::missing_wildcard_entry_error(
+                                &relation,
+                                Self::wildcard_reference_span(object_name),
                             )
                         })?;
                     exprs.extend(columns);

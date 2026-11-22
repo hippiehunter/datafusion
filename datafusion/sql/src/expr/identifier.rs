@@ -18,12 +18,15 @@
 use arrow::datatypes::FieldRef;
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
-    Column, DFSchema, DataFusionError, DataFusionSqlStateError, MissingFromEntryReference,
-    Result, ScalarValue, Span, TableReference, assert_or_internal_err,
-    exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, DataFusionError, DataFusionSqlStateError, Diagnostic,
+    MissingFromEntryReference, Result, ScalarValue, Span, TableReference,
+    assert_or_internal_err, exec_datafusion_err, internal_err, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{Case, Expr, expr::ScalarFunction};
-use sqlparser::ast::{AstBox as SQLBox, CaseWhen, Expr as SQLExpr, Ident};
+use sqlparser::ast::{
+    AstBox as SQLBox, CaseWhen, Expr as SQLExpr, Ident, ObjectName, Spanned,
+};
 use std::sync::Arc;
 
 use crate::planner::{PlannerContext, PlannerResult, RawCaseExpr, SqlToRel};
@@ -307,11 +310,13 @@ impl SqlToRel<'_> {
     /// FROM item answers to `relation`, whose column is then the one missing,
     /// and when the query has no such entry at all. `column` is the column
     /// the reference qualifies, `None` for `relation.*`; the error carries the
-    /// reference ([`MissingFromEntryReference`]).
+    /// reference ([`MissingFromEntryReference`]) and is reported at
+    /// `reference_span`, the first identifier the reference is written with.
     pub(crate) fn check_from_entry_reference(
         &self,
         relation: &TableReference,
         column: Option<&str>,
+        reference_span: Option<Span>,
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<()> {
@@ -367,6 +372,7 @@ impl SqlToRel<'_> {
                         ),
                         detail,
                         hint,
+                        reference_span,
                     )
                 };
                 if reachable
@@ -402,18 +408,36 @@ impl SqlToRel<'_> {
     /// a client names the condition: Oracle reports a wildcard whose qualifier
     /// names a schema as "table name not in FROM list" (ORA-00964) and one
     /// whose qualifier is a bare name as that name being an invalid
-    /// identifier (ORA-00904).
+    /// identifier (ORA-00904). Both are reported at `reference_span`
+    /// ([`Self::wildcard_reference_span`]).
     pub(crate) fn check_wildcard_qualifier(
         &self,
         qualifier: &TableReference,
+        reference_span: Option<Span>,
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<()> {
-        self.check_from_entry_reference(qualifier, None, schema, planner_context)?;
+        self.check_from_entry_reference(
+            qualifier,
+            None,
+            reference_span,
+            schema,
+            planner_context,
+        )?;
         if !schema.fields_indices_with_qualified(qualifier).is_empty() {
             return Ok(());
         }
-        Err(missing_from_entry_error(
+        Err(Self::missing_wildcard_entry_error(qualifier, reference_span))
+    }
+
+    /// PostgreSQL's `errorMissingRTE` "missing FROM-clause entry" for the
+    /// wildcard `qualifier.*` when no FROM item in scope answers to
+    /// `qualifier`, reported at `reference_span`.
+    pub(crate) fn missing_wildcard_entry_error(
+        qualifier: &TableReference,
+        reference_span: Option<Span>,
+    ) -> DataFusionError {
+        missing_from_entry_error(
             qualifier,
             None,
             format!(
@@ -422,7 +446,18 @@ impl SqlToRel<'_> {
             ),
             None,
             None,
-        ))
+            reference_span,
+        )
+    }
+
+    /// Where the wildcard qualified by `qualifier` is written: the span of
+    /// the qualifier's first part, at which PostgreSQL reports the
+    /// wildcard's refusal. `None` when the parser recorded no place.
+    pub(crate) fn wildcard_reference_span(qualifier: &ObjectName) -> Option<Span> {
+        qualifier
+            .0
+            .first()
+            .and_then(|part| crate::utils::convert_parser_span(part.span()))
     }
 
     pub(crate) fn sql_compound_identifier_to_expr(
@@ -437,6 +472,9 @@ impl SqlToRel<'_> {
             ids.iter()
                 .filter_map(|id| crate::utils::convert_parser_span(id.span)),
         );
+        // A refused reference is reported where its first identifier is
+        // written, as PostgreSQL reports `errorMissingRTE`.
+        let reference_span = crate::utils::convert_parser_span(ids[0].span);
 
         if ids[0].value.starts_with('@') {
             let var_names: Vec<_> = ids
@@ -563,14 +601,17 @@ impl SqlToRel<'_> {
                             self.check_from_entry_reference(
                                 relation,
                                 Some(column_name.as_str()),
+                                reference_span,
                                 schema,
                                 planner_context,
                             )?;
                         }
+                        // The column keeps where it is written whether or
+                        // not spans are collected: when no FROM item answers
+                        // to its qualifier, binding refuses it there
+                        // (PostgreSQL's `errorMissingRTE`).
                         let mut column = Column::new(relation, column_name);
-                        if self.options.collect_spans
-                            && let Some(span) = ids_span
-                        {
+                        if let Some(span) = ids_span {
                             column.spans_mut().add_span(span);
                         }
                         Ok(Expr::Column(column))
@@ -722,17 +763,19 @@ fn search_dfschema<'ids, 'schema>(
     })
 }
 
-/// The range variables that qualify the columns of `scope`, in order.
 /// PostgreSQL's `errorMissingRTE` (42P01) for a reference qualified by
 /// `qualifier`: `column` is the column it qualifies, `None` for
-/// `qualifier.*`.
+/// `qualifier.*`. The error is reported at `reference_span`, the first
+/// identifier of the reference as written.
 fn missing_from_entry_error(
     qualifier: &TableReference,
     column: Option<&str>,
     message: String,
     detail: Option<String>,
     hint: Option<String>,
+    reference_span: Option<Span>,
 ) -> DataFusionError {
+    let diagnostic = Diagnostic::new_error(message.clone(), reference_span);
     DataFusionError::External(Box::new(DataFusionSqlStateError {
         sqlstate: "42P01".to_string(),
         message,
@@ -744,8 +787,10 @@ fn missing_from_entry_error(
         })),
         function_call: None,
     }))
+    .with_diagnostic(diagnostic)
 }
 
+/// The range variables that qualify the columns of `scope`, in order.
 fn range_variables(scope: &DFSchema) -> Vec<TableReference> {
     let mut seen: Vec<TableReference> = Vec::new();
     for (qualifier, _) in scope.iter() {
