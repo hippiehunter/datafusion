@@ -40,7 +40,8 @@ use crate::planner::{
     RawAssignmentTarget, SqlToRel, ValuesAssembly, ValuesDefault, ViewDmlTarget,
     object_name_to_qualifier,
 };
-use crate::utils::normalize_ident;
+use crate::select::PreparedSelectList;
+use crate::utils::{convert_parser_span, normalize_ident};
 use crate::values::is_default_identifier;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
@@ -50,10 +51,10 @@ use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, Constraint, Constraints, DFSchema, DFSchemaRef, DataFusionError, MatchType,
-    NullsDistinct, ReferentialAction, Result, ScalarValue, SchemaError, TableReference,
-    ToDFSchema, internal_err, not_impl_err, plan_datafusion_err, plan_err, schema_err,
-    unqualified_field_not_found,
+    Column, Constraint, Constraints, DFSchema, DFSchemaRef, DataFusionError, Diagnostic,
+    MatchType, NullsDistinct, ReferentialAction, Result, ScalarValue, SchemaError, Span,
+    TableReference, ToDFSchema, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    schema_err,
 };
 use datafusion_expr::dml::{
     CONFLICT_SOURCE_COLUMN_PREFIX, ConflictAssignment, ConflictTarget, CopyFrom, CopyTo,
@@ -943,9 +944,11 @@ fn project_with_lifted_exprs(
 /// wildcard. `joined_columns` are the columns of the relations an UPDATE's
 /// FROM or a DELETE's USING joins beside it, as `*` lists them. `*` covers
 /// the target's user-visible columns and then every joined relation's, and
-/// `r.*` covers relation `r`'s, as PostgreSQL expands them.
+/// `r.*` covers relation `r`'s, as PostgreSQL expands them. An `r.*` naming
+/// neither the target nor a joined relation is PostgreSQL's `errorMissingRTE`
+/// "missing FROM-clause entry", reported where `r` is written.
 fn expand_returning_select_exprs(
-    prepared: Vec<datafusion_expr::select_expr::SelectExpr>,
+    prepared: PreparedSelectList<'_>,
     target_schema: &DFSchema,
     target_relation: &TableReference,
     joined_columns: &[Column],
@@ -957,8 +960,8 @@ fn expand_returning_select_exprs(
             .filter(|field| !is_gantry_hidden_dml_column(field.name()))
             .map(|field| Expr::Column(Column::from_name(field.name())))
     };
-    let mut exprs = Vec::with_capacity(prepared.len());
-    for select_expr in prepared {
+    let mut exprs = Vec::with_capacity(prepared.exprs.len());
+    for (select_expr, item) in prepared.exprs.into_iter().zip(prepared.items) {
         match select_expr {
             datafusion_expr::select_expr::SelectExpr::Expression(expr) => {
                 exprs.push(expr)
@@ -987,9 +990,10 @@ fn expand_returning_select_exprs(
                         .map(Expr::Column),
                 );
                 if exprs.len() == first {
-                    return plan_err!(
-                        "missing FROM-clause entry for table \"{qualifier}\""
-                    );
+                    return Err(SqlToRel::missing_wildcard_entry_error(
+                        &qualifier,
+                        SqlToRel::wildcard_item_reference_span(item),
+                    ));
                 }
             }
         }
@@ -3943,18 +3947,22 @@ impl SqlToRel<'_> {
                 } => {
                     let mut assignments = Vec::with_capacity(update_assignments.len());
                     for assignment in update_assignments {
+                        let reference_span = match &assignment.target {
+                            AssignmentTarget::ColumnName(name) => {
+                                Self::reference_start_span(name)
+                            }
+                            _ => None,
+                        };
                         let target =
                             self.lower_merge_assignment_target(assignment.target)?;
                         let mut value = normalize_expr(assignment.value)?;
                         // A column's value reaches it by assignment, exactly
-                        // as an UPDATE's does.
+                        // as an UPDATE's does, and a target the relation has
+                        // no column for is refused where it is written.
                         if let Some(name) = target.column_name() {
                             let (_, field) =
                                 target_schema.fields().find(name).ok_or_else(|| {
-                                    unqualified_field_not_found(
-                                        name,
-                                        target_plan.schema(),
-                                    )
+                                    unknown_target_column(name, &table_ref, reference_span)
                                 })?;
                             value = self.assign_to_column(value, field, value_schema)?;
                         }
@@ -4332,6 +4340,19 @@ impl SqlToRel<'_> {
                 Ok((extract_column_name(name)?, Vec::new()))
             };
 
+        // A target the table has no column for is refused where the target
+        // is written (PostgreSQL's `transformUpdateTargetList`).
+        let check_target_column = |column: &str, written: &ObjectName| -> Result<()> {
+            if table_schema.index_of_column_by_name(None, column).is_none() {
+                return Err(unknown_target_column(
+                    column,
+                    &table_name,
+                    Self::reference_start_span(written),
+                ));
+            }
+            Ok(())
+        };
+
         // Build scan, join with from table if it exists.
         let mut scan = mark_dml_result_relation(
             self.plan_table_with_joins_ref(table, &mut planner_context)?,
@@ -4355,7 +4376,7 @@ impl SqlToRel<'_> {
                 AssignmentTarget::Row(_) => return set_row_outside_plsql(),
                 AssignmentTarget::Indirection(target) => {
                     let (col_name, mut path) = split_column_target(&target.column)?;
-                    table_schema.field_with_unqualified_name(&col_name)?;
+                    check_target_column(&col_name, &target.column)?;
                     if assign_map.contains_key(&col_name) {
                         return multiple_assignments_err(&col_name);
                     }
@@ -4367,8 +4388,7 @@ impl SqlToRel<'_> {
                 }
                 AssignmentTarget::ColumnName(cols) => {
                     let (col_name, path) = split_column_target(cols)?;
-                    // Validate that the assignment target column exists
-                    table_schema.field_with_unqualified_name(&col_name)?;
+                    check_target_column(&col_name, cols)?;
                     if !path.is_empty() {
                         if assign_map.contains_key(&col_name) {
                             return multiple_assignments_err(&col_name);
@@ -4393,10 +4413,8 @@ impl SqlToRel<'_> {
                         .iter()
                         .map(&extract_column_name)
                         .collect::<Result<Vec<_>>>()?;
-
-                    // Validate columns exist
-                    for col in &columns {
-                        table_schema.field_with_unqualified_name(col)?;
+                    for (column, written) in columns.iter().zip(col_names) {
+                        check_target_column(column, written)?;
                     }
 
                     // Expand tuple value
@@ -5282,11 +5300,14 @@ impl SqlToRel<'_> {
                     .cloned()
                     .enumerate()
                     .map(|(i, c)| {
+                        let reference_span = convert_parser_span(c.span);
                         let c = self.ident_normalizer.normalize(c);
                         let column_index = table_schema
                             .index_of_column_by_name(None, &c)
                             .filter(|&index| !is_system_column(table_schema.field(index)))
-                            .ok_or_else(|| unknown_insert_column(&c, &table_name))?;
+                            .ok_or_else(|| {
+                                unknown_target_column(&c, &table_name, reference_span)
+                            })?;
                         let path = column_targets
                             .and_then(|targets| targets.get(i))
                             .map(|target| target.indirection.as_slice())
@@ -6411,12 +6432,18 @@ impl SqlToRel<'_> {
         } else {
             let fields: Vec<FieldRef> = columns
                 .iter()
-                .map(|c| {
-                    let c = self.ident_normalizer.normalize(c.clone());
+                .map(|written| {
+                    let c = self.ident_normalizer.normalize(written.clone());
                     let column_index = table_schema
                         .index_of_column_by_name(None, &c)
                         .filter(|&index| !is_system_column(table_schema.field(index)))
-                        .ok_or_else(|| unknown_insert_column(&c, &table_name))?;
+                        .ok_or_else(|| {
+                            unknown_target_column(
+                                &c,
+                                &table_name,
+                                convert_parser_span(written.span),
+                            )
+                        })?;
                     Ok(Arc::clone(table_schema.field(column_index)))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -6635,16 +6662,21 @@ ON p.function_name = r.routine_name
     }
 }
 
-/// PostgreSQL's refusal of an INSERT target column `column` that `table`
-/// does not have; a system column is none an INSERT can name.
-fn unknown_insert_column(column: &str, table: &TableReference) -> DataFusionError {
-    sqlstate_datafusion_err(
-        "42703",
-        format!(
-            "column \"{column}\" of relation \"{}\" does not exist",
-            table.table()
-        ),
-    )
+/// PostgreSQL's refusal of an INSERT or UPDATE target column `column` that
+/// `table` does not have (`checkInsertTargets`, `transformUpdateTargetList`),
+/// reported at `reference_span`, where the target is written; a system
+/// column is none an INSERT can name.
+fn unknown_target_column(
+    column: &str,
+    table: &TableReference,
+    reference_span: Option<Span>,
+) -> DataFusionError {
+    let message = format!(
+        "column \"{column}\" of relation \"{}\" does not exist",
+        table.table()
+    );
+    let diagnostic = Diagnostic::new_error(message.clone(), reference_span);
+    sqlstate_datafusion_err("42703", message).with_diagnostic(diagnostic)
 }
 
 /// The refusal of an INSERT whose source row, `source_width` wide, does not

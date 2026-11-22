@@ -2712,8 +2712,11 @@ fn update_reads_unassigned_columns_under_a_quoted_mixed_case_alias() {
     assert_contains!(&text, "Filter: P.id = Int32(1)");
 }
 
+/// A target column the table lacks is PostgreSQL's `transformUpdateTargetList`
+/// refusal, which names the relation (tests/cases/diagnostic.rs,
+/// `an_unknown_target_column_names_its_relation`); a column an expression
+/// reads is the binder's.
 #[rstest]
-#[case::missing_assignment_target("UPDATE person SET doesnotexist = true")]
 #[case::missing_assignment_expression("UPDATE person SET age = doesnotexist + 42")]
 #[case::missing_selection_expression(
     "UPDATE person SET age = 42 WHERE doesnotexist = true"

@@ -73,8 +73,10 @@ pub fn reject_check_constraint_expression(expr: &Expr) -> Result<()> {
 }
 
 /// Convert a parser source span at the SQL frontend boundary. Empty parser
-/// spans represent missing location information and are not propagated.
-pub(crate) fn convert_parser_span(span: sqlparser::tokenizer::Span) -> Option<Span> {
+/// spans represent missing location information and are not propagated. An
+/// embedder that refuses a reference it binds itself reports it at the span
+/// this gives.
+pub fn convert_parser_span(span: sqlparser::tokenizer::Span) -> Option<Span> {
     if span == sqlparser::tokenizer::Span::empty() {
         None
     } else {

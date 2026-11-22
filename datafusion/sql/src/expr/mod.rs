@@ -51,6 +51,7 @@ mod binary_op;
 mod function;
 pub(crate) mod grouping_set;
 mod identifier;
+pub use identifier::missing_from_entry_refusal;
 mod order_by;
 mod sql_json;
 mod subquery;

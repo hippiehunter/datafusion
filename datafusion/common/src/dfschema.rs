@@ -25,7 +25,8 @@ use std::sync::Arc;
 
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
 use crate::{
-    Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
+    Column, FunctionalDependencies, SchemaError, TableReference, column_not_found,
+    field_not_found,
     unqualified_field_not_found,
 };
 
@@ -418,7 +419,7 @@ impl DFSchema {
     /// the column is not found
     pub fn index_of_column(&self, col: &Column) -> Result<usize> {
         self.maybe_index_of_column(col)
-            .ok_or_else(|| field_not_found(col.relation.clone(), &col.name, self))
+            .ok_or_else(|| column_not_found(col, self))
     }
 
     /// Check if the column is in the current schema
@@ -590,6 +591,14 @@ impl DFSchema {
         column: &Column,
     ) -> Result<(Option<&TableReference>, &FieldRef)> {
         self.qualified_field_with_name(column.relation.as_ref(), &column.name)
+            .map_err(|error| match error {
+                DataFusionError::SchemaError(schema_error, _)
+                    if matches!(*schema_error, SchemaError::FieldNotFound { .. }) =>
+                {
+                    column_not_found(column, self)
+                }
+                other => other,
+            })
     }
 
     /// Find if the field exists with the given name

@@ -40,7 +40,7 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{Column, RecursionUnnestOption, UnnestOptions};
 use datafusion_common::{
-    DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue,
+    DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue, Span,
     internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::{
@@ -69,6 +69,14 @@ use sqlparser::ast::{
     WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
+
+/// A select list prepared for planning: the entries it plans and, for each,
+/// the select item it is written as. A row wildcard `(expr).*` plans one
+/// entry per field of its value, each written as that item.
+pub(crate) struct PreparedSelectList<'items> {
+    pub(crate) exprs: Vec<SelectExpr>,
+    pub(crate) items: Vec<&'items SelectItem>,
+}
 
 /// Result of the `aggregate` function, containing the aggregate plan and
 /// rewritten expressions that reference the aggregate output columns.
@@ -461,12 +469,9 @@ impl SqlToRel<'_> {
         let projection = select.projection.as_slice();
 
         // Process the SELECT expressions
-        let select_exprs = self.prepare_select_exprs_ref(
-            &base_plan,
-            projection,
-            empty_from,
-            planner_context,
-        )?;
+        let select_exprs = self
+            .prepare_select_exprs_ref(&base_plan, projection, empty_from, planner_context)?
+            .exprs;
         let select_exprs = select_exprs
             .into_iter()
             .map(|select_expr| match select_expr {
@@ -1747,16 +1752,16 @@ impl SqlToRel<'_> {
         }
     }
 
-    pub(crate) fn prepare_select_exprs_ref(
+    pub(crate) fn prepare_select_exprs_ref<'items>(
         &self,
         plan: &LogicalPlan,
-        projection: &[SelectItem],
+        projection: &'items [SelectItem],
         empty_from: bool,
         planner_context: &mut PlannerContext,
-    ) -> Result<Vec<SelectExpr>> {
+    ) -> Result<PreparedSelectList<'items>> {
         let mut prepared_select_exprs = vec![];
-        // The unaliased item each prepared expression plans, if it plans one.
-        let mut unaliased_items = vec![];
+        // The select item each prepared expression plans.
+        let mut items = vec![];
         let mut error_builder = DataFusionErrorBuilder::new();
 
         for expr in projection {
@@ -1769,7 +1774,7 @@ impl SqlToRel<'_> {
                 match self.row_wildcard_to_exprs(row_expr, options, plan, planner_context)
                 {
                     Ok(exprs) => {
-                        unaliased_items.extend(exprs.iter().map(|_| None));
+                        items.extend(exprs.iter().map(|_| expr));
                         let width = exprs.len();
                         prepared_select_exprs.extend(exprs.into_iter().map(|member| {
                             SelectExpr::Expression(row_wildcard_member(member, width))
@@ -1781,22 +1786,39 @@ impl SqlToRel<'_> {
             }
             match self.sql_select_to_rex_ref(expr, plan, empty_from, planner_context) {
                 Ok(prepared) => {
-                    unaliased_items.push(match expr {
-                        SelectItem::UnnamedExpr(expression) => Some(expression),
-                        _ => None,
-                    });
+                    items.push(expr);
                     prepared_select_exprs.push(prepared);
                 }
                 Err(err) => error_builder.add_error(err),
             }
         }
         let mut prepared_select_exprs = error_builder.error_or(prepared_select_exprs)?;
-        self.label_unaliased_expressions(
-            &unaliased_items,
-            &mut prepared_select_exprs,
-            plan.schema(),
-        );
-        Ok(prepared_select_exprs)
+        self.label_unaliased_expressions(&items, &mut prepared_select_exprs, plan.schema());
+        Ok(PreparedSelectList {
+            exprs: prepared_select_exprs,
+            items,
+        })
+    }
+
+    /// Where the relation the qualified-wildcard select item `item` names
+    /// is written (`r.*`, `(r.*)`, `(r).*`): its first identifier, at which
+    /// PostgreSQL reports a refusal of the wildcard. `None` for any other
+    /// item.
+    pub(crate) fn wildcard_item_reference_span(item: &SelectItem) -> Option<Span> {
+        match item {
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                _,
+            ) => Self::reference_start_span(name),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(expr), _) => {
+                Self::relation_name_from_wildcard_expr(expr)
+                    .and_then(|name| Self::reference_start_span(&name))
+            }
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                parenthesized_relation_wildcard(expr).and_then(Self::reference_start_span)
+            }
+            SelectItem::Wildcard(_) => None,
+        }
     }
 
     /// An unaliased select item names its column as the provider's dialect
@@ -1813,15 +1835,15 @@ impl SqlToRel<'_> {
     /// label reads back as `name`.
     fn label_unaliased_expressions(
         &self,
-        unaliased_items: &[Option<&SQLExpr>],
+        items: &[&SelectItem],
         prepared: &mut [SelectExpr],
         input_schema: &DFSchema,
     ) {
-        let labels: Vec<Option<String>> = unaliased_items
+        let labels: Vec<Option<String>> = items
             .iter()
             .zip(prepared.iter())
             .map(|(item, prepared)| match (item, prepared) {
-                (Some(expression), SelectExpr::Expression(expr))
+                (SelectItem::UnnamedExpr(expression), SelectExpr::Expression(expr))
                     if !matches!(expr, Expr::Column(_))
                         && !unnests_struct(expr, input_schema) =>
                 {
@@ -1938,7 +1960,7 @@ impl SqlToRel<'_> {
             let qualifier = self.object_name_to_table_reference(object_name.clone())?;
             self.check_wildcard_qualifier(
                 &qualifier,
-                Self::wildcard_reference_span(object_name),
+                Self::reference_start_span(object_name),
                 plan.schema(),
                 planner_context,
             )?;
@@ -2002,7 +2024,7 @@ impl SqlToRel<'_> {
                         object_name
                     }
                 };
-                let reference_span = Self::wildcard_reference_span(&object_name);
+                let reference_span = Self::reference_start_span(&object_name);
                 let qualifier = self.object_name_to_table_reference(object_name)?;
                 self.check_wildcard_qualifier(
                     &qualifier,

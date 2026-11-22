@@ -74,7 +74,7 @@ pub use display::human_readable::{
 };
 pub use error::{
     DataFusionError, DataFusionSqlStateError, MissingFromEntryReference, Result,
-    SchemaError, SharedResult, field_not_found, sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
+    SchemaError, SharedResult, column_not_found, field_not_found, sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
     unqualified_field_not_found,
 };
 pub use file_options::file_type::{

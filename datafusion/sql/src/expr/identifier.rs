@@ -133,11 +133,15 @@ impl SqlToRel<'_> {
                 return Ok(record);
             }
 
-            // Default case
+            // A name no column or relation in scope answers to keeps where it
+            // is written whether or not spans are collected: when nothing
+            // resolves it later (a USING column, an output alias), binding
+            // refuses it there (PostgreSQL's `errorMissingColumn`). A name
+            // that resolves above records no place unless spans are
+            // collected, so only a name unresolved in its own scope pays for
+            // its span.
             let mut column = Column::new_unqualified(normalize_ident);
-            if self.options.collect_spans
-                && let Some(span) = crate::utils::convert_parser_span(id_span)
-            {
+            if let Some(span) = crate::utils::convert_parser_span(id_span) {
                 column.spans_mut().add_span(span);
             }
             Ok(Expr::Column(column))
@@ -409,7 +413,7 @@ impl SqlToRel<'_> {
     /// names a schema as "table name not in FROM list" (ORA-00964) and one
     /// whose qualifier is a bare name as that name being an invalid
     /// identifier (ORA-00904). Both are reported at `reference_span`
-    /// ([`Self::wildcard_reference_span`]).
+    /// ([`Self::reference_start_span`]).
     pub(crate) fn check_wildcard_qualifier(
         &self,
         qualifier: &TableReference,
@@ -437,25 +441,15 @@ impl SqlToRel<'_> {
         qualifier: &TableReference,
         reference_span: Option<Span>,
     ) -> DataFusionError {
-        missing_from_entry_error(
-            qualifier,
-            None,
-            format!(
-                "missing FROM-clause entry for table \"{}\"",
-                qualifier.table()
-            ),
-            None,
-            None,
-            reference_span,
-        )
+        missing_from_entry_refusal(qualifier, None, reference_span)
     }
 
-    /// Where the wildcard qualified by `qualifier` is written: the span of
-    /// the qualifier's first part, at which PostgreSQL reports the
-    /// wildcard's refusal. `None` when the parser recorded no place.
-    pub(crate) fn wildcard_reference_span(qualifier: &ObjectName) -> Option<Span> {
-        qualifier
-            .0
+    /// Where the reference written as `name` starts: the span of its first
+    /// part, at which PostgreSQL reports a refusal of the reference (a
+    /// wildcard's qualifier, an INSERT or UPDATE target column). `None` when
+    /// the parser recorded no place.
+    pub(crate) fn reference_start_span(name: &ObjectName) -> Option<Span> {
+        name.0
             .first()
             .and_then(|part| crate::utils::convert_parser_span(part.span()))
     }
@@ -788,6 +782,31 @@ fn missing_from_entry_error(
         function_call: None,
     }))
     .with_diagnostic(diagnostic)
+}
+
+/// PostgreSQL's `errorMissingRTE` "missing FROM-clause entry" (42P01) for a
+/// reference qualified by `qualifier` that no FROM item in scope answers to:
+/// `column` is the column it qualifies, `None` for `qualifier.*`, and the
+/// refusal is reported at `reference_span`, where the reference starts. An
+/// embedder that binds a reference outside this planner (a RETURNING list
+/// over a row's versions, a generation expression over the row being
+/// defined) refuses it with this same error.
+pub fn missing_from_entry_refusal(
+    qualifier: &TableReference,
+    column: Option<&str>,
+    reference_span: Option<Span>,
+) -> DataFusionError {
+    missing_from_entry_error(
+        qualifier,
+        column,
+        format!(
+            "missing FROM-clause entry for table \"{}\"",
+            qualifier.table()
+        ),
+        None,
+        None,
+        reference_span,
+    )
 }
 
 /// The range variables that qualify the columns of `scope`, in order.

@@ -1266,6 +1266,15 @@ pub fn field_not_found<R: Into<TableReference>>(
     })
 }
 
+/// A [`SchemaError::FieldNotFound`] for `column` as it was written, keeping
+/// the spans that locate it in the statement.
+pub fn column_not_found(column: &Column, schema: &DFSchema) -> DataFusionError {
+    schema_datafusion_err!(SchemaError::FieldNotFound {
+        field: Box::new(column.clone()),
+        valid_fields: schema.columns().to_vec(),
+    })
+}
+
 /// Convenience wrapper over [`field_not_found`] for when there is no qualifier
 pub fn unqualified_field_not_found(name: &str, schema: &DFSchema) -> DataFusionError {
     schema_datafusion_err!(SchemaError::FieldNotFound {

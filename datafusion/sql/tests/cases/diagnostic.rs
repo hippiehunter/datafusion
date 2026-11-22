@@ -18,7 +18,10 @@
 use insta::assert_snapshot;
 use std::collections::HashMap;
 
-use datafusion_common::{Diagnostic, Location, Result, Span};
+use datafusion_common::{
+    DataFusionError, DataFusionSqlStateError, Diagnostic, Location, Result, SchemaError,
+    Span,
+};
 use datafusion_sql::{
     parser::{DFParser, DFParserBuilder},
     planner::{ParserOptions, SqlToRel},
@@ -394,9 +397,9 @@ fn test_syntax_error() -> Result<()> {
     }
 }
 
-/// Where the refusal of `sql` is reported, planned as an embedder that
-/// collects no spans plans it.
-fn refusal_start(sql: &'static str) -> Option<Location> {
+/// The refusal of `sql`, planned as an embedder that collects no spans
+/// plans it.
+fn refusal(sql: &'static str) -> DataFusionError {
     let statement = DFParserBuilder::new(sql)
         .build()
         .expect("unable to create parser")
@@ -406,8 +409,101 @@ fn refusal_start(sql: &'static str) -> Option<Location> {
         state: MockSessionState::default(),
     };
     let sql_to_rel = SqlToRel::new_with_options(&context, ParserOptions::default());
-    let error = sql_to_rel.statement_to_plan(statement).expect_err(sql);
-    error.diagnostic().and_then(|diag| diag.span).map(|span| span.start)
+    sql_to_rel.statement_to_plan(statement).expect_err(sql)
+}
+
+/// Where the refusal of `sql` is reported, planned as an embedder that
+/// collects no spans plans it.
+fn refusal_start(sql: &'static str) -> Option<Location> {
+    refusal(sql)
+        .diagnostic()
+        .and_then(|diag| diag.span)
+        .map(|span| span.start)
+}
+
+/// Where the refusal of `sql` is reported as an embedder reads the place:
+/// the refusal's diagnostic, or else the column the binder could not
+/// resolve, which keeps where it is written.
+fn reference_refusal_start(sql: &'static str) -> Option<Location> {
+    let error = refusal(sql);
+    let diagnosed = error.diagnostic().and_then(|diag| diag.span);
+    let unresolved = match error.find_root() {
+        DataFusionError::SchemaError(schema_error, _) => match schema_error.as_ref() {
+            SchemaError::FieldNotFound { field, .. }
+            | SchemaError::AmbiguousReference { field } => field.spans().first(),
+            _ => None,
+        },
+        _ => None,
+    };
+    diagnosed.or(unresolved).map(|span| span.start)
+}
+
+/// A column no relation in scope has is PostgreSQL's `errorMissingColumn`
+/// (42703), and an INSERT or UPDATE target column the table lacks its
+/// `checkInsertTargets` / `transformUpdateTargetList` refusal: each is
+/// reported where the reference starts whether or not spans are collected,
+/// at the line and column PostgreSQL 18 reports (astrm/ora/UNKFN/17), in
+/// every clause and whatever else the statement spells the same way. A
+/// RETURNING wildcard whose qualifier no FROM item answers to is reported
+/// where the qualifier is written.
+#[test]
+fn an_unknown_column_is_reported_where_its_reference_starts() {
+    for (sql, line, column) in [
+        ("SELECT nope FROM person", 1, 8),
+        ("SELECT NOPE FROM person", 1, 8),
+        ("SELECT person.nope FROM person", 1, 8),
+        ("SELECT p.nope FROM person AS p", 1, 8),
+        ("SELECT id FROM person WHERE nope = 1", 1, 29),
+        ("SELECT id FROM person ORDER BY nope", 1, 32),
+        ("SELECT id FROM person GROUP BY nope", 1, 32),
+        ("SELECT 'nope', nope FROM person", 1, 16),
+        ("SELECT (SELECT nope FROM person AS r) FROM person AS p", 1, 16),
+        ("SELECT \"Nope\" FROM person", 1, 8),
+        ("SELECT person.\"Nope\" FROM person", 1, 8),
+        ("SELECT 'é',\n  nope FROM person", 2, 3),
+        ("SELECT 'é',\n  person.nope FROM person", 2, 3),
+        ("INSERT INTO person (id, nope) VALUES (1, 2)", 1, 25),
+        ("INSERT INTO person (id, \"Nope\") VALUES (1, 2)", 1, 25),
+        ("UPDATE person SET nope = 1", 1, 19),
+        ("UPDATE person SET (id, nope) = (1, 2)", 1, 24),
+        ("UPDATE person SET age = nope", 1, 25),
+        ("UPDATE person SET age = 1 RETURNING nope", 1, 37),
+        ("DELETE FROM person RETURNING person.nope", 1, 30),
+        ("DELETE FROM person WHERE nope = 1", 1, 26),
+        ("UPDATE person SET age = 1 RETURNING q.*", 1, 37),
+        ("UPDATE person SET age = 1 RETURNING id, q.*", 1, 41),
+    ] {
+        assert_eq!(
+            reference_refusal_start(sql),
+            Some(Location::new(line, column)),
+            "{sql}"
+        );
+    }
+}
+
+/// An INSERT or UPDATE target column the table lacks is refused with
+/// PostgreSQL's 42703 and message, which names the relation
+/// (astrm/ora/UNKFN/17).
+#[test]
+fn an_unknown_target_column_names_its_relation() {
+    for sql in [
+        "INSERT INTO person (id, nope) VALUES (1, 2)",
+        "UPDATE person SET nope = 1",
+        "UPDATE person SET (id, nope) = (1, 2)",
+    ] {
+        let error = refusal(sql);
+        let DataFusionError::External(external) = error.find_root() else {
+            panic!("{sql}: not a SQLSTATE refusal: {error}");
+        };
+        let refused = external
+            .downcast_ref::<DataFusionSqlStateError>()
+            .expect("a SQLSTATE refusal");
+        assert_eq!(refused.sqlstate, "42703", "{sql}");
+        assert_eq!(
+            refused.message, "column \"nope\" of relation \"person\" does not exist",
+            "{sql}"
+        );
+    }
 }
 
 /// A reference whose qualifier no FROM item answers to is PostgreSQL's

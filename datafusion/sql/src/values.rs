@@ -94,7 +94,7 @@ impl SqlToRel<'_> {
                         .ok_or_else(|| {
                             Self::missing_wildcard_entry_error(
                                 &relation,
-                                Self::wildcard_reference_span(object_name),
+                                Self::reference_start_span(object_name),
                             )
                         })?;
                     exprs.extend(columns);
