@@ -2004,7 +2004,10 @@ impl SqlToRel<'_> {
                     Self::naming_select_items(&query),
                     &columns,
                 )?;
-                let updatability = crate::view_analysis::view_updatability(&plan)?;
+                let updatability = crate::view_analysis::view_updatability(
+                    &plan,
+                    crate::view_analysis::QueryClauses::of(&query),
+                )?;
 
                 Ok(LogicalPlan::Ddl(DdlStatement::CreateView(CreateView::new(
                     CreateViewSpec {

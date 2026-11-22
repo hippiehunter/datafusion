@@ -34,7 +34,8 @@ use datafusion_common::{
     assert_contains,
 };
 use datafusion_expr::{
-    ColumnarValue, CreateIndex, CreateMemoryTable, CreateViewUpdatability, DdlStatement,
+    ColumnarValue, CreateIndex, CreateMemoryTable, CreateViewNotUpdatable,
+    CreateViewUpdatability, DdlStatement,
     ExprSchemable, MergeAction as LogicalMergeAction, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TableScanRowLockMode, TableScanRowLockWaitPolicy,
     Volatility, col, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
@@ -44,6 +45,7 @@ use datafusion_sql::{
     parser::DFParser,
     planner::{ExprPlanner, NullOrdering, ParserOptions, PlannerResult, SqlToRel},
     unparser::plan_to_sql,
+    view_analysis::{QueryClauses, view_updatability},
 };
 
 use crate::common::MockSessionState;
@@ -1685,6 +1687,205 @@ fn an_updatable_view_maps_its_outputs_to_base_columns() {
     assert_eq!(
         restriction.map(|restriction| restriction.to_string()),
         Some("j1_id > Int32(1)".to_string())
+    );
+}
+
+fn created_view_updatability(sql: &str) -> CreateViewUpdatability {
+    match logical_plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}")) {
+        LogicalPlan::Ddl(DdlStatement::CreateView(create)) => create.spec.updatability,
+        other => panic!("{sql} planned {other}"),
+    }
+}
+
+/// PostgreSQL 18.6 (astrm/ora/UPDVIEW): a WITH clause, read or not, makes a
+/// view not automatically updatable, as any LIMIT, OFFSET or FETCH clause
+/// does, `OFFSET 0` and `LIMIT ALL` included; DISTINCT, GROUP BY and HAVING
+/// are reported before a WITH clause, and that before a LIMIT, which is
+/// reported before an aggregate over every row and a FROM clause that is not
+/// one relation. A derived table and VALUES are no relation read directly.
+#[test]
+fn views_are_not_updatable_for_the_reason_postgresql_reports() {
+    for (sql, reason) in [
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT j1_id FROM j1",
+            CreateViewNotUpdatable::WithClause,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT j1_id FROM j1) SELECT j1_id FROM q",
+            CreateViewNotUpdatable::WithClause,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT DISTINCT j1_id FROM j1",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT j1_id FROM j1 LIMIT 1",
+            CreateViewNotUpdatable::WithClause,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT count(*) AS n FROM j1",
+            CreateViewNotUpdatable::WithClause,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT j1_id FROM j1 GROUP BY j1_id",
+            CreateViewNotUpdatable::Grouping,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) \
+             SELECT count(*) AS n FROM j1 HAVING count(*) > 0",
+            CreateViewNotUpdatable::Grouping,
+        ),
+        (
+            "CREATE VIEW v AS WITH q AS (SELECT 1 AS z) SELECT a.j1_id FROM j1 a, j1 b",
+            CreateViewNotUpdatable::WithClause,
+        ),
+        (
+            "CREATE VIEW v AS SELECT DISTINCT j1_id FROM j1 LIMIT 1",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "CREATE VIEW v AS SELECT count(*) AS n FROM j1 LIMIT 1",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT a.j1_id FROM j1 a, j1 b OFFSET 0",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 OFFSET 0",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 LIMIT ALL",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 LIMIT NULL",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id FROM j1 FETCH FIRST 1 ROWS ONLY",
+            CreateViewNotUpdatable::LimitOffset,
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM (SELECT * FROM j1) s",
+            CreateViewNotUpdatable::NotARelation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM (SELECT * FROM j1 ORDER BY j1_id) s",
+            CreateViewNotUpdatable::NotARelation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT s.a, s.b FROM (SELECT j1_id, j1_string FROM j1) AS s(a, b)",
+            CreateViewNotUpdatable::NotARelation,
+        ),
+        (
+            "CREATE VIEW v AS SELECT DISTINCT j1_id, j1_string FROM j1",
+            CreateViewNotUpdatable::Distinct,
+        ),
+        (
+            "CREATE VIEW v AS VALUES (1, 2)",
+            CreateViewNotUpdatable::NotARelation,
+        ),
+    ] {
+        assert_eq!(
+            created_view_updatability(sql),
+            CreateViewUpdatability::NotUpdatable(reason),
+            "{sql}"
+        );
+    }
+}
+
+/// PostgreSQL 18.6 (astrm/ora/UPDVIEW): one relation read under its name, an
+/// alias, or an alias that renames its columns (`t AS x(p, q)`, every column
+/// or the first ones) is automatically updatable, as `TABLE t` and a sorted
+/// query are; each view column writes the base column it renames, by the
+/// base column's name.
+#[test]
+fn a_view_over_one_relation_writes_its_base_columns_by_their_names() {
+    for (sql, expected) in [
+        (
+            "CREATE VIEW v AS SELECT a, b FROM j1 AS x(a, b)",
+            &[("a", "j1_id"), ("b", "j1_string")][..],
+        ),
+        (
+            "CREATE VIEW v AS SELECT q, p FROM j1 AS x(p, q)",
+            &[("q", "j1_string"), ("p", "j1_id")][..],
+        ),
+        (
+            "CREATE VIEW v AS SELECT p, j1_string FROM j1 AS x(p)",
+            &[("p", "j1_id"), ("j1_string", "j1_string")][..],
+        ),
+        (
+            "CREATE VIEW v AS SELECT x.j1_id, x.j1_string FROM j1 AS x",
+            &[("j1_id", "j1_id"), ("j1_string", "j1_string")][..],
+        ),
+        (
+            "CREATE VIEW v AS SELECT j1_id, j1_string FROM j1 ORDER BY j1_id",
+            &[("j1_id", "j1_id"), ("j1_string", "j1_string")][..],
+        ),
+        (
+            "CREATE VIEW v AS TABLE j1",
+            &[("j1_id", "j1_id"), ("j1_string", "j1_string")][..],
+        ),
+    ] {
+        let CreateViewUpdatability::Updatable {
+            source, columns, ..
+        } = created_view_updatability(sql)
+        else {
+            panic!("{sql}: one relation read directly is updatable");
+        };
+        assert_eq!(source.table(), "j1", "{sql}");
+        assert_eq!(
+            columns
+                .iter()
+                .map(|column| (column.name.as_str(), column.write_source.as_deref()))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(name, base)| (*name, Some(*base)))
+                .collect::<Vec<_>>(),
+            "{sql}"
+        );
+    }
+    let CreateViewUpdatability::Updatable { restriction, .. } =
+        created_view_updatability("CREATE VIEW v AS SELECT p FROM j1 AS x(p) WHERE p > 1")
+    else {
+        panic!("a restricted renamed relation is updatable");
+    };
+    assert_eq!(
+        restriction.map(|restriction| restriction.to_string()),
+        Some("j1_id > Int32(1)".to_string())
+    );
+}
+
+/// The Limit a sorted query plans with is a written clause or the engine's
+/// order-keeping barrier only as the query's clauses say: the same planned
+/// body is updatable when the query wrote no LIMIT or OFFSET and is not when
+/// it did, whatever the Limit's values.
+#[test]
+fn a_planned_limit_is_a_clause_only_when_the_query_wrote_one() {
+    let body = logical_plan("SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0").unwrap();
+    let barrier = QueryClauses {
+        with_clause: false,
+        limit_or_offset: false,
+        renamed_relation: false,
+    };
+    assert!(matches!(
+        view_updatability(&body, barrier).unwrap(),
+        CreateViewUpdatability::Updatable { .. }
+    ));
+    let written = QueryClauses {
+        limit_or_offset: true,
+        ..barrier
+    };
+    assert_eq!(
+        view_updatability(&body, written).unwrap(),
+        CreateViewUpdatability::NotUpdatable(CreateViewNotUpdatable::LimitOffset)
     );
 }
 

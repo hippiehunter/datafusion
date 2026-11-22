@@ -20,21 +20,90 @@
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result};
-use datafusion_expr::logical_plan::{FetchType, Projection, SkipType};
+use datafusion_expr::logical_plan::{Projection, TableScan};
 use datafusion_expr::{
     BoundSqlExpression, CreateViewColumn, CreateViewNotUpdatable, CreateViewUpdatability,
     Expr, LogicalPlan,
 };
+use sqlparser::ast::{Query, SetExpr, TableFactor};
+
+/// What the top-level query of a view wrote that its planned body does not
+/// show as a node of its own. The planned body inlines the queries of a WITH
+/// clause where they are read and keeps none of the unread ones; plans a
+/// LIMIT, OFFSET or FETCH clause as the Limit the engine also plans to keep a
+/// sorted query's order through SQL lowering; and plans the column names an
+/// alias gives one relation as the projection a derived table's select list
+/// also plans as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryClauses {
+    /// The query has a WITH clause, whether or not it reads its queries.
+    pub with_clause: bool,
+    /// The query has a LIMIT, OFFSET or FETCH clause, whatever its values.
+    pub limit_or_offset: bool,
+    /// The query reads one relation named by its name under an alias that
+    /// names the relation's columns: `FROM t AS x(a, b)`.
+    pub renamed_relation: bool,
+}
+
+impl QueryClauses {
+    /// The clauses of `query`, as the SQL planner is given it: taken before
+    /// the engine adds a clause of its own to the query it plans.
+    pub fn of(query: &Query) -> Self {
+        let renamed_relation = match query.body.as_ref() {
+            SetExpr::Select(select) => match select.from.as_slice() {
+                [from] => {
+                    from.joins.is_empty()
+                        && matches!(
+                            &from.relation,
+                            TableFactor::Table {
+                                alias: Some(alias),
+                                args: None,
+                                ..
+                            } if !alias.columns.is_empty()
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        Self {
+            with_clause: query.with.is_some(),
+            limit_or_offset: query.limit_clause.is_some() || query.fetch.is_some(),
+            renamed_relation,
+        }
+    }
+
+    /// Why these clauses make a view not automatically updatable, as
+    /// PostgreSQL reports it: a WITH clause before a LIMIT or OFFSET.
+    fn reason(self) -> Option<CreateViewNotUpdatable> {
+        if self.with_clause {
+            Some(CreateViewNotUpdatable::WithClause)
+        } else if self.limit_or_offset {
+            Some(CreateViewNotUpdatable::LimitOffset)
+        } else {
+            None
+        }
+    }
+}
 
 /// Whether a write through a view reaches one base relation, and how,
-/// decided on `body`: the view's bound body, views it names left relations
-/// of their names, never its text. The rules are PostgreSQL's automatic-update
-/// rules: one relation (a table or an updatable view) read directly, no
-/// DISTINCT, grouping, aggregate, window function, LIMIT/OFFSET, set
-/// operation, join, derived table or common table expression; a `WHERE`
-/// restricts the rows written. Each output column is its expression over the
-/// relation's columns, writable when it is one of them.
-pub fn view_updatability(body: &LogicalPlan) -> Result<CreateViewUpdatability> {
+/// decided on `body`, the view's bound body (views it names left relations
+/// of their names), and `clauses`, what its top-level query wrote that the
+/// body does not show; never on its text. The rules are PostgreSQL's
+/// automatic-update rules: one relation (a table or an updatable view) read
+/// directly, under its own name or an alias that renames its columns; no
+/// DISTINCT, grouping, aggregate, window function, LIMIT/OFFSET (an `OFFSET
+/// 0` and a `LIMIT ALL` included), set operation, join, derived table or
+/// WITH clause (read or not); a `WHERE` restricts the rows written. A reason
+/// is reported in PostgreSQL's order: DISTINCT, GROUP BY, HAVING and a set
+/// operation before a WITH clause, that before a LIMIT or OFFSET, and those
+/// before an aggregate over every row, a window function and the FROM
+/// clause. Each output column is its expression over the relation's columns,
+/// writable when it is one of them, named by the base column's name.
+pub fn view_updatability(
+    body: &LogicalPlan,
+    clauses: QueryClauses,
+) -> Result<CreateViewUpdatability> {
     let output = body.schema();
     let mut columns = (0..output.fields().len())
         .map(|index| Expr::Column(Column::from(output.qualified_field(index))))
@@ -50,14 +119,11 @@ pub fn view_updatability(body: &LogicalPlan) -> Result<CreateViewUpdatability> {
                 node = projection.input.as_ref();
             }
             LogicalPlan::Sort(sort) if sort.fetch.is_none() => node = sort.input.as_ref(),
-            // The zero offset a sorted query is planned with to keep its
-            // order through SQL lowering is no clause of the view's.
-            LogicalPlan::Limit(limit)
-                if matches!(limit.get_skip_type()?, SkipType::Literal(0))
-                    && matches!(limit.get_fetch_type()?, FetchType::Literal(None)) =>
-            {
-                node = limit.input.as_ref();
-            }
+            // The query's LIMIT, OFFSET or FETCH clause, which `clauses`
+            // reports; or, when the query wrote none, the zero offset the
+            // engine plans a sorted query with to keep its order through SQL
+            // lowering, which is no clause of the view's.
+            LogicalPlan::Limit(limit) => node = limit.input.as_ref(),
             _ => break,
         }
     }
@@ -65,26 +131,27 @@ pub fn view_updatability(body: &LogicalPlan) -> Result<CreateViewUpdatability> {
         LogicalPlan::Filter(filter) => (Some(filter.predicate.clone()), filter.input.as_ref()),
         other => (None, other),
     };
-    let scan = match relation {
-        LogicalPlan::TableScan(scan) => scan,
-        LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
-            LogicalPlan::TableScan(scan) => scan,
-            _ => {
-                return Ok(CreateViewUpdatability::NotUpdatable(
-                    CreateViewNotUpdatable::NotARelation,
-                ));
+    let (scan, base_names) =
+        match source(relation, restriction.is_some(), clauses.renamed_relation)? {
+            Source::Relation { scan, base_names } => match clauses.reason() {
+                Some(reason) => return Ok(CreateViewUpdatability::NotUpdatable(reason)),
+                None => (scan, base_names),
+            },
+            Source::NotARelation {
+                reason,
+                before_clauses,
+            } => {
+                let reason = match clauses.reason() {
+                    Some(clause) if !before_clauses => clause,
+                    _ => reason,
+                };
+                return Ok(CreateViewUpdatability::NotUpdatable(reason));
             }
-        },
-        other => {
-            return Ok(CreateViewUpdatability::NotUpdatable(not_updatable_because(
-                other,
-            )));
-        }
-    };
+        };
     let relation_schema = relation.schema();
     let base_name = |column: &Column| -> Result<String> {
         let index = relation_schema.index_of_column(column)?;
-        Ok(scan.projected_schema.field(index).name().clone())
+        Ok(base_names[index].clone())
     };
     let over_base = |expression: Expr| -> Result<Expr> {
         expression
@@ -138,17 +205,110 @@ fn through_projection(expression: Expr, projection: &Projection) -> Result<Expr>
         .map(|transformed| transformed.data)
 }
 
+/// Where a view's rows come from.
+enum Source<'a> {
+    /// One relation read directly, and the name of the base column each
+    /// column of the relation, as the view's query reads it, stands for.
+    Relation {
+        scan: &'a TableScan,
+        base_names: Vec<String>,
+    },
+    /// Anything else, and whether PostgreSQL reports `reason` before the
+    /// query's WITH, LIMIT and OFFSET clauses.
+    NotARelation {
+        reason: CreateViewNotUpdatable,
+        before_clauses: bool,
+    },
+}
+
+/// Where the rows of `relation`, the input of the view's `WHERE` when
+/// `restricted`, come from. `renamed_relation` says that the query names the
+/// relation's columns in its alias, which plans as a projection beneath the
+/// alias that renames them; a derived table plans as a projection beneath its
+/// alias too, and is no relation read directly.
+fn source<'a>(
+    relation: &'a LogicalPlan,
+    restricted: bool,
+    renamed_relation: bool,
+) -> Result<Source<'a>> {
+    let read = |scan: &'a TableScan| Source::Relation {
+        scan,
+        base_names: scan
+            .projected_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect(),
+    };
+    let not_a_relation = Source::NotARelation {
+        reason: CreateViewNotUpdatable::NotARelation,
+        before_clauses: false,
+    };
+    Ok(match relation {
+        LogicalPlan::TableScan(scan) => read(scan),
+        LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
+            LogicalPlan::TableScan(scan) => read(scan),
+            LogicalPlan::Projection(projection) if renamed_relation => {
+                match projection.input.as_ref() {
+                    LogicalPlan::TableScan(scan) => match renamed_columns(projection, scan)? {
+                        Some(base_names) => Source::Relation { scan, base_names },
+                        None => not_a_relation,
+                    },
+                    _ => not_a_relation,
+                }
+            }
+            _ => not_a_relation,
+        },
+        // A condition over the groups is the query's HAVING.
+        LogicalPlan::Aggregate(_) if restricted => Source::NotARelation {
+            reason: CreateViewNotUpdatable::Grouping,
+            before_clauses: true,
+        },
+        other => {
+            let (reason, before_clauses) = not_updatable_because(other);
+            Source::NotARelation {
+                reason,
+                before_clauses,
+            }
+        }
+    })
+}
+
+/// The base column name each output of `projection`, the projection that
+/// renames the columns of `scan`, stands for; `None` when an output is no
+/// column of the scan or two outputs are one column.
+fn renamed_columns(projection: &Projection, scan: &TableScan) -> Result<Option<Vec<String>>> {
+    let mut names = Vec::with_capacity(projection.expr.len());
+    for expression in &projection.expr {
+        let Expr::Column(column) = expression.clone().unalias_nested().data else {
+            return Ok(None);
+        };
+        let index = scan.projected_schema.index_of_column(&column)?;
+        let name = scan.projected_schema.field(index).name();
+        if names.contains(name) {
+            return Ok(None);
+        }
+        names.push(name.clone());
+    }
+    Ok(Some(names))
+}
+
 /// Why a view whose rows come from `plan`, which is not one relation read
-/// directly, is not automatically updatable.
-fn not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
+/// directly, is not automatically updatable, and whether PostgreSQL reports
+/// it before the query's WITH, LIMIT and OFFSET clauses: DISTINCT, GROUP BY
+/// and a set operation are, an aggregate over every row, a window function
+/// and a FROM clause that is not one relation are not.
+fn not_updatable_because(plan: &LogicalPlan) -> (CreateViewNotUpdatable, bool) {
     match plan {
-        LogicalPlan::Distinct(_) => CreateViewNotUpdatable::Distinct,
-        LogicalPlan::Aggregate(_) => CreateViewNotUpdatable::Grouping,
-        LogicalPlan::Window(_) => CreateViewNotUpdatable::WindowFunction,
-        LogicalPlan::Limit(_) | LogicalPlan::Sort(_) => CreateViewNotUpdatable::LimitOffset,
-        LogicalPlan::Union(_) => CreateViewNotUpdatable::SetOperation,
-        LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
+        LogicalPlan::Distinct(_) => (CreateViewNotUpdatable::Distinct, true),
+        LogicalPlan::Aggregate(aggregate) => (
+            CreateViewNotUpdatable::Grouping,
+            !aggregate.group_expr.is_empty(),
+        ),
+        LogicalPlan::Union(_) => (CreateViewNotUpdatable::SetOperation, true),
+        LogicalPlan::Window(_) => (CreateViewNotUpdatable::WindowFunction, false),
+        LogicalPlan::Join(_) => (CreateViewNotUpdatable::Join, false),
         LogicalPlan::Filter(filter) => not_updatable_because(filter.input.as_ref()),
-        _ => CreateViewNotUpdatable::NotARelation,
+        _ => (CreateViewNotUpdatable::NotARelation, false),
     }
 }
