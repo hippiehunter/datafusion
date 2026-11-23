@@ -253,7 +253,8 @@ fn a_write_only_in_the_statements_own_list() {
 }
 
 /// A reference to a write without a `RETURNING` list reads no rows,
-/// whatever the reference asks of it; a nested list may shadow the name.#[test]
+/// whatever the reference asks of it; a nested list may shadow the name.
+#[test]
 fn a_write_without_returning_cannot_be_read() {
     for write in [
         "INSERT INTO j1 VALUES (1, 'a')",
