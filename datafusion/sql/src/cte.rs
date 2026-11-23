@@ -34,6 +34,7 @@ use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::logical_plan::data_modifying_with::{
     DmlCteProducerNode, StatementCompletionNode,
 };
+use datafusion_expr::logical_plan::written_dml::WrittenDml;
 use datafusion_expr::type_coercion::other::get_coerce_type_for_case_expression;
 use datafusion_expr::utils::SYSTEM_COLUMN_METADATA_KEY;
 use datafusion_expr::{
@@ -296,9 +297,15 @@ impl SqlToRel<'_> {
                     ));
                 }
                 if as_written {
-                    return not_impl_err!(
-                        "a definition planned as written holding a data-modifying WITH item"
-                    );
+                    let (item, write, reference) = self.written_data_modifying_item(
+                        cte,
+                        &cte_name,
+                        statement,
+                        planner_context,
+                    )?;
+                    items.push(WithEntry::Written(item, write));
+                    planner_context.insert_cte(cte_name, reference);
+                    continue;
                 }
                 let write = self.plan_data_modifying_item(
                     cte,
@@ -396,6 +403,51 @@ impl SqlToRel<'_> {
             ));
         }
         self.apply_table_alias(producer, cte.alias.clone())
+    }
+
+    /// A data-modifying WITH item of a query planned as written
+    /// ([`ContextProvider::plans_definitions_as_written`]), as PostgreSQL
+    /// keeps it in the query's tree: the item's clauses, its write as the
+    /// statement wrote it (`WrittenDml`, under the item's own WITH list), and
+    /// the reference its name reads, whose columns are the write's
+    /// `RETURNING` list under the item's column names. The rewrite rules on
+    /// the written relation apply when the query runs, not here.
+    ///
+    /// [`ContextProvider::plans_definitions_as_written`]: crate::planner::ContextProvider::plans_definitions_as_written
+    fn written_data_modifying_item(
+        &self,
+        cte: &Cte,
+        cte_name: &str,
+        statement: &Statement,
+        planner_context: &mut PlannerContext,
+    ) -> Result<(CteItem, LogicalPlan, LogicalPlan)> {
+        // The item's own WITH list is its scope alone; it can hold no write.
+        let mut item_context = planner_context.clone();
+        let nested = match cte.query.with.as_deref() {
+            Some(with) => self.plan_with_clause_ref(with, &mut item_context)?,
+            None => Vec::new(),
+        };
+        let write = self.sql_statement_to_plan_with_context_ref(statement, &mut item_context)?;
+        if WrittenDml::of(&write).is_none() {
+            return internal_err!(
+                "the data-modifying WITH item \"{cte_name}\" of a definition did not plan as written"
+            );
+        }
+        let write = under_with_list(cte.query.with.as_deref(), nested, write);
+        let available = write.schema().fields().len();
+        if cte.alias.columns.len() > available {
+            return Err(sqlstate_datafusion_err(
+                "42P10",
+                format!(
+                    "WITH query \"{cte_name}\" has {available} columns available but {} columns specified",
+                    cte.alias.columns.len()
+                ),
+            ));
+        }
+        let read = self.apply_table_alias(write.clone(), cte.alias.clone())?;
+        let reference = CteReference::new(cte_name.to_owned(), Arc::clone(read.schema()));
+        let item = self.written_cte_item(cte, cte_name.to_owned(), planner_context)?;
+        Ok((item, write, reference.into_plan()))
     }
 
     /// The clauses around a WITH item's query, as PostgreSQL keeps them.

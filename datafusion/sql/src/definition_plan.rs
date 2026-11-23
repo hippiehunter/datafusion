@@ -55,7 +55,8 @@ use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::logical_plan::written_dml::{
     WrittenAssignment, WrittenConflict, WrittenConflictAction, WrittenConflictTarget,
-    WrittenDml, WrittenDmlOp, WrittenOverriding, WrittenSource, WrittenValue,
+    WrittenDml, WrittenDmlOp, WrittenMerge, WrittenMergeAction, WrittenMergeClause,
+    WrittenMergeKind, WrittenOverriding, WrittenSource, WrittenValue,
 };
 use datafusion_expr::utils::is_system_column;
 use datafusion_expr::{
@@ -65,8 +66,9 @@ use datafusion_expr::{
 };
 use sqlparser::ast::{
     Assignment, AssignmentTarget, ConflictTarget as SQLConflictTarget, Delete,
-    Expr as SQLExpr, FromTable, Ident, Insert, ObjectName, OnConflict, OnConflictAction,
-    OnInsert, OverridingKind, Query, ReturningClause, SetExpr, Statement, TableObject,
+    Expr as SQLExpr, FromTable, Ident, Insert, MergeAction, MergeClauseKind, MergeInsertExpr,
+    MergeInsertKind, ObjectName, OnConflict, OnConflictAction, OnInsert, OutputClause,
+    OverridingKind, Query, ReturningClause, SetExpr, Statement, TableObject,
     TableWithJoins, Update, UpdateTableFromKind,
 };
 
@@ -1732,6 +1734,32 @@ impl SqlToRel<'_> {
             items: &returning.expressions,
             row_aliases: returning.row_aliases.as_deref().unwrap_or_default(),
         };
+        self.written_returning_list(
+            list,
+            binding,
+            target,
+            target_width,
+            statement,
+            rows,
+            planner_context,
+        )
+    }
+
+    /// [`Self::written_returning`] of the list `list`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the list, the scope it binds in, and the rule rows it reads"
+    )]
+    fn written_returning_list(
+        &self,
+        list: ReturningList<'_>,
+        binding: &LogicalPlan,
+        target: &TableReference,
+        target_width: usize,
+        statement: ReturningStatement,
+        rows: Option<&WrittenRuleRows>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<Expr>> {
         let scope = ReturningScope {
             binding,
             target: target.clone(),
@@ -1745,5 +1773,253 @@ impl SqlToRel<'_> {
             .zip(bound.labels)
             .map(|(expr, label)| Ok(read_rule_rows(rows, expr.unalias())?.alias(label)))
             .collect()
+    }
+
+    /// A `MERGE` statement planned as written ([`WrittenDml`] with its
+    /// clauses, [`WrittenMerge`]): the target, the source as a `FROM` item,
+    /// the join condition over both, each clause's condition and values, and
+    /// the `RETURNING` list, which reads the action a row took through
+    /// `merge_action()`. A clause acting on rows the source does not match
+    /// reads the source's row alone.
+    pub(crate) fn plan_written_merge(
+        &self,
+        statement: &Statement,
+        outer_planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let Statement::Merge {
+            table,
+            source,
+            source_joins,
+            on,
+            clauses,
+            output,
+            error_logging,
+            hints,
+            ..
+        } = statement
+        else {
+            return internal_err!("a MERGE planned as written is not a MERGE statement");
+        };
+        if error_logging.is_some() || !hints.is_empty() {
+            return not_impl_err!(
+                "a MERGE with a clause PostgreSQL has no form of, planned as written"
+            );
+        }
+        let returning = match output {
+            None => None,
+            Some(OutputClause::Returning {
+                select_items,
+                row_aliases,
+                into: None,
+            }) => Some(ReturningList {
+                items: select_items,
+                row_aliases: row_aliases.as_deref().unwrap_or_default(),
+            }),
+            Some(_) => {
+                return not_impl_err!(
+                    "a MERGE OUTPUT or RETURNING ... INTO clause, planned as written"
+                );
+            }
+        };
+        let mut planner_context = outer_planner_context.clone();
+        let target = self.plan_table_with_joins_ref(
+            &TableWithJoins {
+                relation: table.clone(),
+                joins: Vec::new(),
+            },
+            &mut planner_context,
+        )?;
+        let qualifier = target_qualifier(&target)?;
+        let table_columns = target_columns(&target);
+        let (binding, relations) = self.written_relations(
+            target.clone(),
+            &[TableWithJoins {
+                relation: source.clone(),
+                joins: source_joins.clone(),
+            }],
+            &mut planner_context,
+        )?;
+        let source_schema = match relations.as_slice() {
+            [source] => Arc::clone(source.schema()),
+            _ => return internal_err!("a written MERGE planned other than one source"),
+        };
+        let condition = self
+            .sql_to_expr_ref(on, binding.schema(), &mut planner_context)
+            .and_then(|expr| self.plan_condition_expr(expr, "JOIN/ON", binding.schema()))?;
+        let mut written = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            let kind = match clause.clause_kind {
+                MergeClauseKind::Matched => WrittenMergeKind::Matched,
+                MergeClauseKind::NotMatched | MergeClauseKind::NotMatchedByTarget => {
+                    WrittenMergeKind::NotMatchedByTarget
+                }
+                MergeClauseKind::NotMatchedBySource => WrittenMergeKind::NotMatchedBySource,
+            };
+            let scope = match kind {
+                WrittenMergeKind::NotMatchedByTarget => &source_schema,
+                WrittenMergeKind::Matched | WrittenMergeKind::NotMatchedBySource => {
+                    binding.schema()
+                }
+            };
+            let predicate = self.written_filter(
+                clause.predicate.as_ref(),
+                scope,
+                None,
+                &mut planner_context,
+            )?;
+            let action = match &clause.action {
+                MergeAction::Delete => WrittenMergeAction::Delete,
+                MergeAction::DoNothing => WrittenMergeAction::Nothing,
+                MergeAction::Update {
+                    assignments,
+                    where_clause: None,
+                    delete_where: None,
+                } => WrittenMergeAction::Update(self.written_assignments(
+                    assignments,
+                    &table_columns,
+                    &qualifier,
+                    scope,
+                    None,
+                    &mut planner_context,
+                )?),
+                MergeAction::Insert(MergeInsertExpr {
+                    columns,
+                    overriding,
+                    kind: insert_kind,
+                    where_clause: None,
+                    ..
+                }) => self.written_merge_insert(
+                    columns,
+                    overriding.as_ref(),
+                    insert_kind,
+                    &table_columns,
+                    &qualifier,
+                    scope,
+                    &mut planner_context,
+                )?,
+                MergeAction::Update { .. } | MergeAction::Insert(_) => {
+                    return not_impl_err!(
+                        "a MERGE action with an Oracle WHERE or DELETE WHERE clause, planned as written"
+                    );
+                }
+            };
+            written.push(WrittenMergeClause {
+                kind,
+                predicate,
+                action,
+            });
+        }
+        let returning = match returning {
+            Some(list) => self.written_returning_list(
+                list,
+                &binding,
+                &qualifier,
+                target.schema().fields().len(),
+                ReturningStatement::Merge,
+                None,
+                &mut planner_context,
+            )?,
+            None => Vec::new(),
+        };
+        let scope = written_scope(binding.schema(), None)?;
+        Ok(WrittenDml::try_new(
+            WrittenDmlOp::Merge,
+            target,
+            relations,
+            None,
+            scope,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            Some(condition),
+            None,
+            returning,
+        )?
+        .with_merge(WrittenMerge {
+            clauses: written,
+            action_function: self.merge_action_function(),
+        })?
+        .into_plan())
+    }
+
+    /// A `MERGE` clause's `INSERT` planned as written: the target columns
+    /// it names (the target's leading columns when it names none) and its
+    /// `VALUES` row, bound over `scope`, the source's row.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the INSERT's parts, the target's columns and the scope its values bind in"
+    )]
+    fn written_merge_insert(
+        &self,
+        columns: &[Ident],
+        overriding: Option<&OverridingKind>,
+        kind: &MergeInsertKind,
+        table_columns: &[String],
+        qualifier: &TableReference,
+        scope: &DFSchemaRef,
+        planner_context: &mut PlannerContext,
+    ) -> Result<WrittenMergeAction> {
+        let mut written_columns = Vec::with_capacity(columns.len());
+        for column in columns {
+            let column = self.written_target_column(table_columns, qualifier, column)?;
+            if written_columns.contains(&column) {
+                return Err(sqlstate_datafusion_err(
+                    "42701",
+                    format!("column \"{column}\" specified more than once"),
+                ));
+            }
+            written_columns.push(column);
+        }
+        let overriding = overriding.map(|overriding| match overriding {
+            OverridingKind::SystemValue => WrittenOverriding::SystemValue,
+            OverridingKind::UserValue => WrittenOverriding::UserValue,
+        });
+        let values = match kind {
+            MergeInsertKind::DefaultValues => {
+                return Ok(WrittenMergeAction::Insert {
+                    columns: written_columns,
+                    overriding,
+                    values: None,
+                });
+            }
+            MergeInsertKind::Values(values) => match values.rows.as_slice() {
+                [row] => row
+                    .iter()
+                    .map(|value| self.written_value(value, scope, None, planner_context))
+                    .collect::<Result<Vec<_>>>()?,
+                _ => {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        "a MERGE INSERT writes one VALUES row",
+                    ));
+                }
+            },
+            MergeInsertKind::Row => {
+                return not_impl_err!("MERGE INSERT ROW planned as written");
+            }
+        };
+        let named = if written_columns.is_empty() {
+            table_columns
+        } else {
+            &written_columns
+        };
+        if values.len() > named.len() {
+            return Err(sqlstate_datafusion_err(
+                "42601",
+                "INSERT has more expressions than target columns",
+            ));
+        }
+        if !written_columns.is_empty() && values.len() < written_columns.len() {
+            return Err(sqlstate_datafusion_err(
+                "42601",
+                "INSERT has more target columns than expressions",
+            ));
+        }
+        Ok(WrittenMergeAction::Insert {
+            columns: named[..values.len()].to_vec(),
+            overriding,
+            values: Some(values),
+        })
     }
 }

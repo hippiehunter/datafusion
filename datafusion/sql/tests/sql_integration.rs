@@ -40,6 +40,10 @@ use datafusion_expr::{
     ScalarUDFImpl, Signature, TableScanRowLockMode, TableScanRowLockWaitPolicy,
     Volatility, col, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
 };
+use datafusion_expr::UserDefinedLogicalNodeCore;
+use datafusion_expr::logical_plan::written_dml::{
+    WrittenDml, WrittenDmlOp, WrittenMergeAction, WrittenMergeKind,
+};
 use datafusion_sql::{
     definition_plan::{WithQuery, as_definition_node},
     parser::DFParser,
@@ -1641,6 +1645,108 @@ fn a_definition_keeps_its_with_list_as_written() {
             ("unread", vec![], Some(true)),
         ]
     );
+}
+
+/// Planned to be printed back, a data-modifying WITH item is the write it
+/// wrote, kept in the list; a reference to it reads the write's RETURNING
+/// columns under the item's column names, and the statement's own write is
+/// written too, as PostgreSQL keeps both in a SQL-standard routine body.
+#[test]
+fn a_definition_keeps_a_data_modifying_with_item_as_written() {
+    let plan = definition_plan(
+        "WITH d(gone) AS (DELETE FROM j1 WHERE j1_id > 2 RETURNING j1_id) \
+         UPDATE j2 SET j2_string = 'x' WHERE j2_id IN (SELECT gone FROM d)",
+    );
+    let with = as_definition_node::<WithQuery>(&plan).unwrap();
+    let items = with.items_with_plans().collect::<Vec<_>>();
+    assert_eq!(items.len(), 1);
+    let (item, write) = items[0];
+    assert_eq!(item.name, "d");
+    assert_eq!(item.column_names, vec!["gone".to_string()]);
+    let write = WrittenDml::of(write).unwrap();
+    assert_eq!(write.op, WrittenDmlOp::Delete);
+    assert_eq!(write.returning.len(), 1);
+    let body = WrittenDml::of(with.query()).unwrap();
+    assert_eq!(body.op, WrittenDmlOp::Update);
+}
+
+/// A data-modifying WITH item planned as written names no more columns
+/// than its RETURNING list gives it.
+#[test]
+fn a_written_data_modifying_with_item_has_its_returning_columns() {
+    let mut state = MockSessionState::default();
+    state.plans_definitions_as_written = true;
+    let context = MockContextProvider { state };
+    let planner = SqlToRel::new(&context);
+    let mut ast = DFParser::parse_sql_with_dialect(
+        "WITH d(a, b) AS (DELETE FROM j1 RETURNING j1_id) SELECT a FROM d",
+        &PostgreSqlDialect {},
+    )
+    .unwrap();
+    let error = planner
+        .statement_to_plan(ast.pop_front().unwrap())
+        .unwrap_err();
+    assert_contains!(
+        error.strip_backtrace(),
+        "WITH query \"d\" has 1 columns available but 2 columns specified"
+    );
+}
+
+/// Planned to be printed back, a MERGE keeps its target, its source as a
+/// FROM item, its join condition and each clause as written: the kind of
+/// rows it acts on (`WHEN NOT MATCHED` is `BY TARGET`), its condition, and
+/// its action, an INSERT naming the target's leading columns when it names
+/// none. The node rebuilds from its own parts unchanged; a MERGE under a
+/// WITH list is kept the same way.
+#[test]
+fn a_definition_keeps_a_merge_as_written() {
+    let plan = definition_plan(
+        "MERGE INTO j1 t USING j2 s ON t.j1_id = s.j2_id \
+         WHEN MATCHED AND s.j2_string IS NULL THEN DELETE \
+         WHEN MATCHED THEN UPDATE SET j1_string = s.j2_string \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.j2_id, s.j2_string) \
+         WHEN NOT MATCHED BY SOURCE THEN DO NOTHING",
+    );
+    let merge = WrittenDml::of(&plan).unwrap();
+    assert_eq!(merge.op, WrittenDmlOp::Merge);
+    assert_eq!(merge.relations.len(), 1);
+    assert!(merge.filter.is_some());
+    let clauses = &merge.merge.as_ref().unwrap().clauses;
+    assert_eq!(
+        clauses.iter().map(|clause| clause.kind).collect::<Vec<_>>(),
+        [
+            WrittenMergeKind::Matched,
+            WrittenMergeKind::Matched,
+            WrittenMergeKind::NotMatchedByTarget,
+            WrittenMergeKind::NotMatchedBySource,
+        ]
+    );
+    assert!(clauses[0].predicate.is_some());
+    assert!(matches!(clauses[0].action, WrittenMergeAction::Delete));
+    assert!(matches!(&clauses[1].action, WrittenMergeAction::Update(set) if set.len() == 1));
+    assert!(matches!(
+        &clauses[2].action,
+        WrittenMergeAction::Insert { columns, values: Some(values), .. }
+            if columns == &["j1_id".to_string(), "j1_string".to_string()] && values.len() == 2
+    ));
+    assert!(matches!(clauses[3].action, WrittenMergeAction::Nothing));
+    let rebuilt = merge
+        .with_exprs_and_inputs(
+            merge.expressions(),
+            merge.inputs().into_iter().cloned().collect(),
+        )
+        .unwrap();
+    assert_eq!(&rebuilt, merge);
+
+    let with = definition_plan(
+        "WITH m AS (MERGE INTO j1 USING j2 ON j1.j1_id = j2.j2_id \
+         WHEN NOT MATCHED THEN INSERT VALUES (j2.j2_id, 'w') RETURNING j1.j1_id) \
+         SELECT j1_id FROM m",
+    );
+    let with = as_definition_node::<WithQuery>(&with).unwrap();
+    let (_, item) = with.items_with_plans().next().unwrap();
+    assert_eq!(WrittenDml::of(item).unwrap().op, WrittenDmlOp::Merge);
+    assert_eq!(item.schema().fields().len(), 1);
 }
 
 /// A view over one relation writes and reads the base column each output

@@ -2190,6 +2190,13 @@ impl SqlToRel<'_> {
                 true,
                 planner_context,
             ),
+            // A definition planned to be printed keeps the MERGE as it wrote
+            // it.
+            merge @ Statement::Merge { .. }
+                if self.context_provider.plans_definitions_as_written() =>
+            {
+                self.plan_written_merge(&merge, planner_context)
+            }
             Statement::Merge {
                 into,
                 table,

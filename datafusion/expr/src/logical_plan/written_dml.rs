@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! An `INSERT`, `UPDATE` or `DELETE` bound as its statement wrote it, to be
-//! printed back as SQL.
+//! An `INSERT`, `UPDATE`, `DELETE` or `MERGE` bound as its statement wrote
+//! it, to be printed back as SQL.
 //!
 //! Execution planning turns a write into the rows it writes: the target's
 //! defaults fill the columns an `INSERT` leaves out and replace a `DEFAULT`,
@@ -44,7 +44,7 @@ use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err};
 use crate::logical_plan::{
     Extension, InvariantLevel, LogicalPlan, UserDefinedLogicalNodeCore,
 };
-use crate::{Expr, ExprSchemable};
+use crate::{Expr, ExprSchemable, ScalarUDF};
 
 /// Which write a [`WrittenDml`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +52,8 @@ pub enum WrittenDmlOp {
     Insert,
     Update,
     Delete,
+    /// A `MERGE`, whose clauses are [`WrittenDml::merge`].
+    Merge,
 }
 
 /// A value an `INSERT`'s `VALUES` row or an assignment writes: an
@@ -130,6 +132,151 @@ pub enum WrittenOverriding {
     UserValue,
 }
 
+/// The rows a `MERGE` clause acts on. `WHEN NOT MATCHED` is
+/// `WHEN NOT MATCHED BY TARGET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WrittenMergeKind {
+    Matched,
+    NotMatchedByTarget,
+    NotMatchedBySource,
+}
+
+/// What a `MERGE` clause does with a row.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WrittenMergeAction {
+    /// `UPDATE SET ...`, bound over the target's row and the source's.
+    Update(Vec<WrittenAssignment>),
+    Delete,
+    /// `INSERT (column, ...) [OVERRIDING ...] VALUES (...)`: the target
+    /// columns its values are written to (the target's leading columns when
+    /// it names none) and its values, bound over the source's row; `None`
+    /// for `DEFAULT VALUES`.
+    Insert {
+        columns: Vec<String>,
+        overriding: Option<WrittenOverriding>,
+        values: Option<Vec<WrittenValue>>,
+    },
+    /// `DO NOTHING`.
+    Nothing,
+}
+
+/// One `WHEN ... [AND condition] THEN ...` clause of a `MERGE`. A clause
+/// acting on rows the source does not match reads the source's row alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WrittenMergeClause {
+    pub kind: WrittenMergeKind,
+    pub predicate: Option<Expr>,
+    pub action: WrittenMergeAction,
+}
+
+/// What a `MERGE` writes besides the parts every write has: its clauses, in
+/// the order it wrote them. Its source is the write's one relation and its
+/// join condition the write's filter.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WrittenMerge {
+    pub clauses: Vec<WrittenMergeClause>,
+    /// The function `merge_action()` resolves to, through which the
+    /// `RETURNING` list reads the action a row took; `None` when nothing
+    /// resolves that name.
+    pub action_function: Option<Arc<ScalarUDF>>,
+}
+
+impl WrittenMerge {
+    /// The queries of the clauses' `SET` lists, in clause order.
+    fn assignment_queries(&self) -> impl Iterator<Item = &LogicalPlan> {
+        self.clauses
+            .iter()
+            .filter_map(|clause| match &clause.action {
+                WrittenMergeAction::Update(assignments) => Some(assignments),
+                _ => None,
+            })
+            .flat_map(|assignments| WrittenDml::assignment_queries(assignments))
+    }
+
+    /// Each clause's condition, then its `SET` list's or `VALUES` list's
+    /// values, clause by clause.
+    fn expressions(&self, into: &mut Vec<Expr>) {
+        for clause in &self.clauses {
+            into.extend(clause.predicate.iter().cloned());
+            match &clause.action {
+                WrittenMergeAction::Update(assignments) => {
+                    assignment_expressions(assignments, into);
+                }
+                WrittenMergeAction::Insert {
+                    values: Some(values),
+                    ..
+                } => value_expressions(values.iter(), into),
+                WrittenMergeAction::Insert { values: None, .. }
+                | WrittenMergeAction::Delete
+                | WrittenMergeAction::Nothing => {}
+            }
+        }
+    }
+
+    /// The clauses rebuilt from `parts`, each `SET` list's queries from
+    /// `queries`, clause by clause.
+    fn rebuilt(&self, parts: &mut Parts, queries: Vec<Vec<LogicalPlan>>) -> Result<Self> {
+        let mut queries = queries.into_iter();
+        let mut clauses = Vec::with_capacity(self.clauses.len());
+        for clause in &self.clauses {
+            let predicate = parts.optional_expr(clause.predicate.as_ref())?;
+            let action = match &clause.action {
+                WrittenMergeAction::Update(assignments) => {
+                    let values = parts.assignment_values(assignments)?;
+                    let Some(clause_queries) = queries.next() else {
+                        return internal_err!("a written MERGE clause lost its queries");
+                    };
+                    WrittenMergeAction::Update(rebuilt_assignments(
+                        assignments,
+                        values,
+                        clause_queries,
+                    )?)
+                }
+                WrittenMergeAction::Insert {
+                    columns,
+                    overriding,
+                    values,
+                } => WrittenMergeAction::Insert {
+                    columns: columns.clone(),
+                    overriding: *overriding,
+                    values: values
+                        .as_ref()
+                        .map(|values| {
+                            values
+                                .iter()
+                                .map(|value| parts.value(value))
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .transpose()?,
+                },
+                WrittenMergeAction::Delete => WrittenMergeAction::Delete,
+                WrittenMergeAction::Nothing => WrittenMergeAction::Nothing,
+            };
+            clauses.push(WrittenMergeClause {
+                kind: clause.kind,
+                predicate,
+                action,
+            });
+        }
+        Ok(Self {
+            clauses,
+            action_function: self.action_function.clone(),
+        })
+    }
+
+    /// Each `SET` list's queries taken from `parts`, clause by clause.
+    fn queries(&self, parts: &mut Parts) -> Result<Vec<Vec<LogicalPlan>>> {
+        self.clauses
+            .iter()
+            .filter_map(|clause| match &clause.action {
+                WrittenMergeAction::Update(assignments) => Some(assignments),
+                _ => None,
+            })
+            .map(|assignments| parts.assignment_queries(assignments))
+            .collect()
+    }
+}
+
 /// A write bound as its statement wrote it. See the module documentation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WrittenDml {
@@ -137,8 +284,8 @@ pub struct WrittenDml {
     /// The relation the statement writes: a scan of it by its catalog key,
     /// under the alias the statement gives it.
     pub target: LogicalPlan,
-    /// An `UPDATE`'s `FROM` or a `DELETE`'s `USING` items, each planned as
-    /// a `FROM` item is planned as written.
+    /// An `UPDATE`'s `FROM` or a `DELETE`'s `USING` items, or a `MERGE`'s
+    /// source, each planned as a `FROM` item is planned as written.
     pub relations: Vec<LogicalPlan>,
     /// A rewrite rule's `NEW` and `OLD` when the write is one of its
     /// actions: a leaf whose columns, qualified `new` and `old`, are the
@@ -158,9 +305,13 @@ pub struct WrittenDml {
     pub source: Option<WrittenSource>,
     /// An `UPDATE`'s `SET` list.
     pub assignments: Vec<WrittenAssignment>,
-    /// An `UPDATE`'s or `DELETE`'s `WHERE` condition.
+    /// An `UPDATE`'s or `DELETE`'s `WHERE` condition, or a `MERGE`'s join
+    /// condition.
     pub filter: Option<Expr>,
     pub on_conflict: Option<WrittenConflict>,
+    /// A `MERGE`'s clauses ([`Self::with_merge`]); `None` for the other
+    /// writes.
+    pub merge: Option<WrittenMerge>,
     /// The `RETURNING` list, each entry under its output name.
     pub returning: Vec<Expr>,
     schema: DFSchemaRef,
@@ -216,9 +367,22 @@ impl WrittenDml {
             assignments,
             filter,
             on_conflict,
+            merge: None,
             returning,
             schema,
         })
+    }
+
+    /// This `MERGE` with its clauses `merge`.
+    pub fn with_merge(mut self, merge: WrittenMerge) -> Result<Self> {
+        if self.op != WrittenDmlOp::Merge {
+            return internal_err!("only a MERGE has MERGE clauses");
+        }
+        if self.relations.len() != 1 {
+            return internal_err!("a written MERGE reads exactly one source");
+        }
+        self.merge = Some(merge);
+        Ok(self)
     }
 
     pub fn into_plan(self) -> LogicalPlan {
@@ -367,8 +531,9 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
     }
 
     /// The target, the `FROM`/`USING` items, the rule rows, the source
-    /// query, the queries of the `SET` list, then `excluded` and the
-    /// queries of the `DO UPDATE` list.
+    /// query, the queries of the `SET` list, `excluded` and the queries of
+    /// the `DO UPDATE` list, then the queries of the `MERGE` clauses' `SET`
+    /// lists.
     fn inputs(&self) -> Vec<&LogicalPlan> {
         let mut inputs = vec![&self.target];
         inputs.extend(&self.relations);
@@ -380,6 +545,9 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
         if let Some(conflict) = &self.on_conflict {
             inputs.push(&conflict.excluded);
             inputs.extend(Self::assignment_queries(self.conflict_assignments()));
+        }
+        if let Some(merge) = &self.merge {
+            inputs.extend(merge.assignment_queries());
         }
         inputs
     }
@@ -400,7 +568,8 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
 
     /// The `VALUES` rows' values, the `SET` list's values, the filter, the
     /// conflict target's predicate, the `DO UPDATE` list's values and its
-    /// filter, then the `RETURNING` list.
+    /// filter, the `MERGE` clauses' conditions and values, then the
+    /// `RETURNING` list.
     fn expressions(&self) -> Vec<Expr> {
         let mut expressions = Vec::new();
         if let Some(WrittenSource::Values(rows)) = &self.source {
@@ -424,6 +593,9 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
                 assignment_expressions(assignments, &mut expressions);
                 expressions.extend(filter.iter().cloned());
             }
+        }
+        if let Some(merge) = &self.merge {
+            merge.expressions(&mut expressions);
         }
         expressions.extend(self.returning.iter().cloned());
         expressions
@@ -461,6 +633,11 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
             ),
             None => (None, Vec::new()),
         };
+        let merge_queries = self
+            .merge
+            .as_ref()
+            .map(|merge| merge.queries(&mut parts))
+            .transpose()?;
         let source = match &self.source {
             Some(WrittenSource::Values(rows)) => Some(WrittenSource::Values(
                 rows.iter()
@@ -520,6 +697,11 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
             (None, None) => None,
             _ => return internal_err!("a written INSERT lost its ON CONFLICT clause"),
         };
+        let merge = match (&self.merge, merge_queries) {
+            (Some(merge), Some(queries)) => Some(merge.rebuilt(&mut parts, queries)?),
+            (None, None) => None,
+            _ => return internal_err!("a written MERGE lost its clauses"),
+        };
         let returning = self
             .returning
             .iter()
@@ -528,7 +710,7 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
         if parts.expressions.next().is_some() || parts.inputs.next().is_some() {
             return internal_err!("a written write was rebuilt with too many parts");
         }
-        Self::try_new(
+        let rebuilt = Self::try_new(
             self.op,
             target,
             relations,
@@ -541,6 +723,10 @@ impl UserDefinedLogicalNodeCore for WrittenDml {
             filter,
             on_conflict,
             returning,
-        )
+        )?;
+        match merge {
+            Some(merge) => rebuilt.with_merge(merge),
+            None => Ok(rebuilt),
+        }
     }
 }
