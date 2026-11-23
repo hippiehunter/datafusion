@@ -27,7 +27,7 @@ use crate::{ColumnarValue, Documentation, Expr, Signature};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
-    ExprSchema, Result, ScalarValue, not_impl_err,
+    ExprSchema, Result, ScalarValue, TableReference, not_impl_err,
 };
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::interval_arithmetic::Interval;
@@ -59,9 +59,47 @@ use std::sync::Arc;
 /// [`create_udf`]: crate::expr_fn::create_udf
 /// [`simple_udf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udf.rs
 /// [`advanced_udf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udf.rs
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScalarUDF {
     inner: Arc<dyn ScalarUDFImpl>,
+    /// The context a binder inserted calls of this function in as a coercion
+    /// of their first argument; `None` for a function the SQL called.
+    inserted_coercion: Option<CoercionContext>,
+    /// The range variable whose whole-row value a binder built calls of this
+    /// record constructor as; `None` for a record the SQL constructed.
+    whole_row_of: Option<TableReference>,
+}
+
+/// The context in which a binder inserted a call, without the SQL writing it,
+/// as the coercion of the call's first argument to the type the call returns:
+/// PostgreSQL's coercion contexts for the coercions its parser adds, whose
+/// nodes it marks `COERCE_IMPLICIT_CAST`. A reader that prints a bound tree
+/// back as SQL reads it to tell such a call from one the SQL wrote.
+///
+/// The context is how the call reads back, not what it computes. As
+/// PostgreSQL's `equal()` ignores a node's `CoercionForm`, a function compares
+/// and hashes the same with or without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoercionContext {
+    /// The type resolution of an operand or argument (`COERCION_IMPLICIT`).
+    Implicit,
+    /// The assignment of a value to a typed column, variable, default or
+    /// subscript (`COERCION_ASSIGNMENT`).
+    Assignment,
+}
+
+impl Debug for ScalarUDF {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ScalarUDF");
+        debug.field("inner", &self.inner);
+        if let Some(context) = &self.inserted_coercion {
+            debug.field("inserted_coercion", context);
+        }
+        if let Some(relation) = &self.whole_row_of {
+            debug.field("whole_row_of", relation);
+        }
+        debug.finish()
+    }
 }
 
 impl PartialEq for ScalarUDF {
@@ -120,7 +158,54 @@ impl ScalarUDF {
 
     /// Create a new `ScalarUDF` from a `[ScalarUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn ScalarUDFImpl>) -> ScalarUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            inserted_coercion: None,
+            whole_row_of: None,
+        }
+    }
+
+    /// This function as a binder calls it when it inserts a coercion of a
+    /// value, the call's first argument, in `context` ([`CoercionContext`]).
+    pub fn as_inserted_coercion(&self, context: CoercionContext) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            inserted_coercion: Some(context),
+            whole_row_of: self.whole_row_of.clone(),
+        }
+    }
+
+    /// The context a binder inserted calls of this function in as a
+    /// coercion, `None` for a function the SQL called.
+    pub fn inserted_coercion(&self) -> Option<CoercionContext> {
+        self.inserted_coercion
+    }
+
+    /// This record constructor as a binder calls it to build the whole-row
+    /// value of the range variable `relation` (PostgreSQL's whole-row `Var`,
+    /// `relation.*` in a value position), rather than a record the SQL
+    /// constructs. A reader that prints a bound tree back as SQL reads it to
+    /// tell `t.*` from a `ROW(...)` that happens to list `t`'s columns. As
+    /// with [`Self::as_inserted_coercion`], the function compares and hashes
+    /// the same with or without the mark.
+    pub fn as_whole_row_reference(&self, relation: TableReference) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            inserted_coercion: self.inserted_coercion,
+            whole_row_of: Some(relation),
+        }
+    }
+
+    /// The range variable whose whole-row value calls of this function build,
+    /// `None` for a record the SQL constructed.
+    pub fn whole_row_reference(&self) -> Option<&TableReference> {
+        self.whole_row_of.as_ref()
+    }
+
+    /// Whether this function runs routines a user created
+    /// ([`ScalarUDFImpl::is_user_routine`]).
+    pub fn is_user_routine(&self) -> bool {
+        self.inner.is_user_routine()
     }
 
     /// Return the underlying [`ScalarUDFImpl`] trait object for this function
@@ -855,6 +940,16 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     fn documentation(&self) -> Option<&Documentation> {
         None
     }
+
+    /// Whether this function runs routines a user created, which the
+    /// catalog holds under routine object ids, rather than being a function
+    /// the embedding provides. A reader that prints a bound tree back as SQL
+    /// prints a user routine as the call of it by its name, whatever the
+    /// name is, and reads only the embedding's own functions as constructs
+    /// it knows.
+    fn is_user_routine(&self) -> bool {
+        false
+    }
 }
 
 /// ScalarUDF that adds an alias to the underlying function. It is better to
@@ -973,6 +1068,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
     }
+
+    fn is_user_routine(&self) -> bool {
+        self.inner.is_user_routine()
+    }
 }
 
 /// Whether two list types have one innermost element type. A PostgreSQL
@@ -1061,6 +1160,46 @@ mod tests {
         assert_ne!(b, o);
         assert_ne!(hash(&b), hash(&o)); // hash can collide for different values but does not collide in this test
         assert_eq!(b.partial_cmp(&o), Some(Ordering::Less));
+    }
+
+    #[test]
+    fn an_inserted_coercion_reads_back_its_context_and_compares_as_its_function() {
+        let f = test_func("foo", "a");
+        assert_eq!(f.inserted_coercion(), None);
+        let implicit = f.as_inserted_coercion(CoercionContext::Implicit);
+        let assignment = f.as_inserted_coercion(CoercionContext::Assignment);
+        assert_eq!(implicit.inserted_coercion(), Some(CoercionContext::Implicit));
+        assert_eq!(
+            assignment.inserted_coercion(),
+            Some(CoercionContext::Assignment)
+        );
+        assert_eq!(implicit, f);
+        assert_eq!(hash(&implicit), hash(&f));
+        assert_eq!(implicit.partial_cmp(&assignment), Some(Ordering::Equal));
+        assert!(Arc::ptr_eq(implicit.inner(), f.inner()));
+        assert_eq!(implicit.clone().inserted_coercion(), Some(CoercionContext::Implicit));
+        assert_eq!(format!("{f:?}"), format!("ScalarUDF {{ inner: {:?} }}", f.inner()));
+    }
+
+    #[test]
+    fn a_whole_row_reference_reads_back_its_relation_and_compares_as_its_function() {
+        let f = test_func("foo", "a");
+        assert_eq!(f.whole_row_reference(), None);
+        let relation = TableReference::partial("s", "t");
+        let whole_row = f.as_whole_row_reference(relation.clone());
+        assert_eq!(whole_row.whole_row_reference(), Some(&relation));
+        assert_eq!(whole_row, f);
+        assert_eq!(hash(&whole_row), hash(&f));
+        assert!(Arc::ptr_eq(whole_row.inner(), f.inner()));
+        // Each mark survives the other.
+        let both = whole_row.as_inserted_coercion(CoercionContext::Implicit);
+        assert_eq!(both.whole_row_reference(), Some(&relation));
+        assert_eq!(
+            f.as_inserted_coercion(CoercionContext::Implicit)
+                .as_whole_row_reference(relation.clone())
+                .inserted_coercion(),
+            Some(CoercionContext::Implicit)
+        );
     }
 
     fn test_func(name: &'static str, parameter: &'static str) -> ScalarUDF {

@@ -1887,6 +1887,7 @@ mod tests {
             table_partition_cols: vec![],
             order_exprs: vec![vec![OrderByExpr {
                 expr: Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: SQLBox::new(Identifier(Ident {
                         value: "c1".to_owned(),
                         quote_style: None,
@@ -1938,6 +1939,7 @@ mod tests {
             table_partition_cols: vec!["c1".into()],
             order_exprs: vec![vec![OrderByExpr {
                 expr: Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: SQLBox::new(Identifier(Ident {
                         value: "c1".to_owned(),
                         quote_style: None,
@@ -2007,6 +2009,7 @@ mod tests {
             table_partition_cols: vec!["c1".into()],
             order_exprs: vec![vec![OrderByExpr {
                 expr: Expr::BinaryOp {
+                    op_token: AttachedToken::empty(),
                     left: SQLBox::new(Identifier(Ident {
                         value: "c1".to_owned(),
                         quote_style: None,

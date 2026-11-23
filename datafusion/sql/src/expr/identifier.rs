@@ -435,6 +435,10 @@ impl SqlToRel<'_> {
                 ]
             })
             .collect();
+        // The constructor is marked as this relation's whole row, so the
+        // record reads back as `relation.*` rather than as a ROW(...) of its
+        // columns, whatever the SQL around it constructs.
+        let named_struct = Arc::new(named_struct.as_whole_row_reference(qualifier.clone()));
         let record = Expr::ScalarFunction(ScalarFunction::new_udf(named_struct, args));
         // An outer join leaves the relation's row-presence column NULL on
         // exactly the rows it null-extends, where the whole-row value is
@@ -910,6 +914,10 @@ impl SqlToRel<'_> {
         {
             *last = provider_name;
         }
+        if !self.context_provider.qualified_names_read_fields() {
+            let resolved = self.relation_column_in_scope(&ids, ids_span, schema, planner_context)?;
+            return Ok((resolved, ids));
+        }
         let search_result = search_dfschema(&ids, schema, planner_context);
         let resolved = match search_result {
             // Found matching field with spare identifier(s) for nested field(s) in structure
@@ -984,6 +992,105 @@ impl SqlToRel<'_> {
             }
         };
         Ok((resolved, ids))
+    }
+
+    /// PostgreSQL's `transformColumnRef` for the qualified name `ids`, its
+    /// parts normalized: `relation.column`, `schema.relation.column` or
+    /// `catalog.schema.relation.column`, the column of the FROM item the
+    /// qualifier names in the innermost query level that has one, read as an
+    /// outer reference from an enclosing level. A qualifier naming a schema
+    /// names a relation by its own name, never an alias
+    /// ([`search_dfschema`]). The name never reads a field of a column, which
+    /// is written `(column).field`: `t.c.f` is the column `f` of a relation
+    /// `c` in schema `t`. A catalog other than the current database is
+    /// refused before any relation is looked for (0A000), and a name of more
+    /// than four parts names nothing (42601). `None` when no FROM item in
+    /// scope has the column; the caller refuses the reference then.
+    fn relation_column_in_scope(
+        &self,
+        ids: &[String],
+        ids_span: Option<Span>,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Expr>> {
+        let refused = |sqlstate: &str, message: &str| {
+            let message = format!("{message}: {}", ids.join("."));
+            let diagnostic = Diagnostic::new_error(message.clone(), ids_span);
+            datafusion_common::sqlstate_datafusion_err(sqlstate, message)
+                .with_diagnostic(diagnostic)
+        };
+        match ids {
+            [catalog, _, _, _] if !self.context_provider.names_current_catalog(catalog) => {
+                return Err(refused(
+                    "0A000",
+                    "cross-database references are not implemented",
+                ));
+            }
+            [_, _] | [_, _, _] | [_, _, _, _] => {}
+            _ => {
+                return Err(refused(
+                    "42601",
+                    "improper qualified name (too many dotted names)",
+                ));
+            }
+        }
+        let (Some(relation), column) = form_identifier(ids)? else {
+            return internal_err!("a qualified name has no qualifier: {ids:?}");
+        };
+        let levels = std::iter::once((schema, false)).chain(
+            planner_context
+                .outer_query_schema_stack()
+                .iter()
+                .rev()
+                .map(|outer| (outer.as_ref(), true)),
+        );
+        for (scope, outer) in levels {
+            // `refnameNamespaceItem`: the FROM items of the innermost level
+            // that has one of the qualifier's name, which must be one.
+            let mut named = range_variables(scope).into_iter().filter(|range_variable| {
+                reference_names_range_variable(&relation, range_variable, planner_context)
+            });
+            let Some(range_variable) = named.next() else {
+                continue;
+            };
+            if named.next().is_some() {
+                return Err(datafusion_common::sqlstate_datafusion_err(
+                    "42P09",
+                    format!("table reference \"{}\" is ambiguous", relation.table()),
+                )
+                .with_diagnostic(Diagnostic::new_error(
+                    format!("table reference \"{}\" is ambiguous", relation.table()),
+                    ids_span,
+                )));
+            }
+            // The column is that item's or none: a level further out is not
+            // searched once the qualifier has named an item.
+            let mut columns = scope.iter().filter(|(qualifier, field)| {
+                *qualifier == Some(&range_variable) && field.name() == column
+            });
+            let Some((qualifier, field)) = columns.next() else {
+                return Ok(None);
+            };
+            if columns.next().is_some() {
+                return Err(datafusion_common::sqlstate_datafusion_err(
+                    "42702",
+                    format!("column reference \"{column}\" is ambiguous"),
+                ));
+            }
+            let mut column = Column::from((qualifier, field));
+            if !outer
+                && self.options.collect_spans
+                && let Some(span) = ids_span
+            {
+                column.spans_mut().add_span(span);
+            }
+            return Ok(Some(if outer {
+                Expr::OuterReferenceColumn(Arc::clone(field), column)
+            } else {
+                Expr::Column(column)
+            }));
+        }
+        Ok(None)
     }
 
     pub(super) fn sql_case_identifier_to_expr(

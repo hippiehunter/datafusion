@@ -24,7 +24,7 @@ use sqlparser::ast::Expr as SQLExpr;
 /// Whether a grouping element is the empty one, `()`, which contributes no
 /// column to the sets it appears in.
 pub(crate) fn is_empty_grouping_element(element: &SQLExpr) -> bool {
-    matches!(element, SQLExpr::Tuple(exprs) if exprs.is_empty())
+    matches!(element, SQLExpr::Tuple(exprs, _) if exprs.is_empty())
 }
 
 impl SqlToRel<'_> {
@@ -111,21 +111,21 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<Vec<Expr>>> {
         match element {
-            SQLExpr::Tuple(exprs) => Ok(vec![self.plan_grouping_exprs(
+            SQLExpr::Tuple(exprs, _) => Ok(vec![self.plan_grouping_exprs(
                 exprs,
                 schema,
                 planner_context,
             )?]),
-            SQLExpr::Nested(inner) => Ok(vec![vec![self.plan_grouping_element(
+            SQLExpr::Nested(inner, _) => Ok(vec![vec![self.plan_grouping_element(
                 inner.as_ref(),
                 schema,
                 planner_context,
             )?]]),
-            SQLExpr::GroupingSets(sets) => sets
+            SQLExpr::GroupingSets(sets, _) => sets
                 .iter()
                 .map(|set| self.plan_grouping_exprs(set, schema, planner_context))
                 .collect(),
-            SQLExpr::GroupingSetsElements(elements) => {
+            SQLExpr::GroupingSetsElements(elements, _) => {
                 let mut sets = Vec::new();
                 for element in elements {
                     sets.extend(self.grouping_element_sets(
@@ -136,11 +136,11 @@ impl SqlToRel<'_> {
                 }
                 Ok(sets)
             }
-            SQLExpr::Rollup(units) => {
+            SQLExpr::Rollup(units, _) => {
                 let units = self.plan_grouping_units(units, schema, planner_context)?;
                 Ok(rollup_sets(&units))
             }
-            SQLExpr::Cube(units) => {
+            SQLExpr::Cube(units, _) => {
                 let units = self.plan_grouping_units(units, schema, planner_context)?;
                 Ok(cube_sets(&units))
             }

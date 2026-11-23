@@ -2987,21 +2987,26 @@ fn rewrite_placeholder(expr: &mut Expr, other: &Expr, schema: &DFSchema) -> Resu
     Ok(())
 }
 
+/// Whether `expr` is a parameter whose type nothing has specified: no
+/// field, or a field of the null type.
+pub fn is_untyped_placeholder(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Placeholder(Placeholder { field, .. })
+            if field.as_ref().is_none_or(|field| field.data_type().is_null())
+    )
+}
+
 /// Give a bare parameter of unspecified type written as a frame offset the
-/// type its frame measures by ([`WindowFrameUnits::computed_offset_type`]),
+/// field its frame measures by ([`WindowFrameUnits::computed_offset_field`]),
 /// as PostgreSQL types `ROWS $1 PRECEDING` (`bigint`) and `RANGE $1
-/// PRECEDING` (the ORDER BY key's offset type: the key's own field, metadata
-/// included, when the offset is of the key's type).
+/// PRECEDING` (the offset type of the ORDER BY key's in-range support).
 fn infer_frame_offset_placeholders(
     params: &mut WindowFunctionParams,
     schema: &DFSchema,
 ) -> Result<()> {
-    let untyped = |bound: &WindowFrameBound| {
-        matches!(
-            bound.computed_offset(),
-            Some(Expr::Placeholder(Placeholder { field: None, .. }))
-        )
-    };
+    let untyped =
+        |bound: &WindowFrameBound| bound.computed_offset().is_some_and(is_untyped_placeholder);
     let frame = &mut params.window_frame;
     if !untyped(&frame.start_bound) && !untyped(&frame.end_bound) {
         return Ok(());
@@ -3010,27 +3015,16 @@ fn infer_frame_offset_placeholders(
         (WindowFrameUnits::Range, [key]) => Some(key.expr.to_field(schema)?.1),
         _ => None,
     };
-    let Some(offset_type) = frame
-        .units
-        .computed_offset_type(key.as_ref().map(|key| key.data_type()))
-    else {
+    let Some(field) = frame.units.computed_offset_field(key.as_deref()) else {
         return Ok(());
-    };
-    let field: FieldRef = match key {
-        Some(key) if *key.data_type() == offset_type => {
-            key.as_ref().clone().with_nullable(true).into()
-        }
-        _ => Arc::new(Field::new("", offset_type, true)),
     };
     for bound in [&mut frame.start_bound, &mut frame.end_bound] {
         if let WindowFrameBound::PrecedingExpr(offset)
         | WindowFrameBound::FollowingExpr(offset) = bound
-            && let Expr::Placeholder(Placeholder {
-                field: placeholder @ None,
-                ..
-            }) = offset.as_mut()
+            && is_untyped_placeholder(offset)
+            && let Expr::Placeholder(placeholder) = offset.as_mut()
         {
-            *placeholder = Some(Arc::clone(&field));
+            placeholder.field = Some(Arc::clone(&field));
         }
     }
     Ok(())

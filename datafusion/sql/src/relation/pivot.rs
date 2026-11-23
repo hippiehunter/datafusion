@@ -227,8 +227,8 @@ fn renamed(expr: Expr, name: impl Into<String>) -> Expr {
 /// The elements of a parenthesised list `(a, b)`, or the one expression.
 fn tuple_elements(expr: &SQLExpr) -> Vec<&SQLExpr> {
     match expr {
-        SQLExpr::Tuple(elements) => elements.iter().collect(),
-        SQLExpr::Nested(inner) => tuple_elements(inner),
+        SQLExpr::Tuple(elements, _) => elements.iter().collect(),
+        SQLExpr::Nested(inner, _) => tuple_elements(inner),
         other => vec![other],
     }
 }
@@ -252,7 +252,7 @@ fn written_value_name(value: &SQLExpr) -> String {
         {
             format!("({value})")
         }
-        SQLExpr::Nested(inner) => written_value_name(inner),
+        SQLExpr::Nested(inner, _) => written_value_name(inner),
         other => other.to_string(),
     }
 }

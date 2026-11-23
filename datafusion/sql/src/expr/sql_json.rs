@@ -45,7 +45,7 @@ use datafusion_expr::{
     AggregateUDF, Expr, ExprSchemable, ScalarUDF, WindowFunctionDefinition, lit,
 };
 use sqlparser::ast::{
-    CastKind, DataType as SQLDataType, DuplicateTreatment, Expr as SQLExpr,
+    AttachedToken, CastKind, DataType as SQLDataType, DuplicateTreatment, Expr as SQLExpr,
     ExprWithAlias, Function as SQLFunction, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArgumentList, FunctionArguments, JsonEncoding,
     JsonFormatClause, JsonNullClause, JsonOnBehavior, JsonPredicateUniqueKeyConstraint,
@@ -225,7 +225,8 @@ impl SqlJsonArguments {
                     value.clone(),
                 )),
                 FunctionArg::Unnamed(FunctionArgExpr::Query(query)) => {
-                    collected.subquery = Some(SQLExpr::Subquery(query.clone()));
+                    collected.subquery =
+                        Some(SQLExpr::Subquery(query.clone(), AttachedToken::empty()));
                 }
                 other => {
                     return Err(sqlstate_datafusion_err(
@@ -971,7 +972,7 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, bool)> {
-        let SQLExpr::Subquery(query) = subquery else {
+        let SQLExpr::Subquery(query, _) = subquery else {
             return plan_err!("JSON_ARRAY expects a query or a value list");
         };
         let aggregate = self.sql_json_aggregate(SqlJsonAggregate::ArrayAgg)?;

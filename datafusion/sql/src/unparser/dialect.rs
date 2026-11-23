@@ -368,6 +368,7 @@ impl PostgreSqlDialect {
                     expr: SQLBox::new(expr.clone()),
                     data_type: ast::DataType::Numeric(ast::ExactNumberInfo::None),
                     format: None,
+                    extent: AttachedToken::empty(),
                 };
             }
         }
@@ -391,6 +392,7 @@ impl PostgreSqlDialect {
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
             nth_value_order: None,
+            extent: AttachedToken::empty(),
         }))
     }
 }

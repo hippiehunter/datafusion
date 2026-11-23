@@ -442,26 +442,26 @@ fn apply_bound_view_row_restrictions(
     )?))
 }
 
-/// Build a temporary read-only row shape for expressions written against a
-/// view. The projection is used only while binding SQL syntax: the resulting
-/// expression is substituted back onto the base plan before the DML plan is
-/// constructed, so no view-shaped plan or parser value crosses the frontend
-/// boundary.
-fn view_expression_scope(
-    plan: &LogicalPlan,
-    target_width: usize,
-    target: &ViewDmlTarget,
-) -> Result<LogicalPlan> {
-    view_expression_scope_under(
-        plan,
-        target_width,
-        target,
-        &TableReference::bare(target.view_name.clone()),
-    )
+/// The name an UPDATE or DELETE reads its target row under: the alias the
+/// statement gives the target, which hides the relation's own name, else a
+/// view target's name or the table's (`target_relation`).
+fn view_row_relation(
+    view_target: Option<&ViewDmlTarget>,
+    target_relation: &TableReference,
+    alias: Option<&ast::TableAlias>,
+) -> TableReference {
+    match (view_target, alias) {
+        (Some(target), None) => TableReference::bare(target.view_name.clone()),
+        _ => target_relation.clone(),
+    }
 }
 
-/// [`view_expression_scope`] with the view's columns named under
-/// `view_qualifier`, the name the statement gives its target.
+/// Build a temporary read-only row shape for expressions written against a
+/// view, its columns named under `view_qualifier`, the name the statement
+/// gives its target (its alias, else the view's name). The projection is
+/// used only while binding SQL syntax: the resulting expression is
+/// substituted back onto the base plan before the DML plan is constructed,
+/// so no view-shaped plan or parser value crosses the frontend boundary.
 fn view_expression_scope_under(
     plan: &LogicalPlan,
     target_width: usize,
@@ -532,18 +532,20 @@ fn normalize_bound_view_expression(expression: Expr, schema: &DFSchema) -> Resul
     )
 }
 
-/// Replace columns bound against [`view_expression_scope`] with the catalog's
-/// semantic read expressions over the real base plan.
+/// Replace columns bound against [`view_expression_scope_under`] under
+/// `view_qualifier`, the name the statement reads its view target under,
+/// with the catalog's semantic read expressions over the real base plan.
 fn substitute_bound_view_reads(
     expression: Expr,
     target: &ViewDmlTarget,
+    view_qualifier: &TableReference,
     base_schema: &DFSchema,
     target_width: usize,
 ) -> Result<Expr> {
     substitute_bound_view_reads_under(
         expression,
         target,
-        &target.view_name,
+        view_qualifier.table(),
         base_schema,
         target_width,
     )
@@ -605,6 +607,7 @@ fn substitute_bound_view_returning(
     expressions: Vec<Expr>,
     binding_source: &LogicalPlan,
     target: &ViewDmlTarget,
+    view_qualifier: &TableReference,
     base_schema: &DFSchema,
     target_width: usize,
 ) -> Result<Vec<Expr>> {
@@ -616,6 +619,7 @@ fn substitute_bound_view_returning(
             let expression = substitute_bound_view_reads(
                 expression,
                 target,
+                view_qualifier,
                 base_schema,
                 target_width,
             )?;
@@ -1190,7 +1194,7 @@ impl SqlToRel<'_> {
                         .into_iter()
                         .map(|value| {
                             let values = match value {
-                                ast::Expr::Tuple(values) => values,
+                                ast::Expr::Tuple(values, _) => values,
                                 value => vec![value],
                             };
                             values
@@ -2790,11 +2794,12 @@ impl SqlToRel<'_> {
             }) else {
                 continue;
             };
-            let expression = self.sql_expr_to_logical_expr(
-                expression.clone(),
-                df_schema,
-                &mut planner_context,
-            )?;
+            let expression = self
+                .sql_expr_to_logical_expr(expression.clone(), df_schema, &mut planner_context)
+                .map_err(|error| {
+                    self.context_provider
+                        .generation_reference_refusal(error, df_schema)
+                })?;
             generated.push((
                 self.ident_normalizer.normalize(column.name.clone()),
                 BoundSqlExpression::new(expression),
@@ -3098,10 +3103,8 @@ impl SqlToRel<'_> {
             dml_target_relation(&self.ident_normalizer, &table_ref, table_alias.as_ref());
         let mut target_select_rights = TargetSelectRights::NotRequired;
         let mut target_read_columns = Vec::new();
-        let read_relation = view_target.map_or_else(
-            || target_relation.clone(),
-            |target| TableReference::bare(target.view_name.clone()),
-        );
+        let read_relation =
+            view_row_relation(view_target, &target_relation, table_alias.as_ref());
 
         // Clone the outer planner context to inherit CTEs
         let mut planner_context = outer_planner_context.clone();
@@ -3141,7 +3144,7 @@ impl SqlToRel<'_> {
 
         let source = match predicate_expr {
             None => scan,
-            Some(SQLExpr::CurrentOf { cursor_name }) => self.current_of_rows(
+            Some(SQLExpr::CurrentOf { cursor_name, .. }) => self.current_of_rows(
                 scan,
                 cursor_name,
                 &table_ref,
@@ -3154,10 +3157,11 @@ impl SqlToRel<'_> {
                     .map_or(&scan, |rows| rows.binding_scan());
                 let binding_scope = view_target
                     .map(|target| {
-                        view_expression_scope(
+                        view_expression_scope_under(
                             statement_scan,
                             table_schema.fields().len(),
                             target,
+                            &read_relation,
                         )
                     })
                     .transpose()?;
@@ -3181,6 +3185,7 @@ impl SqlToRel<'_> {
                     filter_expr = substitute_bound_view_reads(
                         filter_expr,
                         target,
+                        &read_relation,
                         scan.schema(),
                         table_schema.fields().len(),
                     )?;
@@ -3253,7 +3258,9 @@ impl SqlToRel<'_> {
                 })
                 .collect::<Vec<_>>();
             let binding = match (view_target, &rule_rows) {
-                (Some(target), _) => view_expression_scope(&source, target_width, target)?,
+                (Some(target), _) => {
+                    view_expression_scope_under(&source, target_width, target, &read_relation)?
+                }
                 (None, Some(rows)) => rows.binding_plan(&source)?,
                 (None, None) => source.clone(),
             };
@@ -3315,6 +3322,7 @@ impl SqlToRel<'_> {
                         logical_exprs,
                         &binding,
                         target,
+                        &read_relation,
                         source.schema(),
                         target_width,
                     )?;
@@ -4007,15 +4015,28 @@ impl SqlToRel<'_> {
                         overriding,
                         view_defaults,
                     };
+                    // The row an INSERT arm writes is the target's stored
+                    // columns: a system column the statement reads (the
+                    // `tableoid` its RETURNING list names) is no column it
+                    // writes, as an INSERT's target row never has one.
+                    let written_row = Schema::new_with_metadata(
+                        target_schema
+                            .fields()
+                            .iter()
+                            .filter(|field| !is_system_column(field))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        target_schema.metadata().clone(),
+                    );
                     let written_columns: Vec<String> = if named_columns.is_empty() {
                         let width = match &insert.kind {
                             ast::MergeInsertKind::DefaultValues => 0,
                             ast::MergeInsertKind::Values(values) => {
                                 values.rows.first().map_or(0, Vec::len)
                             }
-                            ast::MergeInsertKind::Row => target_schema.fields().len(),
+                            ast::MergeInsertKind::Row => written_row.fields().len(),
                         };
-                        target_schema
+                        written_row
                             .fields()
                             .iter()
                             .take(width)
@@ -4030,7 +4051,7 @@ impl SqlToRel<'_> {
                         ast::MergeInsertKind::DefaultValues => {
                             MergeInsertKind::Values(vec![
                                 self.merge_insert_row_in_table_order(
-                                    &target_schema,
+                                    &written_row,
                                     &named_columns,
                                     &[],
                                     &defaults,
@@ -4053,7 +4074,7 @@ impl SqlToRel<'_> {
                                     });
                                 }
                                 rows.push(self.merge_insert_row_in_table_order(
-                                    &target_schema,
+                                    &written_row,
                                     &named_columns,
                                     &expr_row,
                                     &defaults,
@@ -4067,7 +4088,7 @@ impl SqlToRel<'_> {
                     // The column list the expansion produced is the target
                     // row's own, in table order, and the row the planner
                     // completed provides every one of them.
-                    let columns: Vec<String> = target_schema
+                    let columns: Vec<String> = written_row
                         .fields()
                         .iter()
                         .map(|field| field.name().clone())
@@ -4482,10 +4503,8 @@ impl SqlToRel<'_> {
         );
         let mut target_select_rights = TargetSelectRights::NotRequired;
         let mut target_read_columns = Vec::new();
-        let read_relation = view_target.map_or_else(
-            || target_relation.clone(),
-            |target| TableReference::bare(target.view_name.clone()),
-        );
+        let read_relation =
+            view_row_relation(view_target, &target_relation, table_alias.as_ref());
 
         // Overwrite with assignment expressions
         // Clone the outer planner context to inherit CTEs
@@ -4638,12 +4657,12 @@ impl SqlToRel<'_> {
 
                     // Expand tuple value
                     let values = match &assign.value {
-                        SQLExpr::Tuple(exprs) => {
+                        SQLExpr::Tuple(exprs, _) => {
                             exprs.iter().map(Cow::Borrowed).collect()
                         }
-                        SQLExpr::Nested(inner) => {
+                        SQLExpr::Nested(inner, _) => {
                             // Handle ((a, b)) case
-                            if let SQLExpr::Tuple(exprs) = inner.as_ref() {
+                            if let SQLExpr::Tuple(exprs, _) = inner.as_ref() {
                                 exprs.iter().map(Cow::Borrowed).collect()
                             } else {
                                 vec![Cow::Borrowed(inner.as_ref())]
@@ -4654,7 +4673,7 @@ impl SqlToRel<'_> {
                         {
                             self.row_constructor_values(function, scan.schema())?
                         }
-                        SQLExpr::Subquery(query) => {
+                        SQLExpr::Subquery(query, _) => {
                             // For subqueries, the subquery is expected to return exactly 1 row with N columns
                             // matching the N target columns in the tuple assignment.
                             // For (a, b) = (SELECT x, y FROM t), we transform it to:
@@ -4698,9 +4717,10 @@ impl SqlToRel<'_> {
                                         select.projection = vec![projection[idx].clone()];
                                     }
 
-                                    Cow::Owned(SQLExpr::Subquery(SQLBox::new(
-                                        wrapper_query,
-                                    )))
+                                    Cow::Owned(SQLExpr::Subquery(
+                                        SQLBox::new(wrapper_query),
+                                        ast::AttachedToken::empty(),
+                                    ))
                                 })
                                 .collect()
                         }
@@ -4737,7 +4757,7 @@ impl SqlToRel<'_> {
         // Filter
         let mut source = match predicate_expr {
             None => scan,
-            Some(SQLExpr::CurrentOf { cursor_name }) => self.current_of_rows(
+            Some(SQLExpr::CurrentOf { cursor_name, .. }) => self.current_of_rows(
                 scan,
                 cursor_name,
                 &table_name,
@@ -4750,10 +4770,11 @@ impl SqlToRel<'_> {
                     .map_or(&scan, |rows| rows.binding_scan());
                 let binding_scope = view_target
                     .map(|target| {
-                        view_expression_scope(
+                        view_expression_scope_under(
                             statement_scan,
                             table_schema.fields().len(),
                             target,
+                            &read_relation,
                         )
                     })
                     .transpose()?;
@@ -4777,6 +4798,7 @@ impl SqlToRel<'_> {
                     filter_expr = substitute_bound_view_reads(
                         filter_expr,
                         target,
+                        &read_relation,
                         scan.schema(),
                         table_schema.fields().len(),
                     )?;
@@ -4794,7 +4816,12 @@ impl SqlToRel<'_> {
 
         let assignment_scope = view_target
             .map(|target| {
-                view_expression_scope(&source, table_schema.fields().len(), target)
+                view_expression_scope_under(
+                    &source,
+                    table_schema.fields().len(),
+                    target,
+                    &read_relation,
+                )
             })
             .transpose()?;
         let assignment_schema = match (&assignment_scope, &rule_rows) {
@@ -4845,6 +4872,7 @@ impl SqlToRel<'_> {
                             value = substitute_bound_view_reads(
                                 value,
                                 target,
+                                &read_relation,
                                 source.schema(),
                                 table_schema.fields().len(),
                             )?;
@@ -4861,6 +4889,7 @@ impl SqlToRel<'_> {
                                 Some(target) => substitute_bound_view_reads(
                                     expr,
                                     target,
+                                    &read_relation,
                                     source.schema(),
                                     table_schema.fields().len(),
                                 ),
@@ -4919,6 +4948,7 @@ impl SqlToRel<'_> {
                             expr = substitute_bound_view_reads(
                                 expr,
                                 target,
+                                &read_relation,
                                 source.schema(),
                                 table_schema.fields().len(),
                             )?;
@@ -5028,7 +5058,9 @@ impl SqlToRel<'_> {
         if let Some(returning) = returning {
             let target_width = table_schema.fields().len();
             let binding = match (view_target, &rule_rows) {
-                (Some(target), _) => view_expression_scope(&source, target_width, target)?,
+                (Some(target), _) => {
+                    view_expression_scope_under(&source, target_width, target, &read_relation)?
+                }
                 (None, Some(rows)) => rows.binding_plan(&source)?,
                 (None, None) => source.clone(),
             };
@@ -5093,6 +5125,7 @@ impl SqlToRel<'_> {
                         logical_exprs,
                         &binding,
                         target,
+                        &read_relation,
                         source.schema(),
                         target_width,
                     )?;
@@ -6140,14 +6173,16 @@ impl SqlToRel<'_> {
             // the view's row.
             let target_width = table_schema.fields().len();
             let row_relation = match (view_target, table_alias) {
-                (Some(target), _) => TableReference::bare(target.view_name.clone()),
-                (None, Some(alias)) => {
+                (_, Some(alias)) => {
                     TableReference::bare(self.ident_normalizer.normalize(alias.clone()))
                 }
+                (Some(target), None) => TableReference::bare(target.view_name.clone()),
                 (None, None) => table_name.clone(),
             };
             let binding = match view_target {
-                Some(target) => view_expression_scope(&source, target_width, target)?,
+                Some(target) => {
+                    view_expression_scope_under(&source, target_width, target, &row_relation)?
+                }
                 None => LogicalPlan::EmptyRelation(EmptyRelation {
                     produce_one_row: false,
                     schema: Arc::new(DFSchema::try_from_qualified_schema(
@@ -6176,6 +6211,7 @@ impl SqlToRel<'_> {
                         bound.exprs,
                         &binding,
                         target,
+                        &row_relation,
                         source.schema(),
                         target_width,
                     )?;
@@ -6395,14 +6431,14 @@ impl SqlToRel<'_> {
                         }
                         AssignmentTarget::Tuple(targets) => {
                             let mut value = &assignment.value;
-                            while let SQLExpr::Nested(inner) = value {
+                            while let SQLExpr::Nested(inner, _) = value {
                                 value = inner;
                             }
                             let values: Vec<Cow<'_, SQLExpr>> = match value {
-                                SQLExpr::Tuple(values) => {
+                                SQLExpr::Tuple(values, _) => {
                                     values.iter().map(Cow::Borrowed).collect()
                                 }
-                                SQLExpr::Subquery(query) => {
+                                SQLExpr::Subquery(query, _) => {
                                     tuple_subquery_column_values(query, targets.len())?
                                 }
                                 other => {
@@ -7269,7 +7305,10 @@ fn tuple_subquery_column_values(
             if let SetExpr::Select(column_select) = column_query.body.as_mut() {
                 column_select.projection = vec![select.projection[idx].clone()];
             }
-            Cow::Owned(SQLExpr::Subquery(SQLBox::new(column_query)))
+            Cow::Owned(SQLExpr::Subquery(
+                SQLBox::new(column_query),
+                ast::AttachedToken::empty(),
+            ))
         })
         .collect())
 }

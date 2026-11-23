@@ -1068,6 +1068,7 @@ impl SqlToRel<'_> {
         if !self.context_provider.plans_definitions_as_written() {
             return internal_err!("a rule is planned as written only to be printed");
         }
+        rows.declare_row_sources(planner_context);
         let rows_schema = Arc::clone(rows.plan().schema());
         let qualification = qualification
             .map(|qualification| {
@@ -1550,7 +1551,7 @@ impl SqlToRel<'_> {
                         .map(|name| self.written_assignment_column(name, columns, relation))
                         .collect::<Result<Vec<_>>>()?;
                     match &assignment.value {
-                        SQLExpr::Subquery(query) => {
+                        SQLExpr::Subquery(query, _) => {
                             let depth = planner_context.push_outer_query_schema(Arc::clone(scope));
                             let planned = self.query_to_plan_ref(query, planner_context);
                             planner_context.pop_outer_query_schema(depth);
@@ -1570,7 +1571,7 @@ impl SqlToRel<'_> {
                                 query: planned,
                             });
                         }
-                        SQLExpr::Tuple(values) => {
+                        SQLExpr::Tuple(values, _) => {
                             if values.len() != names.len() {
                                 return Err(sqlstate_datafusion_err(
                                     "42601",

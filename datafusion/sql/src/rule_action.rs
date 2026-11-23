@@ -81,12 +81,30 @@ const ACTION_SOURCE_RELATION: &str = "*SELECT*";
 #[derive(Debug, Clone)]
 pub struct RuleRows {
     plan: LogicalPlan,
+    /// The rule's relation, whose row type `new` and `old` are rows of, as
+    /// PostgreSQL's rule range table holds them as entries of that relation:
+    /// their whole-row values are of that type. `None` where the rows are
+    /// the computed rows of a statement firing the rule.
+    relation: Option<TableReference>,
 }
 
 impl RuleRows {
     /// The plan producing the rows.
     pub fn plan(&self) -> &LogicalPlan {
         &self.plan
+    }
+
+    /// Record in `planner_context` that `new` and `old` are rows of the
+    /// rule's relation, so their whole-row values carry its row type.
+    pub(crate) fn declare_row_sources(&self, planner_context: &mut PlannerContext) {
+        let Some(relation) = &self.relation else {
+            return;
+        };
+        for (qualifier, _) in self.plan.schema().iter() {
+            if let Some(qualifier) = qualifier {
+                planner_context.set_whole_row_source(qualifier.clone(), Some(relation.clone()));
+            }
+        }
     }
 
     /// The rows as the action of a rule reads them while it is planned: a
@@ -101,19 +119,21 @@ impl RuleRows {
                     schema: Arc::clone(self.plan.schema()),
                 }),
             }),
+            relation: self.relation.clone(),
         }
     }
 
     /// A rule's rows as its stored definition reads them: a leaf of `schema`,
-    /// the columns of the rule's relation under `new` and `old`, standing for
-    /// the rows of whichever statement fires the rule. The definition is
-    /// planned over it to be printed ([`SqlToRel::plan_rule_as_written`]),
-    /// never to run.
-    pub fn stand_in_of(schema: DFSchemaRef) -> RuleRows {
+    /// the columns of the rule's relation `relation` under `new` and `old`,
+    /// standing for the rows of whichever statement fires the rule. The
+    /// definition is planned over it to be printed
+    /// ([`SqlToRel::plan_rule_as_written`]), never to run.
+    pub fn stand_in_of(schema: DFSchemaRef, relation: TableReference) -> RuleRows {
         RuleRows {
             plan: LogicalPlan::Extension(Extension {
                 node: Arc::new(RuleRowsStandIn { schema }),
             }),
+            relation: Some(relation),
         }
     }
 
@@ -127,6 +147,7 @@ impl RuleRows {
     ) -> Result<RuleRows> {
         Ok(RuleRows {
             plan: read(self.plan)?,
+            relation: self.relation,
         })
     }
 
@@ -516,7 +537,10 @@ impl SqlToRel<'_> {
             false,
             planner_context,
         )?;
-        Ok(RuleRows { plan })
+        Ok(RuleRows {
+            plan,
+            relation: None,
+        })
     }
 
     /// `statement`, an `INSERT`, `UPDATE` or `DELETE`, planned for the rule
@@ -706,6 +730,7 @@ impl SqlToRel<'_> {
         scope: RuleScope<'_>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        scope.rows.declare_row_sources(planner_context);
         let rows = scope.rows.plan.clone();
         let Some(qualification) = scope.qualification else {
             return Ok(rows);
@@ -1142,6 +1167,7 @@ mod tests {
         // action that writes `audit` from `lookup` beside them.
         let rows = RuleRows {
             plan: scan("secret"),
+            relation: None,
         };
         let stand_in = rows.stand_in();
         let action = LogicalPlanBuilder::from(scan("lookup"))
@@ -1161,6 +1187,7 @@ mod tests {
     fn a_stand_in_is_a_leaf_of_the_rows_columns() {
         let rows = RuleRows {
             plan: scan("secret"),
+            relation: None,
         };
         let stand_in = rows.stand_in();
         assert_eq!(stand_in.plan().schema(), rows.plan().schema());

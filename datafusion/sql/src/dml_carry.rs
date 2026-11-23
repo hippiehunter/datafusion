@@ -1111,7 +1111,7 @@ impl<'a> ReturningWildcard<'a> {
     fn of(item: &'a SelectItem) -> Option<Self> {
         fn named(expr: &SQLExpr) -> Option<ObjectName> {
             match expr {
-                SQLExpr::Nested(inner) => named(inner),
+                SQLExpr::Nested(inner, _) => named(inner),
                 SQLExpr::Identifier(ident) => Some(ObjectName::from(vec![ident.clone()])),
                 SQLExpr::CompoundIdentifier(parts) => Some(ObjectName::from(parts.clone())),
                 _ => None,
@@ -1119,7 +1119,7 @@ impl<'a> ReturningWildcard<'a> {
         }
         fn parenthesized(expr: &SQLExpr) -> Option<&ObjectName> {
             match expr {
-                SQLExpr::Nested(inner) => parenthesized(inner),
+                SQLExpr::Nested(inner, _) => parenthesized(inner),
                 SQLExpr::QualifiedWildcard(name, _) => Some(name),
                 _ => None,
             }

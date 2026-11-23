@@ -189,7 +189,7 @@ impl SqlToRel<'_> {
         let positions = self.select_list_positions(items, PositionClause::OrderBy, width)?;
         for (item, position) in items.iter().zip(positions) {
             let mut expr = &item.expr;
-            while let SQLExpr::Nested(inner) = expr {
+            while let SQLExpr::Nested(inner, _) = expr {
                 expr = inner;
             }
             if position.is_some()

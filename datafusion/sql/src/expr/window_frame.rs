@@ -27,8 +27,9 @@
 use arrow::datatypes::DataType;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::{DFSchema, Result, ScalarValue, plan_err};
+use datafusion_expr::expr::is_untyped_placeholder;
 use datafusion_expr::{
-    Expr, ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameExclusion,
+    Expr, ExprSchemable, SortExpr, WindowFrame, WindowFrameBound, WindowFrameExclusion,
     WindowFrameUnits,
 };
 use sqlparser::ast::{self, ValueWithSpan};
@@ -58,6 +59,8 @@ pub(super) struct WindowFrameOffsets<'p, 'a> {
     pub sql: &'p SqlToRel<'a>,
     pub schema: &'p DFSchema,
     pub planner_context: &'p mut PlannerContext,
+    /// The window's ORDER BY keys, whose single key a RANGE offset measures.
+    pub order_by: &'p [SortExpr],
 }
 
 impl FrameOffsetPlanner for WindowFrameOffsets<'_, '_> {
@@ -102,12 +105,35 @@ impl FrameOffsetPlanner for WindowFrameOffsets<'_, '_> {
                 format!("argument of {units} must not contain variables"),
             ));
         }
-        if units != WindowFrameUnits::Range
-            && matches!(
-                planned.get_type(self.schema)?,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            )
-        {
+        // An offset is coerced to its frame's offset type
+        // (`transformFrameOffset`), so a parameter the statement leaves
+        // untyped is a parameter of that type: `bigint` for ROWS and GROUPS,
+        // and for RANGE the offset type of the in-range support of the single
+        // ORDER BY key (measured on PostgreSQL 18: `smallint`, `integer`,
+        // `bigint` and `numeric` keys take their own type, `real` and `double
+        // precision` keys `double precision`, date, time, timestamp and
+        // interval keys `interval`).
+        if is_untyped_placeholder(&planned) {
+            let key = match (units, self.order_by) {
+                (WindowFrameUnits::Range, [key]) => Some(key.expr.to_field(self.schema)?.1),
+                _ => None,
+            };
+            if let (Expr::Placeholder(placeholder), Some(field)) =
+                (&planned, units.computed_offset_field(key.as_deref()))
+            {
+                return self
+                    .sql
+                    .context_provider
+                    .plan_untyped_frame_offset(placeholder, field);
+            }
+        }
+        if units == WindowFrameUnits::Range {
+            return Ok(planned);
+        }
+        if matches!(
+            planned.get_type(self.schema)?,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
             return Err(sqlstate_datafusion_err(
                 "42804",
                 format!("argument of {units} must be type bigint, not type text"),
@@ -242,7 +268,7 @@ fn is_null_offset(expr: &ast::Expr) -> bool {
             value: ast::Value::Null,
             span: _,
         }) => true,
-        ast::Expr::Nested(inner) | ast::Expr::Cast { expr: inner, .. } => {
+        ast::Expr::Nested(inner, _) | ast::Expr::Cast { expr: inner, .. } => {
             is_null_offset(inner)
         }
         _ => false,
@@ -293,7 +319,7 @@ fn range_offset(
     offsets: &mut dyn FrameOffsetPlanner,
 ) -> Result<Option<ScalarValue>> {
     match value {
-        ast::Expr::Nested(inner) => {
+        ast::Expr::Nested(inner, _) => {
             range_offset(sqlparser::arena::AstBox::into_owned(inner), offsets)
         }
         ast::Expr::Value(ValueWithSpan {
@@ -335,6 +361,7 @@ fn range_offset(
                 leading_precision: None,
                 last_field: None,
                 fractional_seconds_precision: None,
+                extent: ast::AttachedToken::empty(),
             }),
             (
                 ast::Expr::Value(ValueWithSpan {
@@ -513,6 +540,7 @@ mod tests {
             leading_precision: None,
             last_field: None,
             fractional_seconds_precision: None,
+            extent: ast::AttachedToken::empty(),
         });
         let frame = convert_window_frame(rows(interval.clone()), &mut no_intervals())?;
         assert_eq!(
@@ -541,6 +569,7 @@ mod tests {
             left: ast::AstBox::new(placeholder()),
             op: ast::BinaryOperator::Plus,
             right: ast::AstBox::new(number("1")),
+            op_token: ast::AttachedToken::empty(),
         };
         for units in [
             ast::WindowFrameUnits::Rows,
@@ -634,6 +663,7 @@ mod tests {
                     leading_precision: None,
                     last_field: None,
                     fractional_seconds_precision: None,
+                    extent: ast::AttachedToken::empty(),
                 }),
                 interval.clone(),
             ),
@@ -644,6 +674,7 @@ mod tests {
                     leading_precision: None,
                     last_field: None,
                     fractional_seconds_precision: None,
+                    extent: ast::AttachedToken::empty(),
                 }),
                 interval.clone(),
             ),
@@ -656,6 +687,7 @@ mod tests {
                         precision: None,
                     },
                     format: None,
+                    extent: ast::AttachedToken::empty(),
                 },
                 interval.clone(),
             ),

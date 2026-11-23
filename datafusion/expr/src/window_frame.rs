@@ -26,8 +26,9 @@
 use crate::{Expr, expr::Sort, lit};
 use std::fmt::{self, Formatter};
 use std::hash::Hash;
+use std::sync::Arc;
 
-use arrow::datatypes::{DataType, IntervalUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion_common::tree_node::{Transformed, TreeNodeContainer, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, plan_err};
 
@@ -509,6 +510,24 @@ impl WindowFrameUnits {
                 _ => None,
             },
         }
+    }
+
+    /// The field of a parameter of unspecified type written alone as an
+    /// offset of a frame in these units, with `key` the field of a RANGE
+    /// frame's single ORDER BY key: PostgreSQL's `transformFrameOffset` gives
+    /// it the frame's offset type ([`Self::computed_offset_type`]), for a
+    /// RANGE frame that of the key's in-range support, which is the key's own
+    /// field, metadata included, when it is of the key's type. `None` for a
+    /// RANGE frame without such a key.
+    pub fn computed_offset_field(self, key: Option<&Field>) -> Option<FieldRef> {
+        let key = key.filter(|_| self == WindowFrameUnits::Range);
+        let offset_type = self.computed_offset_type(key.map(Field::data_type))?;
+        Some(match key {
+            Some(key) if *key.data_type() == offset_type => {
+                Arc::new(key.clone().with_nullable(true))
+            }
+            _ => Arc::new(Field::new("", offset_type, true)),
+        })
     }
 }
 

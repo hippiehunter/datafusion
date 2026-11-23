@@ -434,6 +434,7 @@ pub(crate) fn date_part_to_sql(
                     field,
                     expr: SQLBox::new(date_expr),
                     syntax: ast::ExtractSyntax::From,
+                    extent: AttachedToken::empty(),
                 }));
             }
         }
@@ -477,6 +478,7 @@ pub(crate) fn date_part_to_sql(
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                     nth_value_order: None,
+                    extent: AttachedToken::empty(),
                 })));
             }
         }

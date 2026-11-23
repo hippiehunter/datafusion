@@ -20,13 +20,33 @@
 use std::sync::Arc;
 
 use datafusion_common::JoinType;
-use datafusion_common::tree_node::Transformed;
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::logical_plan::LogicalPlan;
-use datafusion_expr::{EmptyRelation, Projection, Union};
+use datafusion_expr::{EmptyRelation, Expr, Projection, Union, WindowFrameBound};
 
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
+
+/// Whether the window call `expr` has a frame offset the query computes when
+/// it runs rather than a constant.
+fn computes_frame_offset(expr: &Expr) -> Result<bool> {
+    expr.exists(|node| {
+        Ok(match node {
+            Expr::WindowFunction(function) => {
+                let frame = &function.params.window_frame;
+                [&frame.start_bound, &frame.end_bound].into_iter().any(|bound| {
+                    matches!(
+                        bound,
+                        WindowFrameBound::PrecedingExpr(_)
+                            | WindowFrameBound::FollowingExpr(_)
+                    )
+                })
+            }
+            _ => false,
+        })
+    })
+}
 
 /// Optimization rule that bottom-up to eliminate plan by propagating empty_relation.
 #[derive(Default, Debug)]
@@ -59,6 +79,25 @@ impl OptimizerRule for PropagateEmptyRelation {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::EmptyRelation(_) => Ok(Transformed::no(plan)),
+            // A frame offset computed when the query runs is computed once as
+            // the window starts, whatever rows reach it: PostgreSQL's
+            // WindowAgg evaluates its offsets before it reads a row, so over
+            // `WHERE false` or an empty table a volatile offset runs and a
+            // null offset or a negative count raises (measured on
+            // PostgreSQL 18). The window stays over no rows; one under
+            // `LIMIT 0` or a false filter is removed with its parent and
+            // never starts, as PostgreSQL never runs it.
+            LogicalPlan::Window(ref window)
+                if window
+                    .window_expr
+                    .iter()
+                    .map(computes_frame_offset)
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .any(|computes| computes) =>
+            {
+                Ok(Transformed::no(plan))
+            }
             LogicalPlan::Projection(_)
             | LogicalPlan::Filter(_)
             | LogicalPlan::Window(_)
@@ -240,11 +279,15 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema};
 
-    use datafusion_common::{Column, DFSchema, JoinType};
+    use datafusion_common::tree_node::TreeNodeRecursion;
+    use datafusion_common::{Column, DFSchema, JoinType, ScalarValue};
+    use datafusion_expr::expr::{Placeholder, WindowFunction};
     use datafusion_expr::logical_plan::table_scan;
     use datafusion_expr::{
-        Operator, binary_expr, col, lit, logical_plan::builder::LogicalPlanBuilder,
+        Operator, WindowFrame, WindowFrameUnits, binary_expr, col, lit,
+        logical_plan::builder::LogicalPlanBuilder,
     };
+    use datafusion_functions_aggregate::count::count_udaf;
 
     use crate::OptimizerContext;
     use crate::assert_optimized_plan_eq_snapshot;
@@ -610,5 +653,61 @@ mod tests {
         \n  TableScan: test";
 
         assert_together_optimized_plan(plan, expected, true)
+    }
+
+    /// A window over no rows whose frame offset the query computes stays, to
+    /// start and compute the offset; one whose offsets are constants, and
+    /// one under a false filter, become no rows.
+    #[test]
+    fn a_window_with_a_computed_frame_offset_starts_over_no_rows() -> Result<()> {
+        let windowed = |start: WindowFrameBound, above_false: bool| -> Result<LogicalPlan> {
+            let mut call = WindowFunction::new(count_udaf(), vec![col("a")]);
+            call.params.window_frame = WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                start,
+                WindowFrameBound::CurrentRow,
+            );
+            let builder = LogicalPlanBuilder::from(test_table_scan()?)
+                .filter(lit(false))?
+                .window(vec![Expr::from(call).alias("w")])?;
+            if above_false {
+                builder.filter(lit(false))?.build()
+            } else {
+                builder.build()
+            }
+        };
+        let optimized = |plan: LogicalPlan| {
+            crate::Optimizer::with_rules(vec![
+                Arc::new(EliminateFilter::new()),
+                Arc::new(PropagateEmptyRelation::new()),
+            ])
+            .optimize(plan, &OptimizerContext::new(), |_, _| {})
+        };
+        let computed = || {
+            WindowFrameBound::PrecedingExpr(Box::new(Expr::Placeholder(
+                Placeholder::new_with_field(
+                    "$1".to_string(),
+                    Some(Arc::new(Field::new("", DataType::Int64, true))),
+                ),
+            )))
+        };
+        let kept = optimized(windowed(computed(), false)?)?;
+        let mut windows = 0;
+        kept.apply(|plan| {
+            windows += usize::from(matches!(plan, LogicalPlan::Window(_)));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(windows, 1, "{kept}");
+        for plan in [
+            windowed(WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))), false)?,
+            windowed(computed(), true)?,
+        ] {
+            let removed = optimized(plan)?;
+            assert!(
+                matches!(removed, LogicalPlan::EmptyRelation(_)),
+                "{removed}"
+            );
+        }
+        Ok(())
     }
 }

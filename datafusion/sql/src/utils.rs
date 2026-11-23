@@ -40,38 +40,6 @@ use datafusion_expr::{ColumnUnnestList, Expr, ExprSchemable, LogicalPlan, col};
 use indexmap::IndexMap;
 use sqlparser::ast::{Ident, Value};
 
-/// PostgreSQL refuses a subquery, an aggregate and a window function in the
-/// expression of a CHECK constraint, with a SQLSTATE and message of its own
-/// for each. A constraint reads only the row it constrains.
-pub fn reject_check_constraint_expression(expr: &Expr) -> Result<()> {
-    let mut refusal = None;
-    expr.apply(|node| {
-        let found = match node {
-            node if node.subquery().is_some() => {
-                Some(("0A000", "cannot use subquery in check constraint"))
-            }
-            Expr::AggregateFunction(_) => Some((
-                "42803",
-                "aggregate functions are not allowed in check constraints",
-            )),
-            Expr::WindowFunction(_) => Some((
-                "42P20",
-                "window functions are not allowed in check constraints",
-            )),
-            _ => None,
-        };
-        if found.is_some() {
-            refusal = found;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    match refusal {
-        Some((sqlstate, message)) => Err(sqlstate_datafusion_err(sqlstate, message)),
-        None => Ok(()),
-    }
-}
-
 /// Convert a parser source span at the SQL frontend boundary. Empty parser
 /// spans represent missing location information and are not propagated. An
 /// embedder that refuses a reference it binds itself reports it at the span
@@ -85,6 +53,19 @@ pub fn convert_parser_span(span: sqlparser::tokenizer::Span) -> Option<Span> {
             Location::new(span.end.line, span.end.column),
         ))
     }
+}
+
+/// The diagnostic span of an error about a whole expression or argument: from
+/// where PostgreSQL locates it (`location`, e.g. [`sqlparser::ast::Expr::location`])
+/// to the end of its source `extent`, so the error position is the location
+/// rather than the start of any enclosing parentheses or literal type name.
+pub fn convert_parser_location(
+    location: sqlparser::tokenizer::Location,
+    extent: sqlparser::tokenizer::Span,
+) -> Option<Span> {
+    convert_parser_span(extent).map(|extent| {
+        Span::new(Location::new(location.line, location.column), extent.end)
+    })
 }
 
 /// Make a best-effort attempt at resolving all columns in the expression tree

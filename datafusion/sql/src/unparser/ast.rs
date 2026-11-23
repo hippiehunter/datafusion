@@ -228,6 +228,7 @@ impl SelectBuilder {
                     left: SQLBox::new(existing_selection.clone()),
                     op: ast::BinaryOperator::And,
                     right: SQLBox::new(new_selection),
+                    op_token: AttachedToken::empty(),
                 });
             }
             (None, Some(new_selection)) => {

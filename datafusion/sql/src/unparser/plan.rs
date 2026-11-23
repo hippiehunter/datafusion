@@ -954,6 +954,7 @@ impl Unparser<'_> {
                         let exists_expr = ast::Expr::Exists {
                             subquery: SQLBox::new(query_builder.build()?),
                             negated,
+                            extent: AttachedToken::empty(),
                         };
 
                         match join.join_type {

@@ -405,7 +405,10 @@ impl SqlToRel<'_> {
         }
 
         let interval_value = interval.value.as_ref();
-        if let SQLExpr::BinaryOp { left, op, right } = interval_value {
+        if let SQLExpr::BinaryOp {
+            left, op, right, ..
+        } = interval_value
+        {
             let df_op = match op {
                 BinaryOperator::Plus => Operator::Plus,
                 BinaryOperator::Minus => Operator::Minus,
@@ -442,7 +445,10 @@ impl SqlToRel<'_> {
         interval_value: &SQLExpr,
         leading_field: Option<&DateTimeField>,
     ) -> Result<Expr> {
-        if let SQLExpr::BinaryOp { left, op, right } = interval_value {
+        if let SQLExpr::BinaryOp {
+            left, op, right, ..
+        } = interval_value
+        {
             let df_op = match op {
                 BinaryOperator::Plus => Operator::Plus,
                 BinaryOperator::Minus => Operator::Minus,
@@ -794,7 +800,7 @@ fn bigint_to_i256(v: &BigInt) -> Option<i256> {
 /// `bigint`) and a select-list position.
 pub(crate) fn folded_number_constant(expr: &SQLExpr) -> Option<(&str, bool)> {
     match expr {
-        SQLExpr::Nested(inner) => folded_number_constant(inner),
+        SQLExpr::Nested(inner, _) => folded_number_constant(inner),
         SQLExpr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,

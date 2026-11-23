@@ -31,6 +31,7 @@ pub(crate) use plan::unnested_list_metadata;
 pub mod row_counter;
 mod set_operation;
 pub use set_operation::{SetOperation, SetOperationKind};
+pub mod shared_input;
 pub mod tree_node;
 pub mod written_dml;
 pub mod xml_table;

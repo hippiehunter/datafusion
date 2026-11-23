@@ -33,7 +33,7 @@ use datafusion_common::{
     config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
 };
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
-use datafusion_expr::expr::{NullTreatment, WindowReference};
+use datafusion_expr::expr::{NullTreatment, Placeholder, WindowReference};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::expr_schema::is_type_only_cast_target;
 use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
@@ -566,6 +566,19 @@ pub trait ContextProvider {
         expression.to_field(schema).map(|(_, field)| field)
     }
 
+    /// The refusal a statement reports when binding a generation expression
+    /// over its table's columns, `schema`, failed with `error`: a database
+    /// whose relations carry system columns the row does not expose refuses
+    /// a reference to one with an error of its own. The default is the
+    /// binder's refusal.
+    fn generation_reference_refusal(
+        &self,
+        error: DataFusionError,
+        _schema: &DFSchema,
+    ) -> DataFusionError {
+        error
+    }
+
     /// Build the engine-owned predicate for a physical table sample, over the
     /// scan of the source [`Self::get_sampled_table_source`] returned. The SQL
     /// planner owns clause parsing and expression typing; the table provider
@@ -590,6 +603,22 @@ pub trait ContextProvider {
     /// default casts.
     fn plan_table_sample_argument(&self, value: Expr, target: &DataType) -> Result<Expr> {
         value.cast_to(target, &DFSchema::empty())
+    }
+
+    /// A window frame offset written as a parameter of unspecified type,
+    /// typed `field`, the type its frame measures by
+    /// ([`datafusion_expr::WindowFrameUnits::computed_offset_field`]), as
+    /// PostgreSQL's `transformFrameOffset` coerces it. A provider that
+    /// records the statement's parameter types records this one; the default
+    /// types the placeholder alone.
+    fn plan_untyped_frame_offset(
+        &self,
+        placeholder: &Placeholder,
+        field: FieldRef,
+    ) -> Result<Expr> {
+        let mut typed = placeholder.clone();
+        typed.field = Some(field);
+        Ok(Expr::Placeholder(typed))
     }
 
     /// Error identity for attaching `TABLESAMPLE` to a CTE or another
@@ -999,17 +1028,37 @@ pub trait ContextProvider {
         true
     }
 
+    /// Gantry: whether a qualified column name also reads the fields of a
+    /// column: `column.field`, `relation.column.field`, as DataFusion (the
+    /// default) reads a struct column's fields and Oracle an object column's
+    /// attributes. `false` reads a name as PostgreSQL's `transformColumnRef`
+    /// does: two to four parts are only `[[catalog.]schema.]relation.column`,
+    /// more are refused, and a column's field is written `(column).field`.
+    fn qualified_names_read_fields(&self) -> bool {
+        true
+    }
+
+    /// Gantry: whether `catalog`, written as the first part of a four-part
+    /// column reference, names the database the statement runs in.
+    /// PostgreSQL checks it before it looks for the relation, and refuses
+    /// another database's name ("cross-database references are not
+    /// implemented", 0A000). The default admits any name.
+    fn names_current_catalog(&self, _catalog: &str) -> bool {
+        true
+    }
+
     /// Gantry: the collation a `COLLATE collation` clause names, applied to
     /// a value of `operand`'s type, as the dialect's catalog resolves it:
-    /// `Some` is the collation's identity, which the planned clause carries
-    /// in place of the name; `None` keeps the name as written. A refusal (a
-    /// type without collations, a name that resolves to no collation) is
-    /// located at the name. The default resolves nothing.
+    /// `Some` is the constant naming the collation's identity (with whatever
+    /// metadata identifies the catalog object), which the planned clause
+    /// carries in place of the name; `None` keeps the name as written. A
+    /// refusal (a type without collations, a name that resolves to no
+    /// collation) is located at the name. The default resolves nothing.
     fn resolve_collation(
         &self,
         collation: &ObjectName,
         operand: &Field,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Expr>> {
         let _ = (collation, operand);
         Ok(None)
     }
@@ -1234,6 +1283,23 @@ pub trait ContextProvider {
     fn function_syntax_cast(
         &self,
         _function: &ScalarUDF,
+        _argument: &Expr,
+        _schema: &DFSchema,
+    ) -> Result<Option<sqlparser::ast::DataType>> {
+        Ok(None)
+    }
+
+    /// The type a positional call of one `argument`, written `name_parts`
+    /// (each part as the identifier folding read it), casts that argument
+    /// to when no function answers to the name: PostgreSQL's
+    /// `func_get_detail` reads `typename(value)` as the cast to the type the
+    /// name names when the argument is an untyped constant or its explicit
+    /// cast to the type relabels it or passes it through text. The cast
+    /// plans as `CAST(argument AS type)` does. `None` leaves the call to
+    /// [`Self::undefined_function_error`].
+    fn type_named_call_cast(
+        &self,
+        _name_parts: &[String],
         _argument: &Expr,
         _schema: &DFSchema,
     ) -> Result<Option<sqlparser::ast::DataType>> {
@@ -2116,10 +2182,16 @@ impl RawCastExpr {
 ///
 /// An alias over a non-constant value that already yields the target
 /// annotates that value and is not a second value to cast: it is returned as
-/// it is. A constant keeps the cast that names its type.
+/// it is, however many aliases annotate it (a planner's own over its value,
+/// and a mark over the planner's). A constant keeps the cast that names its
+/// type.
 pub fn claimed_cast(planned: Expr, target: &FieldRef, schema: &DFSchema) -> Result<Expr> {
     if let Expr::Alias(alias) = &planned {
-        let mut base = alias.expr.as_ref();
+        let mut annotated = alias.expr.as_ref();
+        while let Expr::Alias(inner) = annotated {
+            annotated = inner.expr.as_ref();
+        }
+        let mut base = annotated;
         loop {
             match base {
                 Expr::Alias(inner) => base = inner.expr.as_ref(),
@@ -2128,7 +2200,7 @@ pub fn claimed_cast(planned: Expr, target: &FieldRef, schema: &DFSchema) -> Resu
             }
         }
         if !matches!(base, Expr::Literal(..)) {
-            let (_, inner) = alias.expr.to_field(schema)?;
+            let (_, inner) = annotated.to_field(schema)?;
             if inner.data_type() == target.data_type()
                 && inner.metadata() == target.metadata()
             {
@@ -2576,6 +2648,21 @@ pub trait TypePlanner: Debug + Send + Sync {
         _sql_type: &sqlparser::ast::DataType,
     ) -> Result<Option<sqlparser::ast::DataType>> {
         Ok(None)
+    }
+
+    /// The field a written cast of `source` (typed over `schema`) to the
+    /// declared field `target` yields. A type whose values carry more than
+    /// the declaration states (the collation a character value carries
+    /// through a coercion, say) takes it from the source here, so every
+    /// planner the cast reaches, and the cast no planner claims, yield one
+    /// field. Returns `target` unchanged by default.
+    fn cast_target_field(
+        &self,
+        _source: &Expr,
+        _schema: &DFSchema,
+        target: FieldRef,
+    ) -> Result<FieldRef> {
+        Ok(target)
     }
 }
 

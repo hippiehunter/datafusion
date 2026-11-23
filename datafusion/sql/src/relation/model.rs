@@ -1248,7 +1248,10 @@ impl SqlToRel<'_> {
         let dimension_count = columns.main.dimension_count();
         match target {
             OracleModelRuleTarget::Expr(expr) => {
-                let SQLExpr::CompoundFieldAccess { root, access_chain } = expr else {
+                let SQLExpr::CompoundFieldAccess {
+                    root, access_chain, ..
+                } = expr
+                else {
                     return Err(invalid_left_side(&expr.to_string()));
                 };
                 let Some(coordinates) = subscript_coordinates(access_chain) else {
@@ -1502,6 +1505,7 @@ impl SqlToRel<'_> {
                 };
                 let advance = self.sql_expr_to_logical_expr(
                     &SQLExpr::BinaryOp {
+                        op_token: sqlparser::ast::AttachedToken::empty(),
                         left: AstBox::new(loop_ident(LOOP_VALUE)),
                         op: advance_op,
                         right: AstBox::new(loop_ident(LOOP_STEP)),
@@ -1511,6 +1515,7 @@ impl SqlToRel<'_> {
                 )?;
                 let within = self.sql_expr_to_logical_expr(
                     &SQLExpr::BinaryOp {
+                        op_token: sqlparser::ast::AttachedToken::empty(),
                         left: AstBox::new(loop_ident(LOOP_VALUE)),
                         op: within_op,
                         right: AstBox::new(loop_ident(LOOP_TO)),
@@ -1520,6 +1525,7 @@ impl SqlToRel<'_> {
                 )?;
                 let nonpositive = self.sql_expr_to_logical_expr(
                     &SQLExpr::BinaryOp {
+                        op_token: sqlparser::ast::AttachedToken::empty(),
                         left: AstBox::new(loop_ident(LOOP_STEP)),
                         op: BinaryOperator::LtEq,
                         right: AstBox::new(SQLExpr::Value(
@@ -1615,10 +1621,12 @@ impl SqlToRel<'_> {
             return Ok(None);
         };
         match sql {
-            SQLExpr::Subquery(_) | SQLExpr::Exists { .. } | SQLExpr::InSubquery { .. } => Err(
+            SQLExpr::Subquery(..) | SQLExpr::Exists { .. } | SQLExpr::InSubquery { .. } => Err(
                 oradb("42000", 32620, "illegal subquery within MODEL rules"),
             ),
-            SQLExpr::CompoundFieldAccess { root, access_chain } => {
+            SQLExpr::CompoundFieldAccess {
+                root, access_chain, ..
+            } => {
                 let Some(coordinates) = subscript_coordinates(access_chain) else {
                     return Ok(None);
                 };

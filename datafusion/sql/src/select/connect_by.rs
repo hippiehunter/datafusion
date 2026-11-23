@@ -222,7 +222,7 @@ impl SqlToRel<'_> {
                     _ => Err(oradb(ORA_00976)),
                 }
             }
-            SQLExpr::Prior(operand) => match clause {
+            SQLExpr::Prior(operand, _) => match clause {
                 HierarchyClause::ConnectBy | HierarchyClause::PathElement => {
                     let operand = self.plan_hierarchy_operand(
                         operand,
@@ -706,7 +706,7 @@ impl SqlToRel<'_> {
                 continue;
             }
             let column = match &operation {
-                SQLExpr::Prior(operand) => {
+                SQLExpr::Prior(operand, _) => {
                     let operand = self.plan_hierarchy_operand(
                         operand,
                         HierarchyClause::PriorOperand,
@@ -810,7 +810,7 @@ impl SqlToRel<'_> {
             inside: None,
             found: Vec::new(),
             is_operation: |expr: &SQLExpr| match expr {
-                SQLExpr::Prior(_) | SQLExpr::ConnectByRoot { .. } => true,
+                SQLExpr::Prior(..) | SQLExpr::ConnectByRoot { .. } => true,
                 SQLExpr::HierarchicalPseudoColumn { .. } => pseudocolumns,
                 SQLExpr::Function(function) => self.names_hierarchical_path(function),
                 _ => false,

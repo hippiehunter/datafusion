@@ -1357,8 +1357,10 @@ impl SqlToRel<'_> {
                     {
                         let message = "in an aggregate with DISTINCT, ORDER BY \
                                        expressions must appear in argument list";
-                        let span = crate::utils::convert_parser_span(
-                            written_order[foreign].expr.span(),
+                        let written = &written_order[foreign].expr;
+                        let span = crate::utils::convert_parser_location(
+                            written.location(),
+                            written.span(),
                         );
                         return Err(sqlstate_datafusion_err("42P10", message)
                             .with_diagnostic(Diagnostic::new_error(message, span)));
@@ -1474,6 +1476,26 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             )?;
+        }
+
+        // A plain call of one positional argument that no function family
+        // answers to, under a type's name, is the cast to that type where the
+        // provider reads it as one (PostgreSQL's `func_get_detail` coercion).
+        if !function_without_parentheses
+            && over.is_none()
+            && filter.is_none()
+            && order_by.is_empty()
+            && within_group.is_empty()
+            && !distinct
+            && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = args
+        {
+            let argument = self.sql_expr_to_logical_expr(argument, schema, planner_context)?;
+            if let Some(target) =
+                self.context_provider
+                    .type_named_call_cast(&name_parts, &argument, schema)?
+            {
+                return self.finish_cast_expr(argument, &target, CastKind::Cast, None, schema);
+            }
         }
 
         // All function families have declined the call. Let its owner report
@@ -1713,8 +1735,10 @@ impl SqlToRel<'_> {
                 continue;
             }
             call.args.push(expr);
-            call.arg_spans
-                .push(crate::utils::convert_parser_span(arg.span()));
+            call.arg_spans.push(crate::utils::convert_parser_location(
+                arg.location(),
+                arg.span(),
+            ));
         }
         for sort in within_group {
             call.args.push(self.sql_expr_to_logical_expr(
@@ -1722,8 +1746,10 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             )?);
-            call.arg_spans
-                .push(crate::utils::convert_parser_span(sort.expr.span()));
+            call.arg_spans.push(crate::utils::convert_parser_location(
+                sort.expr.location(),
+                sort.expr.span(),
+            ));
         }
         call.within_group = within_group.len();
         for planner in planners {
@@ -1933,6 +1959,7 @@ impl SqlToRel<'_> {
                         sql: self,
                         schema,
                         planner_context: &mut *planner_context,
+                        order_by: &order_by,
                     },
                 )?;
                 window_frame

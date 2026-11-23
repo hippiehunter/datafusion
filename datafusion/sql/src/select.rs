@@ -378,7 +378,7 @@ fn distinct_output_group_columns(
 impl SqlToRel<'_> {
     fn relation_name_from_wildcard_expr(expr: &SQLExpr) -> Option<ObjectName> {
         match expr {
-            SQLExpr::Nested(inner) => Self::relation_name_from_wildcard_expr(inner),
+            SQLExpr::Nested(inner, _) => Self::relation_name_from_wildcard_expr(inner),
             SQLExpr::Identifier(ident) => Some(ObjectName::from(vec![ident.clone()])),
             SQLExpr::CompoundIdentifier(idents) => Some(ObjectName::from(idents.clone())),
             _ => None,
@@ -1672,7 +1672,7 @@ impl SqlToRel<'_> {
             return false;
         };
         let function = match expr {
-            SQLExpr::Nested(inner) => match inner.as_ref() {
+            SQLExpr::Nested(inner, _) => match inner.as_ref() {
                 SQLExpr::Function(function) => function,
                 _ => return false,
             },
@@ -1712,7 +1712,7 @@ impl SqlToRel<'_> {
             return;
         };
         let func = match expr {
-            SQLExpr::Nested(inner) => match inner.as_ref() {
+            SQLExpr::Nested(inner, _) => match inner.as_ref() {
                 SQLExpr::Function(f) => f,
                 _ => return,
             },
@@ -2100,7 +2100,7 @@ impl SqlToRel<'_> {
                     through_cast = true;
                     expression = expr.as_ref();
                 }
-                SQLExpr::Nested(expr) => expression = expr.as_ref(),
+                SQLExpr::Nested(expr, _) => expression = expr.as_ref(),
                 _ => break,
             }
         }
@@ -3115,7 +3115,7 @@ fn unnests_struct(expr: &Expr, input_schema: &DFSchema) -> bool {
 /// The relation of a select item that is `relation.*` inside parentheses.
 fn parenthesized_relation_wildcard(expr: &SQLExpr) -> Option<&ObjectName> {
     match expr {
-        SQLExpr::Nested(inner) => parenthesized_relation_wildcard(inner),
+        SQLExpr::Nested(inner, _) => parenthesized_relation_wildcard(inner),
         SQLExpr::QualifiedWildcard(object_name, _) => Some(object_name),
         _ => None,
     }

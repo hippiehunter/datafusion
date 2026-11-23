@@ -54,6 +54,7 @@ impl SqlToRel<'_> {
             .map(|arg| FunctionArg::Unnamed(FunctionArgExpr::Expr(arg.as_ref().clone())))
             .collect();
         let function = SQLFunction {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("substr")]),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,

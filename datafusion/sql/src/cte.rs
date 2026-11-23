@@ -997,6 +997,7 @@ impl SqlToRel<'_> {
                 compare_op: BinaryOperator::Eq,
                 right: SQLBox::new(identifier(cycle.path_ident)),
                 is_some: false,
+                close_paren_token: AttachedToken::empty(),
             };
             let closes_cycle =
                 self.sql_to_expr_ref(&closes_cycle, &aligned_schema, planner_context)?;
@@ -1520,6 +1521,7 @@ fn row_constructor(elements: impl IntoIterator<Item = SQLExpr>) -> SQLExpr {
         nth_value_order: None,
         over: None,
         within_group: vec![],
+        extent: AttachedToken::empty(),
     })
 }
 
@@ -1528,6 +1530,7 @@ fn one_element_array(element: SQLExpr) -> SQLExpr {
     SQLExpr::Array(Array {
         elem: vec![element],
         named: true,
+        extent: AttachedToken::empty(),
     })
 }
 
@@ -1537,6 +1540,7 @@ fn concatenation(left: SQLExpr, right: SQLExpr) -> SQLExpr {
         left: SQLBox::new(left),
         op: BinaryOperator::StringConcat,
         right: SQLBox::new(right),
+        op_token: AttachedToken::empty(),
     }
 }
 
@@ -1549,6 +1553,7 @@ fn initial_depth() -> SQLExpr {
         )),
         data_type: SQLDataType::BigInt(None),
         format: None,
+        extent: AttachedToken::empty(),
     }
 }
 
@@ -1559,11 +1564,13 @@ fn next_depth(sequence: &Ident) -> SQLExpr {
         left: SQLBox::new(SQLExpr::CompoundFieldAccess {
             root: SQLBox::new(identifier(sequence)),
             access_chain: vec![AccessExpr::Dot(SQLExpr::Identifier(Ident::new("f1")))],
+            suffix_token: AttachedToken::empty(),
         }),
         op: BinaryOperator::Plus,
         right: SQLBox::new(SQLExpr::Value(
             Value::Number("1".to_string(), false).with_empty_span(),
         )),
+        op_token: AttachedToken::empty(),
     }
 }
 

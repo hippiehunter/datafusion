@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
 use sqlparser::ast::{
-    AccessExpr, ArrayElemTypeDef, AstBox as SQLBox, BinaryOperator, CastFormat, CastKind,
+    AccessExpr, ArrayElemTypeDef, AstBox as SQLBox, AttachedToken, BinaryOperator,
+    CastFormat, CastKind,
     CeilFloorKind,
     DataType as SQLDataType, DateTimeField, Expr as SQLExpr,
     ExprWithAlias as SQLExprWithAlias, Ident, JsonPathElem, ListQuantifier,
@@ -96,7 +97,7 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         enum StackEntry<'a> {
             SQLExpr(&'a SQLExpr),
-            Operator(BinaryOperator),
+            Operator(BinaryOperator, sqlparser::tokenizer::Span),
         }
 
         // Virtual stack machine to convert SQLExpr to Expr
@@ -110,7 +111,12 @@ impl SqlToRel<'_> {
             match entry {
                 StackEntry::SQLExpr(sql_expr) => {
                     match sql_expr {
-                        SQLExpr::BinaryOp { left, op, right } => {
+                        SQLExpr::BinaryOp {
+                            left,
+                            op,
+                            right,
+                            op_token,
+                        } => {
                             if matches!(op, BinaryOperator::Overlaps) {
                                 let expr = self.plan_pg_overlaps_expr(
                                     left,
@@ -122,7 +128,7 @@ impl SqlToRel<'_> {
                             } else {
                                 // Note the order that we push the entries to the stack
                                 // is important. We want to visit the left node first.
-                                stack.push(StackEntry::Operator(op.clone()));
+                                stack.push(StackEntry::Operator(op.clone(), op_token.0));
                                 stack.push(StackEntry::SQLExpr(right.as_ref()));
                                 stack.push(StackEntry::SQLExpr(left.as_ref()));
                             }
@@ -137,10 +143,24 @@ impl SqlToRel<'_> {
                         }
                     }
                 }
-                StackEntry::Operator(op) => {
+                StackEntry::Operator(op, op_span) => {
                     let right = eval_stack.pop().unwrap();
                     let left = eval_stack.pop().unwrap();
-                    let expr = self.build_logical_expr(op, left, right, schema)?;
+                    // The operands are planned; what fails here is applying
+                    // the operator to them, which PostgreSQL reports at the
+                    // operator.
+                    let expr = self
+                        .build_logical_expr(op, left, right, schema)
+                        .map_err(|error| {
+                            if error.diagnostic().is_some() {
+                                return error;
+                            }
+                            let message = error.message().into_owned();
+                            error.with_diagnostic(Diagnostic::new_error(
+                                message,
+                                convert_parser_span(op_span),
+                            ))
+                        })?;
                     eval_stack.push(expr);
                 }
             }
@@ -276,8 +296,8 @@ impl SqlToRel<'_> {
 
     fn extract_pg_overlaps_period(expr: &SQLExpr) -> Result<(&SQLExpr, &SQLExpr)> {
         match expr {
-            SQLExpr::Nested(inner) => Self::extract_pg_overlaps_period(inner.as_ref()),
-            SQLExpr::Tuple(values) => {
+            SQLExpr::Nested(inner, _) => Self::extract_pg_overlaps_period(inner.as_ref()),
+            SQLExpr::Tuple(values, _) => {
                 if values.len() != 2 {
                     return plan_err!(
                         "OVERLAPS requires tuple arguments with exactly two elements"
@@ -451,7 +471,7 @@ impl SqlToRel<'_> {
                 );
             }
         };
-        if matches!(left, SQLExpr::Tuple(_))
+        if matches!(left, SQLExpr::Tuple(..))
             && !matches!(op, Operator::Eq | Operator::NotEq)
         {
             return Err(sqlstate_datafusion_err(
@@ -776,7 +796,9 @@ impl SqlToRel<'_> {
             }
 
             // <expr>["foo"], <expr>[4] or <expr>[4:5]
-            SQLExpr::CompoundFieldAccess { root, access_chain } => self
+            SQLExpr::CompoundFieldAccess {
+                root, access_chain, ..
+            } => self
                 .sql_compound_field_access_to_expr(
                     root.as_ref(),
                     access_chain,
@@ -807,6 +829,7 @@ impl SqlToRel<'_> {
                 expr,
                 data_type,
                 format,
+                ..
             } => self.sql_cast_to_expr(
                 kind,
                 expr.as_ref(),
@@ -820,6 +843,7 @@ impl SqlToRel<'_> {
                 data_type,
                 value,
                 uses_odbc_syntax: _,
+                extent: _,
             }) => {
                 if let Some(expr) = self.context_provider.plan_typed_literal(literal)? {
                     return Ok(expr);
@@ -855,6 +879,7 @@ impl SqlToRel<'_> {
                 expr,
                 negated,
                 predicate: OracleIsPredicate::Dangling,
+                ..
             } => {
                 let mut operand = self.sql_expr_to_logical_expr_internal(
                     expr.as_ref(),
@@ -932,6 +957,7 @@ impl SqlToRel<'_> {
                 format_json,
                 json_mode,
                 scalar_policy,
+                ..
             } => {
                 if *format_json || json_mode.is_some() || scalar_policy.is_some() {
                     return not_impl_err!(
@@ -1034,6 +1060,7 @@ impl SqlToRel<'_> {
                 xml,
                 version,
                 standalone,
+                ..
             } => {
                 let document =
                     self.sql_expr_to_logical_expr(xml.as_ref(), schema, planner_context)?;
@@ -1053,7 +1080,7 @@ impl SqlToRel<'_> {
                 self.xml_function_call("xmlroot", vec![document, version, standalone])
             }
 
-            SQLExpr::XmlPi { name, content } => {
+            SQLExpr::XmlPi { name, content, .. } => {
                 let mut args = vec![lit(name.value.clone())];
                 if let Some(content) = content {
                     args.push(self.sql_expr_to_logical_expr(
@@ -1069,6 +1096,7 @@ impl SqlToRel<'_> {
                 name,
                 attributes,
                 content,
+                ..
             } => {
                 let mut attribute_args = Vec::new();
                 for attribute in attributes.iter().flatten() {
@@ -1096,7 +1124,7 @@ impl SqlToRel<'_> {
                 self.xml_function_call("xmlelement", args)
             }
 
-            SQLExpr::XmlForest { elements } => {
+            SQLExpr::XmlForest { elements, .. } => {
                 let mut args = Vec::with_capacity(elements.len() * 2);
                 for element in elements {
                     args.push(lit(Self::xml_name_of(
@@ -1112,7 +1140,7 @@ impl SqlToRel<'_> {
                 self.xml_function_call("xmlforest", args)
             }
 
-            SQLExpr::IsDocument { expr, negated } => {
+            SQLExpr::IsDocument { expr, negated, .. } => {
                 let value = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
                     schema,
@@ -1180,6 +1208,7 @@ impl SqlToRel<'_> {
                 pattern,
                 escape_char,
                 quantifier,
+                ..
             } => self.sql_like_to_expr(
                 *negated,
                 expr.as_ref(),
@@ -1197,6 +1226,7 @@ impl SqlToRel<'_> {
                 pattern,
                 escape_char,
                 quantifier,
+                ..
             } => self.sql_like_to_expr(
                 *negated,
                 expr.as_ref(),
@@ -1272,6 +1302,7 @@ impl SqlToRel<'_> {
                 substring_for,
                 special,
                 shorthand: true,
+                ..
             } => self.sql_substr_to_expr(
                 expr,
                 substring_from.as_ref(),
@@ -1288,6 +1319,7 @@ impl SqlToRel<'_> {
                 substring_for,
                 special,
                 shorthand: false,
+                ..
             } => self.sql_substring_to_expr(
                 expr,
                 substring_from.as_ref(),
@@ -1308,6 +1340,7 @@ impl SqlToRel<'_> {
                 expr,
                 pattern,
                 escape,
+                ..
             } => {
                 let value = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
@@ -1335,6 +1368,7 @@ impl SqlToRel<'_> {
                 trim_where,
                 trim_what,
                 trim_characters,
+                ..
             } => self.sql_trim_to_expr(
                 expr.as_ref(),
                 trim_where.as_ref(),
@@ -1353,18 +1387,18 @@ impl SqlToRel<'_> {
                 self.sql_function_to_expr(function, schema, planner_context)
             }
 
-            SQLExpr::Rollup(exprs) => {
+            SQLExpr::Rollup(exprs, _) => {
                 self.sql_rollup_to_expr(exprs, schema, planner_context)
             }
-            SQLExpr::Cube(exprs) => self.sql_cube_to_expr(exprs, schema, planner_context),
-            SQLExpr::GroupingSets(exprs) => {
+            SQLExpr::Cube(exprs, _) => self.sql_cube_to_expr(exprs, schema, planner_context),
+            SQLExpr::GroupingSets(exprs, _) => {
                 self.sql_grouping_sets_to_expr(exprs, schema, planner_context)
             }
-            SQLExpr::GroupingSetsElements(elements) => {
+            SQLExpr::GroupingSetsElements(elements, _) => {
                 self.sql_grouping_sets_elements_to_expr(elements, schema, planner_context)
             }
 
-            SQLExpr::Floor { expr, field } => match field {
+            SQLExpr::Floor { expr, field, .. } => match field {
                 CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) => self
                     .sql_fn_name_to_expr(expr.as_ref(), "floor", schema, planner_context),
                 CeilFloorKind::DateTimeField(_) => {
@@ -1374,7 +1408,7 @@ impl SqlToRel<'_> {
                     not_impl_err!("FLOOR with scale is not supported")
                 }
             },
-            SQLExpr::Ceil { expr, field } => match field {
+            SQLExpr::Ceil { expr, field, .. } => match field {
                 CeilFloorKind::DateTimeField(DateTimeField::NoDateTime) => self
                     .sql_fn_name_to_expr(expr.as_ref(), "ceil", schema, planner_context),
                 CeilFloorKind::DateTimeField(_) => {
@@ -1389,6 +1423,7 @@ impl SqlToRel<'_> {
                 overlay_what,
                 overlay_from,
                 overlay_for,
+                ..
             } => self.sql_overlay_to_expr(
                 expr.as_ref(),
                 overlay_what.as_ref(),
@@ -1397,11 +1432,13 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             ),
-            SQLExpr::Nested(e) => {
+            SQLExpr::Nested(e, _) => {
                 self.sql_expr_to_logical_expr(e.as_ref(), schema, planner_context)
             }
 
-            SQLExpr::Exists { subquery, negated } => self.parse_exists_subquery(
+            SQLExpr::Exists {
+                subquery, negated, ..
+            } => self.parse_exists_subquery(
                 subquery.as_ref(),
                 *negated,
                 schema,
@@ -1411,6 +1448,7 @@ impl SqlToRel<'_> {
                 expr,
                 subquery,
                 negated,
+                ..
             } => self.parse_in_subquery(
                 expr.as_ref(),
                 subquery.as_ref(),
@@ -1418,14 +1456,14 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             ),
-            SQLExpr::Subquery(subquery) => {
+            SQLExpr::Subquery(subquery, _) => {
                 self.parse_scalar_subquery(subquery.as_ref(), schema, planner_context)
             }
 
-            SQLExpr::Struct { values, fields } => {
+            SQLExpr::Struct { values, fields, .. } => {
                 self.parse_struct(schema, planner_context, values, fields)
             }
-            SQLExpr::Position { expr, r#in } => self.sql_position_to_expr(
+            SQLExpr::Position { expr, r#in, .. } => self.sql_position_to_expr(
                 expr.as_ref(),
                 r#in.as_ref(),
                 schema,
@@ -1485,7 +1523,7 @@ impl SqlToRel<'_> {
                     },
                 )))
             }
-            SQLExpr::AtLocal { timestamp } => {
+            SQLExpr::AtLocal { timestamp, .. } => {
                 let timestamp = self.sql_expr_to_logical_expr_internal(
                     timestamp.as_ref(),
                     schema,
@@ -1510,11 +1548,12 @@ impl SqlToRel<'_> {
                 // ANY/SOME are equivalent, this field specifies which the user
                 // specified but it doesn't affect the plan so ignore the field
                 is_some: _,
+                ..
             } => {
                 let op = self.parse_sql_binary_op(compare_op)?;
                 // Check if right side is a subquery
                 match right.as_ref() {
-                    SQLExpr::Subquery(subquery) => self.parse_any_subquery(
+                    SQLExpr::Subquery(subquery, _) => self.parse_any_subquery(
                         left.as_ref(),
                         compare_op,
                         subquery.as_ref(),
@@ -1541,11 +1580,12 @@ impl SqlToRel<'_> {
                 left,
                 compare_op,
                 right,
+                ..
             } => {
                 let op = self.parse_sql_binary_op(compare_op)?;
                 // Check if right side is a subquery
                 match right.as_ref() {
-                    SQLExpr::Subquery(subquery) => self.parse_all_subquery(
+                    SQLExpr::Subquery(subquery, _) => self.parse_all_subquery(
                         left.as_ref(),
                         compare_op,
                         subquery.as_ref(),
@@ -1577,6 +1617,7 @@ impl SqlToRel<'_> {
                 compare_op,
                 quantifier,
                 list,
+                ..
             } => self.sql_quantified_list_to_expr(
                 left.as_ref(),
                 compare_op,
@@ -1588,7 +1629,7 @@ impl SqlToRel<'_> {
             // Oracle's hierarchical operators and pseudocolumns belong to the
             // hierarchy of their query level (ORA-01788 in a level without
             // CONNECT BY).
-            SQLExpr::Prior(_)
+            SQLExpr::Prior(..)
             | SQLExpr::ConnectByRoot { .. }
             | SQLExpr::HierarchicalPseudoColumn { .. } => {
                 self.plan_hierarchical_operation(sql, planner_context)
@@ -1610,7 +1651,7 @@ impl SqlToRel<'_> {
             }
             // Oracle's `column(+)`: the column, recorded for the WHERE
             // conjunct that marks it; refused wherever `(+)` is not allowed.
-            SQLExpr::OuterJoin(column) => {
+            SQLExpr::OuterJoin(column, _) => {
                 self.plan_outer_join_marked_column(column, schema, planner_context)
             }
             #[expect(deprecated)]
@@ -1637,8 +1678,8 @@ impl SqlToRel<'_> {
                     options: Box::new(WildcardOptions::default()),
                 })
             }
-            SQLExpr::Tuple(values) => self.parse_tuple(schema, planner_context, values),
-            SQLExpr::JsonAccess { value, path } => {
+            SQLExpr::Tuple(values, _) => self.parse_tuple(schema, planner_context, values),
+            SQLExpr::JsonAccess { value, path, .. } => {
                 self.plan_json_access(value.as_ref(), &path.path, schema, planner_context)
             }
             // A COLLATE clause names the collation an expression derives, which
@@ -1680,21 +1721,21 @@ impl SqlToRel<'_> {
                             })?;
                         let name = match (resolved, collation.0.as_slice()) {
                             (Some(identity), _) => identity,
-                            (None, [part]) => part
+                            (None, [part]) => lit(part
                                 .as_ident()
                                 .map(|ident| ident.value.clone())
-                                .unwrap_or_else(|| collation.to_string()),
-                            (None, _) => collation.to_string(),
+                                .unwrap_or_else(|| collation.to_string())),
+                            (None, _) => lit(collation.to_string()),
                         };
                         Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
                             func,
-                            vec![operand, lit(name)],
+                            vec![operand, name],
                         )))
                     }
                     None => Ok(operand),
                 }
             }
-            SQLExpr::CollationFor(expr) => {
+            SQLExpr::CollationFor(expr, _) => {
                 let operand = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
                     schema,
@@ -1718,6 +1759,7 @@ impl SqlToRel<'_> {
                 expr,
                 form,
                 negated,
+                ..
             } => {
                 let arg = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
@@ -1796,6 +1838,7 @@ impl SqlToRel<'_> {
                         left,
                         op: BinaryOperator::Assignment,
                         right,
+                        ..
                     } = value
                     {
                         // Extract field name from left side
@@ -2245,7 +2288,7 @@ impl SqlToRel<'_> {
     fn array_constructor(expr: &SQLExpr) -> Option<&[SQLExpr]> {
         match expr {
             SQLExpr::Array(array) => Some(array.elem.as_slice()),
-            SQLExpr::Nested(inner) => Self::array_constructor(inner.as_ref()),
+            SQLExpr::Nested(inner, _) => Self::array_constructor(inner.as_ref()),
             _ => None,
         }
     }
@@ -2377,6 +2420,10 @@ impl SqlToRel<'_> {
             None => sql_data_type.clone(),
         };
         let target = self.written_cast_target(&sql_data_type)?;
+        let target = match self.context_provider.get_type_planner() {
+            Some(type_planner) => type_planner.cast_target_field(&expr, schema, target)?,
+            None => target,
+        };
         let mut cast_expr = RawCastExpr {
             cast_kind,
             expr,
@@ -2564,6 +2611,7 @@ impl SqlToRel<'_> {
                 SQLExpr::CompoundFieldAccess {
                     root: SQLBox::new(root.clone()),
                     access_chain: access_chain[..index].to_vec(),
+                    suffix_token: AttachedToken::empty(),
                 }
             };
             if let AccessExpr::Dot(SQLExpr::Function(function)) = &access_chain[index]

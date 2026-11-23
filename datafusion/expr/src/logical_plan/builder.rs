@@ -20,7 +20,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter::once;
 use std::sync::Arc;
 
@@ -2200,12 +2200,20 @@ pub fn validate_unique_names<'a>(
     })
 }
 
+/// Alias metadata marking the name [`project`] gives a projection expression
+/// whose name an earlier expression of the same projection already has: a
+/// name the planner chose so the schema's names stay distinct, not one the
+/// query wrote. Its only value is `"true"`.
+pub const DEDUPLICATED_OUTPUT_NAME_METADATA_KEY: &str = "datafusion.deduplicated_output_name";
+
 /// Auto-alias projection expressions that share the same schema name.
 ///
 /// PostgreSQL allows `SELECT NULL, NULL, NULL` and returns columns all named
 /// `NULL`.  DataFusion's `DFSchema` requires unique field names, so this
 /// function appends `:N` suffixes to duplicates so the schema is valid while
-/// the query still executes.
+/// the query still executes. Each such alias carries
+/// [`DEDUPLICATED_OUTPUT_NAME_METADATA_KEY`], so a reader of the plan tells
+/// it from an alias the query wrote, whatever that alias spells.
 fn deduplicate_expr_names(exprs: &mut [Expr]) {
     let mut seen: HashMap<String, usize> = HashMap::new();
     for expr in exprs.iter_mut() {
@@ -2214,7 +2222,13 @@ fn deduplicate_expr_names(exprs: &mut [Expr]) {
         *count += 1;
         if *count > 1 {
             let alias = format!("{name}:{}", *count - 1);
-            *expr = expr.clone().alias(alias);
+            *expr = expr.clone().alias_with_metadata(
+                alias,
+                Some(FieldMetadata::from(BTreeMap::from([(
+                    DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_string(),
+                    "true".to_string(),
+                )]))),
+            );
         }
     }
 }

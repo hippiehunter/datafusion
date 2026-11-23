@@ -180,7 +180,9 @@ impl SqlToRel<'_> {
 
     /// The set-returning call in a values row, as the scan producing its
     /// rows, with the slot it occupies. A name the provider knows as a scalar
-    /// function is never a set-returning call.
+    /// function is never a set-returning call, and an expression of the
+    /// statement's PL unit (a collection element `v(i)`) is no call at all:
+    /// it is the unit's bind, none of whose parts is planned as SQL.
     fn values_row_set_returning_call(
         &self,
         row: &[SQLExpr],
@@ -191,6 +193,9 @@ impl SqlToRel<'_> {
             let SQLExpr::Function(function) = value else {
                 continue;
             };
+            if self.context_provider.pl_unit_expression(value)?.is_some() {
+                continue;
+            }
             let Some(scan) = self.table_function_scan(function, planner_context)? else {
                 continue;
             };
@@ -456,7 +461,7 @@ pub(crate) fn is_default_identifier(ident: &Ident) -> bool {
 /// the column's other values settle it.
 fn is_quoted_literal(value: &SQLExpr) -> bool {
     match value {
-        SQLExpr::Nested(inner) => is_quoted_literal(inner),
+        SQLExpr::Nested(inner, _) => is_quoted_literal(inner),
         SQLExpr::Value(value) => matches!(
             value.value,
             Value::SingleQuotedString(_)

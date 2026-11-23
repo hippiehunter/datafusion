@@ -130,9 +130,10 @@ impl Unparser<'_> {
                         )
                     })?;
                     let op = self.op_to_sql(op)?;
-                    exprs.push(ast::Expr::Nested(SQLBox::new(
-                        self.binary_op_to_sql(left, right, op),
-                    )));
+                    exprs.push(ast::Expr::Nested(
+                        SQLBox::new(self.binary_op_to_sql(left, right, op)),
+                        AttachedToken::empty(),
+                    ));
                 }
             }
         }
@@ -190,12 +191,15 @@ impl Unparser<'_> {
                 let sql_parser_expr = self.expr_to_sql_inner(expr)?;
                 let sql_low = self.expr_to_sql_inner(low)?;
                 let sql_high = self.expr_to_sql_inner(high)?;
-                Ok(ast::Expr::Nested(SQLBox::new(self.between_op_to_sql(
-                    sql_parser_expr,
-                    *negated,
-                    sql_low,
-                    sql_high,
-                ))))
+                Ok(ast::Expr::Nested(
+                    SQLBox::new(self.between_op_to_sql(
+                        sql_parser_expr,
+                        *negated,
+                        sql_low,
+                        sql_high,
+                    )),
+                    AttachedToken::empty(),
+                ))
             }
             Expr::Column(col) => self.col_to_sql(col),
             Expr::BinaryExpr(_) => self.binary_expr_to_sql_iterative(expr),
@@ -336,6 +340,7 @@ impl Unparser<'_> {
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                     nth_value_order: None,
+                    extent: AttachedToken::empty(),
                 }))
             }
             Expr::SimilarTo(Like {
@@ -350,6 +355,7 @@ impl Unparser<'_> {
                 pattern: SQLBox::new(self.expr_to_sql_inner(pattern)?),
                 escape_char: escape_char.map(|c| SingleQuotedString(c.to_string())),
                 quantifier: None,
+                suffix_token: AttachedToken::empty(),
             }),
             Expr::Like(Like {
                 negated,
@@ -366,6 +372,7 @@ impl Unparser<'_> {
                         escape_char: escape_char
                             .map(|c| SingleQuotedString(c.to_string())),
                         quantifier: None,
+                        suffix_token: AttachedToken::empty(),
                     })
                 } else {
                     Ok(ast::Expr::Like {
@@ -375,6 +382,7 @@ impl Unparser<'_> {
                         escape_char: escape_char
                             .map(|c| SingleQuotedString(c.to_string())),
                         quantifier: None,
+                        suffix_token: AttachedToken::empty(),
                     })
                 }
             }
@@ -423,6 +431,7 @@ impl Unparser<'_> {
                     parameters: ast::FunctionArguments::None,
                     uses_odbc_syntax: false,
                     nth_value_order: None,
+                    extent: AttachedToken::empty(),
                 }))
             }
             Expr::ScalarSubquery(subq) => {
@@ -435,7 +444,7 @@ impl Unparser<'_> {
                         "Subquery must be a Query, but found {sub_statement:?}"
                     );
                 };
-                Ok(ast::Expr::Subquery(sub_query))
+                Ok(ast::Expr::Subquery(sub_query, AttachedToken::empty()))
             }
             Expr::InSubquery(insubq) => {
                 let inexpr = SQLBox::new(self.expr_to_sql_inner(insubq.expr.as_ref())?);
@@ -453,6 +462,7 @@ impl Unparser<'_> {
                     expr: inexpr,
                     subquery: sub_query,
                     negated: insubq.negated,
+                    close_paren_token: AttachedToken::empty(),
                 })
             }
             Expr::Exists(Exists { subquery, negated }) => {
@@ -468,6 +478,7 @@ impl Unparser<'_> {
                 Ok(ast::Expr::Exists {
                     subquery: sub_query,
                     negated: *negated,
+                    extent: AttachedToken::empty(),
                 })
             }
             Expr::IsNull(expr) => Ok(ast::Expr::IsNull {
@@ -540,6 +551,7 @@ impl Unparser<'_> {
                     expr: SQLBox::new(inner_expr),
                     data_type: self.arrow_dtype_to_ast_dtype(field.data_type())?,
                     format: None,
+                    extent: AttachedToken::empty(),
                 })
             }
             // Wildcard addition options are not included in this rendering.
@@ -568,7 +580,7 @@ impl Unparser<'_> {
                         })
                         .collect::<Result<Vec<_>>>()?;
 
-                    Ok(ast::Expr::GroupingSets(expr_ast_sets))
+                    Ok(ast::Expr::GroupingSets(expr_ast_sets, AttachedToken::empty()))
                 }
                 GroupingSet::Cube(cube) => {
                     let expr_ast_sets = cube
@@ -578,7 +590,7 @@ impl Unparser<'_> {
                             Ok(vec![sql])
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Ok(ast::Expr::Cube(expr_ast_sets))
+                    Ok(ast::Expr::Cube(expr_ast_sets, AttachedToken::empty()))
                 }
                 GroupingSet::Rollup(rollup) => {
                     let expr_ast_sets: Vec<Vec<AstExpr>> = rollup
@@ -588,7 +600,7 @@ impl Unparser<'_> {
                             Ok(vec![sql])
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    Ok(ast::Expr::Rollup(expr_ast_sets))
+                    Ok(ast::Expr::Rollup(expr_ast_sets, AttachedToken::empty()))
                 }
             },
             Expr::Placeholder(p) => {
@@ -633,6 +645,7 @@ impl Unparser<'_> {
             compare_op: self.op_to_ast_binary_op(op)?,
             quantifier,
             list,
+            close_paren_token: AttachedToken::empty(),
         })
     }
 
@@ -653,7 +666,7 @@ impl Unparser<'_> {
             QuantifiedSource::Subquery(subquery) => {
                 let sub_statement = self.plan_to_sql(subquery.subquery.as_ref())?;
                 if let ast::Statement::Query(query) = sub_statement {
-                    SQLBox::new(ast::Expr::Subquery(query))
+                    SQLBox::new(ast::Expr::Subquery(query, AttachedToken::empty()))
                 } else {
                     return internal_err!("Expected Query for subquery in AnyExpr");
                 }
@@ -669,6 +682,7 @@ impl Unparser<'_> {
             compare_op,
             right,
             is_some: false,
+            close_paren_token: AttachedToken::empty(),
         })
     }
 
@@ -689,7 +703,7 @@ impl Unparser<'_> {
             QuantifiedSource::Subquery(subquery) => {
                 let sub_statement = self.plan_to_sql(subquery.subquery.as_ref())?;
                 if let ast::Statement::Query(query) = sub_statement {
-                    SQLBox::new(ast::Expr::Subquery(query))
+                    SQLBox::new(ast::Expr::Subquery(query, AttachedToken::empty()))
                 } else {
                     return internal_err!("Expected Query for subquery in AllExpr");
                 }
@@ -704,6 +718,7 @@ impl Unparser<'_> {
             left,
             compare_op,
             right,
+            close_paren_token: AttachedToken::empty(),
         })
     }
 
@@ -760,6 +775,7 @@ impl Unparser<'_> {
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
             nth_value_order: None,
+            extent: AttachedToken::empty(),
         }))
     }
 
@@ -771,6 +787,7 @@ impl Unparser<'_> {
         Ok(ast::Expr::Array(Array {
             elem: args,
             named: false,
+            extent: AttachedToken::empty(),
         }))
     }
 
@@ -781,7 +798,11 @@ impl Unparser<'_> {
             elem.push(self.scalar_to_sql(&value)?);
         }
 
-        Ok(ast::Expr::Array(Array { elem, named: false }))
+        Ok(ast::Expr::Array(Array {
+            elem,
+            named: false,
+            extent: AttachedToken::empty(),
+        }))
     }
 
     fn array_element_to_sql(&self, args: &[Expr]) -> Result<ast::Expr> {
@@ -798,6 +819,7 @@ impl Unparser<'_> {
                 index,
                 delimiter: ast::SubscriptDelimiter::Brackets,
             })],
+            suffix_token: AttachedToken::empty(),
         })
     }
 
@@ -831,6 +853,7 @@ impl Unparser<'_> {
             parameters: ast::FunctionArguments::None,
             uses_odbc_syntax: false,
             nth_value_order: None,
+            extent: AttachedToken::empty(),
         }))
     }
 
@@ -874,6 +897,7 @@ impl Unparser<'_> {
                     access_chain: vec![ast::AccessExpr::Dot(ast::Expr::Identifier(
                         field,
                     ))],
+                    suffix_token: AttachedToken::empty(),
                 })
             }
             _ => {
@@ -893,6 +917,7 @@ impl Unparser<'_> {
         let values_expr = self.expr_to_sql(&args[1])?;
 
         Ok(ast::Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident::new("map")]),
             args: ast::FunctionArguments::List(ast::FunctionArgumentList {
                 duplicate_treatment: None,
@@ -1102,6 +1127,7 @@ impl Unparser<'_> {
             left: SQLBox::new(lhs),
             op,
             right: SQLBox::new(rhs),
+            op_token: AttachedToken::empty(),
         }
     }
 
@@ -1119,7 +1145,7 @@ impl Unparser<'_> {
         right_op: &BinaryOperator,
     ) -> ast::Expr {
         match expr {
-            ast::Expr::Nested(nested) => {
+            ast::Expr::Nested(nested, parentheses) => {
                 let surrounding_precedence = self
                     .sql_op_precedence(left_op)
                     .max(self.sql_op_precedence(right_op));
@@ -1130,11 +1156,14 @@ impl Unparser<'_> {
                     matches!(left_op, BinaryOperator::Minus | BinaryOperator::Divide);
 
                 if inner_precedence == surrounding_precedence && not_associative {
-                    ast::Expr::Nested(SQLBox::new(self.remove_unnecessary_nesting(
-                        SQLBox::into_owned(nested),
-                        LOWEST,
-                        LOWEST,
-                    )))
+                    ast::Expr::Nested(
+                        SQLBox::new(self.remove_unnecessary_nesting(
+                            SQLBox::into_owned(nested),
+                            LOWEST,
+                            LOWEST,
+                        )),
+                        parentheses,
+                    )
                 } else if inner_precedence >= surrounding_precedence {
                     self.remove_unnecessary_nesting(
                         SQLBox::into_owned(nested),
@@ -1142,14 +1171,22 @@ impl Unparser<'_> {
                         right_op,
                     )
                 } else {
-                    ast::Expr::Nested(SQLBox::new(self.remove_unnecessary_nesting(
-                        SQLBox::into_owned(nested),
-                        LOWEST,
-                        LOWEST,
-                    )))
+                    ast::Expr::Nested(
+                        SQLBox::new(self.remove_unnecessary_nesting(
+                            SQLBox::into_owned(nested),
+                            LOWEST,
+                            LOWEST,
+                        )),
+                        parentheses,
+                    )
                 }
             }
-            ast::Expr::BinaryOp { left, op, right } => ast::Expr::BinaryOp {
+            ast::Expr::BinaryOp {
+                left,
+                op,
+                right,
+                op_token,
+            } => ast::Expr::BinaryOp {
                 left: SQLBox::new(self.remove_unnecessary_nesting(
                     SQLBox::into_owned(left),
                     left_op,
@@ -1161,6 +1198,7 @@ impl Unparser<'_> {
                     right_op,
                 )),
                 op,
+                op_token,
             },
             ast::Expr::IsTrue { expr, suffix_token } => ast::Expr::IsTrue {
                 expr: SQLBox::new(self.remove_unnecessary_nesting(
@@ -1232,7 +1270,7 @@ impl Unparser<'_> {
 
     fn inner_precedence(&self, expr: &ast::Expr) -> u8 {
         match expr {
-            ast::Expr::Nested(_) | ast::Expr::Identifier(_) | ast::Expr::Value(_) => 100,
+            ast::Expr::Nested(..) | ast::Expr::Identifier(_) | ast::Expr::Value(_) => 100,
             ast::Expr::BinaryOp { op, .. } => self.sql_op_precedence(op),
             // Closest precedence we currently have to Between is PGLikeMatch
             // (https://www.postgresql.org/docs/7.2/sql-precedence.html)
@@ -1410,6 +1448,7 @@ impl Unparser<'_> {
             expr: SQLBox::new(ast::Expr::value(SingleQuotedString(ts))),
             data_type: self.dialect.timestamp_cast_dtype(&time_unit, &None),
             format: None,
+            extent: AttachedToken::empty(),
         })
     }
 
@@ -1432,6 +1471,7 @@ impl Unparser<'_> {
             expr: SQLBox::new(ast::Expr::value(SingleQuotedString(time))),
             data_type: ast::DataType::Time(None, TimezoneInfo::None),
             format: None,
+            extent: AttachedToken::empty(),
         })
     }
 
@@ -1449,6 +1489,7 @@ impl Unparser<'_> {
                     expr: SQLBox::new(inner_expr),
                     data_type: self.arrow_dtype_to_ast_dtype(data_type)?,
                     format: None,
+                    extent: AttachedToken::empty(),
                 }),
             },
             _ => Ok(ast::Expr::Cast {
@@ -1456,6 +1497,7 @@ impl Unparser<'_> {
                 expr: SQLBox::new(inner_expr),
                 data_type: self.arrow_dtype_to_ast_dtype(data_type)?,
                 format: None,
+                extent: AttachedToken::empty(),
             }),
         }
     }
@@ -1597,6 +1639,7 @@ impl Unparser<'_> {
                     ))),
                     data_type: ast::DataType::Date,
                     format: None,
+                    extent: AttachedToken::empty(),
                 })
             }
             ScalarValue::Date32(None) => Ok(ast::Expr::value(ast::Value::Null)),
@@ -1620,6 +1663,7 @@ impl Unparser<'_> {
                     ))),
                     data_type: self.ast_type_for_date64_in_cast(),
                     format: None,
+                    extent: AttachedToken::empty(),
                 })
             }
             ScalarValue::Date64(None) => Ok(ast::Expr::value(ast::Value::Null)),
@@ -1723,6 +1767,7 @@ impl Unparser<'_> {
         // MONTH only
         if months != 0 && days == 0 && microseconds == 0 {
             let interval = Interval {
+                extent: AttachedToken::empty(),
                 value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                     months.to_string(),
                     false,
@@ -1742,6 +1787,7 @@ impl Unparser<'_> {
         // DAY only
         if microseconds == 0 {
             let interval = Interval {
+                extent: AttachedToken::empty(),
                 value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                     days.to_string(),
                     false,
@@ -1760,6 +1806,7 @@ impl Unparser<'_> {
 
         if microseconds % 1_000_000 != 0 {
             let interval = Interval {
+                extent: AttachedToken::empty(),
                 value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                     microseconds.to_string(),
                     false,
@@ -1776,6 +1823,7 @@ impl Unparser<'_> {
 
         if secs % 60 != 0 {
             let interval = Interval {
+                extent: AttachedToken::empty(),
                 value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                     secs.to_string(),
                     false,
@@ -1792,6 +1840,7 @@ impl Unparser<'_> {
 
         if mins % 60 != 0 {
             let interval = Interval {
+                extent: AttachedToken::empty(),
                 value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                     mins.to_string(),
                     false,
@@ -1808,6 +1857,7 @@ impl Unparser<'_> {
 
         if hours % 24 != 0 {
             let interval = Interval {
+                extent: AttachedToken::empty(),
                 value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                     hours.to_string(),
                     false,
@@ -1823,6 +1873,7 @@ impl Unparser<'_> {
         let days = hours / 24;
 
         let interval = Interval {
+            extent: AttachedToken::empty(),
             value: SQLBox::new(ast::Expr::value(ast::Value::Number(
                 days.to_string(),
                 false,
@@ -1845,6 +1896,7 @@ impl Unparser<'_> {
                     );
                 };
                 let interval = Interval {
+                    extent: AttachedToken::empty(),
                     value: SQLBox::new(ast::Expr::value(SingleQuotedString(
                         result.to_uppercase(),
                     ))),
@@ -1859,6 +1911,7 @@ impl Unparser<'_> {
             IntervalStyle::SQLStandard => match v {
                 ScalarValue::IntervalYearMonth(Some(v)) => {
                     let interval = Interval {
+                        extent: AttachedToken::empty(),
                         value: SQLBox::new(ast::Expr::value(SingleQuotedString(
                             v.to_string(),
                         ))),
@@ -1880,6 +1933,7 @@ impl Unparser<'_> {
 
                     let millis = v.milliseconds % 1_000;
                     let interval = Interval {
+                        extent: AttachedToken::empty(),
                         value: SQLBox::new(ast::Expr::value(SingleQuotedString(
                             format!("{days} {hours}:{mins}:{secs}.{millis:3}"),
                         ))),
@@ -1893,6 +1947,7 @@ impl Unparser<'_> {
                 ScalarValue::IntervalMonthDayNano(Some(v)) => {
                     if v.months >= 0 && v.days == 0 && v.nanoseconds == 0 {
                         let interval = Interval {
+                            extent: AttachedToken::empty(),
                             value: SQLBox::new(ast::Expr::value(SingleQuotedString(
                                 v.months.to_string(),
                             ))),
@@ -1914,6 +1969,7 @@ impl Unparser<'_> {
                         let millis = (v.nanoseconds % 1_000_000_000) / 1_000_000;
 
                         let interval = Interval {
+                            extent: AttachedToken::empty(),
                             value: SQLBox::new(ast::Expr::value(SingleQuotedString(
                                 format!("{days} {hours}:{mins}:{secs}.{millis:03}"),
                             ))),
@@ -1961,6 +2017,7 @@ impl Unparser<'_> {
         let args = self.function_args_to_sql(std::slice::from_ref(&unnest.expr))?;
 
         Ok(ast::Expr::Function(Function {
+            extent: AttachedToken::empty(),
             name: ObjectName::from(vec![Ident {
                 value: "UNNEST".to_string(),
                 quote_style: None,
@@ -2636,7 +2693,7 @@ mod tests {
         }
 
         let ast = expr_to_sql(&expr)?;
-        assert!(matches!(ast, ast::Expr::Nested(_)));
+        assert!(matches!(ast, ast::Expr::Nested(..)));
 
         std::mem::forget(ast);
         std::mem::forget(expr);
@@ -3395,6 +3452,7 @@ mod tests {
                 ))),
                 data_type: ast::DataType::Text,
                 format: None,
+                extent: AttachedToken::empty(),
             }))
         }
     }

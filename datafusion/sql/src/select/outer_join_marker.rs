@@ -399,11 +399,12 @@ pub(super) fn conjuncts<'a>(expr: &'a SQLExpr, conjuncts_of: &mut Vec<&'a SQLExp
             left,
             op: BinaryOperator::And,
             right,
+            ..
         } => {
             conjuncts(left.as_ref(), conjuncts_of);
             conjuncts(right.as_ref(), conjuncts_of);
         }
-        SQLExpr::Nested(inner) => conjuncts(inner.as_ref(), conjuncts_of),
+        SQLExpr::Nested(inner, _) => conjuncts(inner.as_ref(), conjuncts_of),
         _ => conjuncts_of.push(expr),
     }
 }
@@ -411,7 +412,7 @@ pub(super) fn conjuncts<'a>(expr: &'a SQLExpr, conjuncts_of: &mut Vec<&'a SQLExp
 /// Whether `expr` writes `(+)` in its own query level, outside the
 /// subqueries it contains.
 pub(super) fn writes_outer_join_marker(expr: &SQLExpr) -> bool {
-    level_has(expr, |node| matches!(node, SQLExpr::OuterJoin(_)))
+    level_has(expr, |node| matches!(node, SQLExpr::OuterJoin(..)))
 }
 
 /// Whether `expr` has, in its own query level, an OR with an operand that
@@ -420,7 +421,7 @@ fn or_operand_without_mark(expr: &SQLExpr) -> bool {
     level_has(expr, |node| {
         matches!(
             node,
-            SQLExpr::BinaryOp { left, op: BinaryOperator::Or, right }
+            SQLExpr::BinaryOp { left, op: BinaryOperator::Or, right, .. }
                 if !writes_outer_join_marker(left) || !writes_outer_join_marker(right)
         )
     })

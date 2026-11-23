@@ -54,8 +54,8 @@ fn single_row_element<'a>(expr: &'a SQLExpr, row: Option<&[&'a SQLExpr]>) -> &'a
 /// The elements of a syntactic row constructor: `(a, b)` or `ROW(a, b)`.
 fn row_constructor_elements(expr: &SQLExpr) -> Option<Vec<&SQLExpr>> {
     match expr {
-        SQLExpr::Tuple(elements) => Some(elements.iter().collect()),
-        SQLExpr::Nested(inner) => row_constructor_elements(inner),
+        SQLExpr::Tuple(elements, _) => Some(elements.iter().collect()),
+        SQLExpr::Nested(inner, _) => row_constructor_elements(inner),
         SQLExpr::Function(function)
             if function.name.to_string().eq_ignore_ascii_case("row") =>
         {

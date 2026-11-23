@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use super::value::{folded_number_constant, sql_number_literal};
 use crate::planner::{PlannerContext, SqlToRel};
-use crate::utils::convert_parser_span;
+use crate::utils::convert_parser_location;
 use datafusion_common::error::{sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint};
 use datafusion_common::{
     Column, DFSchema, DataFusionError, Diagnostic, Result, ScalarValue, not_impl_err,
@@ -101,7 +101,7 @@ fn postgres_constant(item: &SQLExpr) -> Option<PostgresConstant> {
 }
 
 fn strip_parentheses(mut item: &SQLExpr) -> &SQLExpr {
-    while let SQLExpr::Nested(inner) = item {
+    while let SQLExpr::Nested(inner, _) = item {
         item = inner;
     }
     item
@@ -113,7 +113,7 @@ fn strip_parentheses(mut item: &SQLExpr) -> &SQLExpr {
 /// literal (`2f`, `2d`).
 fn oracle_position_numeral(item: &SQLExpr) -> Option<&str> {
     match item {
-        SQLExpr::Nested(inner)
+        SQLExpr::Nested(inner, _)
         | SQLExpr::UnaryOp {
             op: UnaryOperator::Plus,
             expr: inner,
@@ -161,10 +161,10 @@ fn truncated_numeral(text: &str) -> Option<u64> {
 }
 
 /// The refusal of an item that cannot name the position it writes, located
-/// at the item inside any parentheses: at its outermost sign, or at the
-/// constant when it is unsigned.
+/// where PostgreSQL locates the item: inside any parentheses, at its
+/// outermost sign, or at the constant when it is unsigned.
 fn position_refusal(item: &SQLExpr, sqlstate: &str, message: String) -> DataFusionError {
-    let span = convert_parser_span(strip_parentheses(item).span());
+    let span = convert_parser_location(item.location(), item.span());
     sqlstate_datafusion_err(sqlstate, message.clone())
         .with_diagnostic(Diagnostic::new_error(message, span))
 }
