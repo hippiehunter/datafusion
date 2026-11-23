@@ -849,6 +849,9 @@ fn advanced_10_oracle_fetch_first_percent_is_one_windowed_pass() {
         assert!(text.contains("Filter:"), "{text}");
         assert_eq!(text.contains("__row_limit_rank"), ranked, "{text}");
         assert!(!text.contains("Subquery") && !text.contains("Limit:"), "{text}");
+        // The offset and the share are read in the Filter itself, as Oracle
+        // plans them: no relation beside the window computes them.
+        assert!(!text.contains("EmptyRelation") && !text.contains("Cross Join"), "{text}");
     }
 }
 

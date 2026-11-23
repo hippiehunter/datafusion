@@ -19,7 +19,7 @@ use arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Diagnostic,
-    MissingFromEntryReference, Result, ScalarValue, Span, TableReference,
+    MissingFromEntryReference, Result, ScalarValue, SchemaError, Span, TableReference,
     assert_or_internal_err, exec_datafusion_err, internal_err, not_impl_err,
     plan_datafusion_err, plan_err,
 };
@@ -808,6 +808,28 @@ impl SqlToRel<'_> {
                             schema,
                             planner_context,
                         )?;
+                        // A qualifier that names a FROM item of an enclosing
+                        // level alone (a correlated subquery's outer
+                        // relation, the before and after rows of a
+                        // RETURNING list) names that item, which lacks the
+                        // column: PostgreSQL's `errorMissingColumn` (42703)
+                        // against that level's columns.
+                        if let Some(level) =
+                            enclosing_level_naming(relation, schema, planner_context)
+                        {
+                            let mut column =
+                                Column::new(Some(relation.clone()), column_name.clone());
+                            if let Some(span) = ids_span {
+                                column.spans_mut().add_span(span);
+                            }
+                            return Err(DataFusionError::SchemaError(
+                                Box::new(SchemaError::FieldNotFound {
+                                    field: Box::new(column),
+                                    valid_fields: level.columns(),
+                                }),
+                                Box::new(None),
+                            ));
+                        }
                     }
                     // The column keeps where it is written whether or
                     // not spans are collected: when no FROM item answers
@@ -1224,6 +1246,30 @@ fn range_variables(scope: &DFSchema) -> Vec<TableReference> {
 /// Whether a reference qualified by `relation` names the FROM item whose
 /// range variable is `range_variable`: by its name, and, when the reference
 /// names a schema, as the relation's own name in that schema.
+/// The innermost enclosing query level whose FROM items answer to the
+/// qualifier `relation` when no FROM item of this level (`schema`) does;
+/// `None` when this level answers to it or no level does.
+fn enclosing_level_naming<'a>(
+    relation: &TableReference,
+    schema: &DFSchema,
+    planner_context: &'a PlannerContext,
+) -> Option<&'a DFSchema> {
+    let names = |scope: &DFSchema| {
+        range_variables(scope).iter().any(|range_variable| {
+            reference_names_range_variable(relation, range_variable, planner_context)
+        })
+    };
+    if names(schema) {
+        return None;
+    }
+    planner_context
+        .outer_query_schema_stack()
+        .iter()
+        .rev()
+        .map(Arc::as_ref)
+        .find(|outer| names(outer))
+}
+
 fn reference_names_range_variable(
     relation: &TableReference,
     range_variable: &TableReference,

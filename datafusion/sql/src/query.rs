@@ -484,9 +484,8 @@ impl SqlToRel<'_> {
     /// it ([`RowLimitingBound::TiedRows`]): the rest of a tie group the offset
     /// splits is kept for a count of zero.
     ///
-    /// One pass over `input`: a Window over the sorted rows computes the
-    /// analytic values, a one-row input beside it computes the offset and
-    /// what is kept once per execution, a Filter keeps the rows, and a Sort on
+    /// One pass over `input`, as Oracle plans it: a Window over the sorted
+    /// rows computes the analytic values, a Filter keeps the rows, and a Sort on
     /// the row number restores the order before the projections above the
     /// sort, which drop the analytic columns.
     fn analytic_row_limit(
@@ -499,8 +498,6 @@ impl SqlToRel<'_> {
         const COUNT: &str = "__row_limit_count";
         const ROW_NUMBER: &str = "__row_limit_row_number";
         const RANK: &str = "__row_limit_rank";
-        const OFFSET: &str = "__row_limit_offset";
-        const KEPT: &str = "__row_limit_kept";
 
         let (depth, order_by) = sorted_beneath_projections(&input).unwrap_or((0, Vec::new()));
         let mut projections = Vec::with_capacity(depth);
@@ -579,26 +576,30 @@ impl SqlToRel<'_> {
             ));
         }
 
+        // Oracle refuses an offset or a share whose value can change from
+        // one evaluation to the next (ORA-62550); every other one has one
+        // value per execution, which the filter reads in place.
+        if skip.as_ref().is_some_and(Expr::is_volatile) || kept.is_volatile() {
+            return Err(sqlstate_datafusion_err(
+                "GL550",
+                "Invalid SQL ROW LIMITING expression was specified.",
+            ));
+        }
         let float = |expr: Expr| cast(expr, DataType::Float64);
         let column = |name: &str| Expr::Column(datafusion_common::Column::from_name(name));
-        let bounds = LogicalPlanBuilder::empty(true)
-            .project(vec![
-                skip.map_or_else(|| lit(0_f64), float).alias(OFFSET),
-                float(kept).alias(KEPT),
-            ])?
-            .build()?;
+        let offset = skip.map_or_else(|| lit(0_f64), float);
+        let kept = float(kept);
         let bound = float(column(if with_ties { RANK } else { ROW_NUMBER }));
-        let after_offset = float(column(ROW_NUMBER)).gt(column(OFFSET));
+        let after_offset = float(column(ROW_NUMBER)).gt(offset.clone());
         let within = if percent {
-            ((bound - column(OFFSET) - lit(1_f64)) * lit(100_f64))
-                .lt(float(column(COUNT)) * column(KEPT))
+            ((bound - offset - lit(1_f64)) * lit(100_f64))
+                .lt(float(column(COUNT)) * kept)
         } else {
-            bound.lt_eq(column(OFFSET) + column(KEPT))
+            bound.lt_eq(offset + kept)
         };
 
         let mut plan = LogicalPlanBuilder::from(sorted)
             .window(analytics)?
-            .cross_join(bounds)?
             .filter(after_offset.and(within))?
             .sort(vec![column(ROW_NUMBER).sort(true, false)])?
             .build()?;
