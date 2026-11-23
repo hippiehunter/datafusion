@@ -1146,25 +1146,48 @@ impl SqlToRel<'_> {
                 return Ok(CreateTablePartitionBoundValue::MaxValue);
             }
         }
-        let empty_schema = DFSchema::empty();
-        self.sql_expr_to_logical_expr(value, &empty_schema, planner_context)
+        self.plan_create_table_partition_bound_expr(value, planner_context)
             .map(CreateTablePartitionBoundValue::Expr)
+    }
+
+    fn plan_create_table_partition_bound_expr(
+        &self,
+        value: ast::Expr,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let schema = DFSchema::empty();
+        let bound = self.sql_to_expr(value, &schema, planner_context);
+        self.context_provider
+            .validate_partition_bound_expression(bound, &schema)
     }
 
     fn plan_create_table_partition_of(
         &self,
         parent: Option<ObjectName>,
         bound: Option<ast::PartitionBoundSpec>,
-        planner_context: &mut PlannerContext,
     ) -> Result<Option<CreateTablePartitionOf>> {
         let Some(parent) = parent else {
             return Ok(None);
         };
-        let bound = match bound.ok_or_else(|| {
+        let bound = bound.ok_or_else(|| {
             DataFusionError::Plan(
                 "PARTITION OF is missing its partition bound".to_string(),
             )
-        })? {
+        })?;
+        Ok(Some(CreateTablePartitionOf {
+            parent: self.object_name_to_table_reference(parent)?,
+            bound: self.plan_partition_bound(bound)?,
+        }))
+    }
+
+    /// Bind a CREATE, ATTACH or SPLIT partition bound without a row scope.
+    pub fn plan_partition_bound(
+        &self,
+        bound: ast::PartitionBoundSpec,
+    ) -> Result<CreateTablePartitionBound> {
+        let mut planner_context = PlannerContext::without_parameters()
+            .with_forbidden_subquery_position(Some("partition bound"));
+        Ok(match bound {
             ast::PartitionBoundSpec::Range { from, to } => {
                 CreateTablePartitionBound::Range {
                     lower: from
@@ -1172,7 +1195,7 @@ impl SqlToRel<'_> {
                         .map(|value| {
                             self.plan_create_table_partition_bound_value(
                                 value,
-                                planner_context,
+                                &mut planner_context,
                             )
                         })
                         .collect::<Result<Vec<_>>>()?,
@@ -1181,14 +1204,13 @@ impl SqlToRel<'_> {
                         .map(|value| {
                             self.plan_create_table_partition_bound_value(
                                 value,
-                                planner_context,
+                                &mut planner_context,
                             )
                         })
                         .collect::<Result<Vec<_>>>()?,
                 }
             }
             ast::PartitionBoundSpec::List { values } => {
-                let empty_schema = DFSchema::empty();
                 CreateTablePartitionBound::List {
                     values: values
                         .into_iter()
@@ -1200,10 +1222,9 @@ impl SqlToRel<'_> {
                             values
                                 .into_iter()
                                 .map(|value| {
-                                    self.sql_expr_to_logical_expr(
+                                    self.plan_create_table_partition_bound_expr(
                                         value,
-                                        &empty_schema,
-                                        planner_context,
+                                        &mut planner_context,
                                     )
                                 })
                                 .collect::<Result<Vec<_>>>()
@@ -1215,18 +1236,13 @@ impl SqlToRel<'_> {
                 CreateTablePartitionBound::Hash { modulus, remainder }
             }
             ast::PartitionBoundSpec::Default => CreateTablePartitionBound::Default,
-        };
-        Ok(Some(CreateTablePartitionOf {
-            parent: self.object_name_to_table_reference(parent)?,
-            bound,
-        }))
+        })
     }
 
     fn plan_create_table_partitioning(
         &self,
         partition_by: Option<ast::PartitionByClause>,
         schema: &DFSchema,
-        planner_context: &mut PlannerContext,
     ) -> Result<Option<CreateTablePartitioning>> {
         let Some(partition_by) = partition_by else {
             return Ok(None);
@@ -1245,6 +1261,8 @@ impl SqlToRel<'_> {
             }
         };
         let mut keys = Vec::with_capacity(partition_by.columns.len());
+        let mut key_context = PlannerContext::without_parameters()
+            .with_forbidden_subquery_position(Some("partition key expression"));
         for key in partition_by.columns {
             let (column_name, sql_expr) = match key.column_or_expr {
                 ast::PartitionKeyExpr::Column(identifier) => {
@@ -1259,6 +1277,14 @@ impl SqlToRel<'_> {
                                 schema.has_column_with_unqualified_name(&provider_name)
                             });
                     if !exists {
+                        let error =
+                            datafusion_common::unqualified_field_not_found(&name, schema);
+                        if let Some(refusal) = self
+                            .context_provider
+                            .partition_key_reference_refusal(&error, schema, true)
+                        {
+                            return Err(refusal);
+                        }
                         return Err(sqlstate_datafusion_err(
                             "42703",
                             format!(
@@ -1273,7 +1299,13 @@ impl SqlToRel<'_> {
                 }
                 ast::PartitionKeyExpr::Expr(expr) => (None, expr),
             };
-            let expr = self.sql_to_expr(sql_expr, schema, planner_context)?;
+            let expr = self
+                .sql_to_expr(sql_expr, schema, &mut key_context)
+                .map_err(|error| {
+                    self.context_provider
+                        .partition_key_reference_refusal(&error, schema, false)
+                        .unwrap_or(error)
+                })?;
             let result_type = expr.get_type(schema)?;
             // The key is evaluated against rows of whichever relation it
             // routes, so it keeps no table qualifier of its own.
@@ -1780,7 +1812,12 @@ impl SqlToRel<'_> {
                 let schema = Schema::new_with_metadata(fields, explicit_schema_metadata)
                     .to_dfschema_ref()?;
                 let mut generated_expressions =
-                    self.new_generated_expressions_from_columns(&columns, &schema)?;
+                    self.new_generated_expressions_from_columns(
+                        &columns,
+                        &schema,
+                        &self.object_name_to_table_reference(name.clone())?,
+                        partition_of.iter().chain(inherits.iter().flatten()),
+                    )?;
                 generated_expressions.extend(like_generated_expressions);
                 // A subpartition declaration inherits its columns from the
                 // parent. Plan its typed partition keys against that parent
@@ -1810,13 +1847,9 @@ impl SqlToRel<'_> {
                 let partitioning = self.plan_create_table_partitioning(
                     partition_by,
                     partition_schema.as_ref(),
-                    planner_context,
                 )?;
-                let partition_of = self.plan_create_table_partition_of(
-                    partition_of,
-                    partition_bound,
-                    planner_context,
-                )?;
+                let partition_of =
+                    self.plan_create_table_partition_of(partition_of, partition_bound)?;
                 let inherits = inherits
                     .unwrap_or_default()
                     .into_iter()
@@ -2775,13 +2808,18 @@ impl SqlToRel<'_> {
     /// Bind generated-column expressions while the parser-owned declaration
     /// and the completed table schema are both available. This is the sole
     /// syntax-to-semantic crossing for a newly declared generated column.
-    pub fn new_generated_expressions_from_columns(
+    pub fn new_generated_expressions_from_columns<'a>(
         &self,
         columns: &[ColumnDef],
-        df_schema: &DFSchemaRef,
+        df_schema: &DFSchema,
+        table: &TableReference,
+        parents: impl IntoIterator<Item = &'a ObjectName>,
     ) -> Result<Vec<(String, BoundSqlExpression)>> {
-        let mut planner_context = PlannerContext::without_parameters();
+        let mut planner_context = PlannerContext::without_parameters()
+            .with_forbidden_subquery_position(Some("column generation expression"));
         let mut generated = Vec::new();
+        let mut scope = None;
+        let mut parents = parents.into_iter();
         for column in columns {
             let Some(expression) = column.options.iter().find_map(|option| match &option
                 .option
@@ -2794,15 +2832,36 @@ impl SqlToRel<'_> {
             }) else {
                 continue;
             };
+            let scope = match &mut scope {
+                Some(scope) => scope,
+                slot => {
+                    let mut fields = df_schema.as_arrow().fields().iter().cloned().collect::<Vec<_>>();
+                    for parent in parents.by_ref() {
+                        let parent = self.object_name_to_table_reference(parent.clone())?;
+                        let source = self.context_provider.get_table_source(parent)?;
+                        for field in source.schema().fields() {
+                            if !datafusion_expr::utils::is_system_column(field)
+                                && !fields.iter().any(|present| present.name() == field.name())
+                            {
+                                fields.push(Arc::clone(field));
+                            }
+                        }
+                    }
+                    slot.insert(DFSchema::try_from_qualified_schema(
+                        table.clone(),
+                        &Schema::new_with_metadata(fields, df_schema.as_arrow().metadata().clone()),
+                    )?)
+                }
+            };
             let expression = self
-                .sql_expr_to_logical_expr(expression.clone(), df_schema, &mut planner_context)
+                .sql_to_expr_ref(expression, scope, &mut planner_context)
                 .map_err(|error| {
                     self.context_provider
-                        .generation_reference_refusal(error, df_schema)
+                        .generation_reference_refusal(error, scope)
                 })?;
             generated.push((
                 self.ident_normalizer.normalize(column.name.clone()),
-                BoundSqlExpression::new(expression),
+                BoundSqlExpression::new(unnormalize_col(expression)),
             ));
         }
         Ok(generated)

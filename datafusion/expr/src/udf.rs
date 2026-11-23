@@ -86,6 +86,9 @@ pub enum CoercionContext {
     /// The assignment of a value to a typed column, variable, default or
     /// subscript (`COERCION_ASSIGNMENT`).
     Assignment,
+    /// A representation used only for comparison; it has no SQL cast to
+    /// print even when other implicit coercions are displayed.
+    ComparisonKey,
 }
 
 impl Debug for ScalarUDF {
@@ -202,6 +205,25 @@ impl ScalarUDF {
         self.whole_row_of.as_ref()
     }
 
+    /// Replacing a call's implementation does not change how the binder wrote it.
+    pub fn with_binding_marks_of(mut self: Arc<Self>, source: &Self) -> Arc<Self> {
+        if source
+            .inserted_coercion
+            .is_some_and(|mark| self.inserted_coercion != Some(mark))
+            || source
+                .whole_row_of
+                .as_ref()
+                .is_some_and(|relation| self.whole_row_of.as_ref() != Some(relation))
+        {
+            let function = Arc::make_mut(&mut self);
+            function.inserted_coercion = source.inserted_coercion.or(function.inserted_coercion);
+            if let Some(relation) = &source.whole_row_of {
+                function.whole_row_of = Some(relation.clone());
+            }
+        }
+        self
+    }
+
     /// Whether this function runs routines a user created
     /// ([`ScalarUDFImpl::is_user_routine`]).
     pub fn is_user_routine(&self) -> bool {
@@ -218,7 +240,10 @@ impl ScalarUDF {
     ///
     /// If you implement [`ScalarUDFImpl`] directly you should return aliases directly.
     pub fn with_aliases(self, aliases: impl IntoIterator<Item = &'static str>) -> Self {
-        Self::new_from_impl(AliasedScalarUDFImpl::new(Arc::clone(&self.inner), aliases))
+        Self {
+            inner: Arc::new(AliasedScalarUDFImpl::new(self.inner, aliases)),
+            ..self
+        }
     }
 
     /// Returns a [`Expr`] logical expression to call this UDF with specified

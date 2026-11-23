@@ -37,10 +37,27 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, Result, internal_err};
 
 use crate::Expr;
 use crate::logical_plan::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+
+static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a plan reads its statement's write target, outside a nested write.
+pub fn reads_result_relation(plan: &LogicalPlan) -> Result<bool> {
+    let mut reads = false;
+    plan.apply(|node| match node {
+        LogicalPlan::Dml(_) => Ok(TreeNodeRecursion::Jump),
+        LogicalPlan::TableScan(scan) if scan.result_relation => {
+            reads = true;
+            Ok(TreeNodeRecursion::Stop)
+        }
+        _ => Ok(TreeNodeRecursion::Continue),
+    })?;
+    Ok(reads)
+}
 
 /// A subplan evaluated once for every [`SharedInputRead`] of its identity.
 /// The node's rows are the subplan's.
@@ -61,16 +78,45 @@ impl PartialOrd for SharedInput {
 impl SharedInput {
     pub const NAME: &'static str = "SharedInput";
 
-    /// `input`, under an identity no other shared input of the process
-    /// carries.
+    /// Evaluate `input` under a new identity.
     pub fn new(input: LogicalPlan) -> Self {
-        static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
-        Self::with_identity(NEXT_IDENTITY.fetch_add(1, AtomicOrdering::Relaxed), input)
+        let identity = NEXT_IDENTITY
+            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .unwrap_or_else(|_| panic!("shared input identity space exhausted"));
+        Self { identity, input }
     }
 
-    /// `input` under `identity`, as a decoded plan carries it.
+    /// Restore a producer's persisted identity before rewriting its plan.
+    /// A later rewrite can introduce fresh inputs into the decoded plan, so
+    /// the allocator must not hand out the restored identity.
     pub fn with_identity(identity: usize, input: LogicalPlan) -> Self {
+        NEXT_IDENTITY.fetch_max(identity.saturating_add(1), AtomicOrdering::Relaxed);
         Self { identity, input }
+    }
+
+    /// Replace the input during a rewrite without changing its binding.
+    pub fn with_input(&self, input: LogicalPlan) -> Self {
+        Self {
+            identity: self.identity,
+            input,
+        }
+    }
+
+    /// Make `plan` available at its original site and a second site. An
+    /// existing producer or read already has a binding; reuse it instead of
+    /// introducing another boundary.
+    pub fn reuse(plan: &LogicalPlan) -> (LogicalPlan, LogicalPlan) {
+        if let Some(shared) = Self::of(plan) {
+            return (plan.clone(), shared.read());
+        }
+        if SharedInputRead::of(plan).is_some() {
+            return (plan.clone(), plan.clone());
+        }
+        let shared = Self::new(plan.clone());
+        let read = shared.read();
+        (shared.into_plan(), read)
     }
 
     /// The identity every read of this input carries.
@@ -136,7 +182,7 @@ impl UserDefinedLogicalNodeCore for SharedInput {
         if !expressions.is_empty() || inputs.len() != 1 {
             return internal_err!("a shared input keeps its one subplan");
         }
-        Ok(Self::with_identity(self.identity, inputs.remove(0)))
+        Ok(self.with_input(inputs.remove(0)))
     }
 
     /// Every read takes every column, whatever the node's own parent reads.

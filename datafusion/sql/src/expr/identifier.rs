@@ -17,6 +17,7 @@
 
 use arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion_common::datatype::DataTypeExt;
+use datafusion_common::error::column_not_found;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Diagnostic,
     MissingFromEntryReference, Result, ScalarValue, SchemaError, Span, TableReference,
@@ -128,6 +129,9 @@ impl SqlToRel<'_> {
                     let mut column = Column::new_unqualified(name);
                     if let Some(span) = crate::utils::convert_parser_span(id_span) {
                         column.spans_mut().add_span(span);
+                    }
+                    if planner_context.has_closed_expression_scope() {
+                        return Err(column_not_found(&column, schema));
                     }
                     Ok(Expr::Column(column))
                 }
@@ -842,6 +846,9 @@ impl SqlToRel<'_> {
                     let mut column = Column::new(relation, column_name.clone());
                     if let Some(span) = ids_span {
                         column.spans_mut().add_span(span);
+                    }
+                    if planner_context.has_closed_expression_scope() {
+                        return Err(column_not_found(&column, schema));
                     }
                     Ok(Expr::Column(column))
                 }

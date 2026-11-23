@@ -869,7 +869,29 @@ pub struct Sort {
     /// The ordering operator a `USING` clause named, when it is not the
     /// default btree `<` or `>` of the key's type. `asc` and `nulls_first`
     /// hold the direction its btree strategy gives and the NULLS placement.
-    pub using: Option<String>,
+    pub using: Option<SortOperator>,
+}
+
+/// A non-default ordering operator resolved for `ORDER BY ... USING`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
+pub struct SortOperator {
+    /// The operator as written.
+    pub name: String,
+    /// Catalog identity for an operator whose name may change.
+    pub oid: Option<i32>,
+    /// The comparator needed by execution, independently of how SQL prints it.
+    pub comparison: SortComparison,
+}
+
+/// How to compare two non-NULL values for a `USING` sort.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
+pub enum SortComparison {
+    /// The execution engine's native comparator for the sort key.
+    Native,
+    /// The family's bound pair comparator. Its signed result gives the order.
+    Prepared(Arc<ScalarUDF>),
+    /// The operator is valid for a definition but has no execution comparator.
+    Unavailable,
 }
 
 impl Sort {
@@ -883,15 +905,14 @@ impl Sort {
         }
     }
 
-    /// Create a new Sort expression with the opposite sort direction. The
-    /// operator a `USING` clause named no longer describes the reversed
-    /// order, so the result names none.
+    /// Create a sort with the opposite direction and NULL placement. The
+    /// comparator is unchanged; only its result is interpreted in reverse.
     pub fn reverse(&self) -> Self {
         Self {
             expr: self.expr.clone(),
             asc: !self.asc,
             nulls_first: !self.nulls_first,
-            using: None,
+            using: self.using.clone(),
         }
     }
 
@@ -910,7 +931,7 @@ impl Display for Sort {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.expr)?;
         if let Some(operator) = &self.using {
-            write!(f, " USING {operator}")?;
+            write!(f, " USING {}", operator.name)?;
         } else if self.asc {
             write!(f, " ASC")?;
         } else {

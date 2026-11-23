@@ -9771,6 +9771,7 @@ mod planner_recorded_facts {
         WindowReference,
     };
     use datafusion_expr::logical_plan::{SetOperation, SetOperationKind};
+    use datafusion_expr::expr::SortComparison;
     use datafusion_expr::{
         AggregateUDF, DdlStatement, Distinct, Expr, LogicalPlan, ScalarUDF, SortExpr,
         TableSource, WindowUDF,
@@ -9856,10 +9857,14 @@ mod planner_recorded_facts {
                 "<" | "~<~" => Some(OrderingOperator {
                     ascending: true,
                     default_for_type: operator == "<",
+                    operator_oid: None,
+                    comparison: SortComparison::Native,
                 }),
                 ">" | "~>~" => Some(OrderingOperator {
                     ascending: false,
                     default_for_type: operator == ">",
+                    operator_oid: None,
+                    comparison: SortComparison::Native,
                 }),
                 _ => None,
             })
@@ -10217,7 +10222,11 @@ mod planner_recorded_facts {
         let keys = top_sort(&plan);
         assert_eq!(keys.len(), 1);
         assert_eq!(
-            (keys[0].asc, keys[0].nulls_first, keys[0].using.as_deref()),
+            (
+                keys[0].asc,
+                keys[0].nulls_first,
+                keys[0].using.as_ref().map(|op| op.name.as_str()),
+            ),
             (false, true, Some("~>~"))
         );
 
@@ -10226,7 +10235,11 @@ mod planner_recorded_facts {
         )?;
         let keys = top_sort(&plan);
         assert_eq!(
-            (keys[0].asc, keys[0].nulls_first, keys[0].using.as_deref()),
+            (
+                keys[0].asc,
+                keys[0].nulls_first,
+                keys[0].using.as_ref().map(|op| op.name.as_str()),
+            ),
             (true, false, Some("~<~"))
         );
 
@@ -10234,7 +10247,11 @@ mod planner_recorded_facts {
         let plan = plan_with_host("SELECT age FROM person ORDER BY age USING >")?;
         let keys = top_sort(&plan);
         assert_eq!(
-            (keys[0].asc, keys[0].nulls_first, keys[0].using.as_deref()),
+            (
+                keys[0].asc,
+                keys[0].nulls_first,
+                keys[0].using.as_ref().map(|op| op.name.as_str()),
+            ),
             (false, true, None)
         );
 

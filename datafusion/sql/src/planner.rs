@@ -33,7 +33,7 @@ use arrow::datatypes::*;
 use datafusion_common::TableReference;
 use datafusion_common::config::SqlParserOptions;
 use datafusion_common::datatype::{DataTypeExt, FieldExt};
-use datafusion_common::error::add_possible_columns_to_diag;
+use datafusion_common::error::{add_possible_columns_to_diag, sqlstate_datafusion_err};
 use datafusion_common::{
     Column, DFSchema, DataFusionError, Result, not_impl_err, plan_err,
 };
@@ -310,6 +310,7 @@ pub struct PlannerContext {
     /// Whether `prepare_param_data_types` is the statement's complete
     /// parameter list rather than the types some parameters were given.
     parameter_list_fixed: bool,
+    forbidden_subquery_position: Option<&'static str>,
     /// Map of CTE name to logical plan of the WITH clause.
     /// Use `Arc<LogicalPlan>` to allow cheap cloning
     ctes: HashMap<String, Arc<LogicalPlan>>,
@@ -426,6 +427,7 @@ impl PlannerContext {
         Self {
             prepare_param_data_types: Arc::new(vec![]),
             parameter_list_fixed: false,
+            forbidden_subquery_position: None,
             ctes: HashMap::new(),
             null_extended_whole_rows: HashSet::new(),
             whole_row_sources: HashMap::new(),
@@ -708,6 +710,29 @@ impl PlannerContext {
     /// definition: any placeholder in it names no parameter.
     pub fn without_parameters() -> Self {
         Self::new().with_fixed_parameter_list(Vec::new())
+    }
+
+    /// A position that forbids subqueries refuses the sublink before
+    /// resolving any names or types inside its query.
+    pub fn with_forbidden_subquery_position(mut self, position: Option<&'static str>) -> Self {
+        self.forbidden_subquery_position = position;
+        self
+    }
+
+    pub(crate) fn check_subquery_allowed(&self) -> Result<()> {
+        if let Some(position) = self.forbidden_subquery_position {
+            return Err(sqlstate_datafusion_err(
+                "0A000",
+                format!("cannot use subquery in {position}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restricted definition expressions have no later query clause that
+    /// can resolve a name (such as a SELECT-list alias in ORDER BY).
+    pub(crate) fn has_closed_expression_scope(&self) -> bool {
+        self.forbidden_subquery_position.is_some()
     }
 
     /// Whether the parameter list is the statement's complete one.

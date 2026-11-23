@@ -23,8 +23,7 @@ use datafusion_common::{
     plan_err,
 };
 use datafusion_expr::expr::{
-    AllExpr, AnyExpr, Case, Exists, InSubquery, QuantifiedSource, ROW_IN_SUBLINK,
-    SUBLINK_METADATA_KEY,
+    Case, Exists, InSubquery, QuantifiedSource, ROW_IN_SUBLINK, SUBLINK_METADATA_KEY,
 };
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery, lit};
 use sqlparser::ast::{
@@ -82,6 +81,7 @@ impl SqlToRel<'_> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        planner_context.check_subquery_allowed()?;
         // Push current schema onto stack to enable multi-level correlation
         let prev_stack_len =
             planner_context.push_outer_query_schema(input_schema.clone().into());
@@ -107,6 +107,7 @@ impl SqlToRel<'_> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        planner_context.check_subquery_allowed()?;
         // Push current schema onto stack to enable multi-level correlation
         let prev_stack_len =
             planner_context.push_outer_query_schema(input_schema.clone().into());
@@ -194,6 +195,7 @@ impl SqlToRel<'_> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        planner_context.check_subquery_allowed()?;
         // Push current schema onto stack to enable multi-level correlation
         let prev_stack_len =
             planner_context.push_outer_query_schema(input_schema.clone().into());
@@ -256,6 +258,7 @@ impl SqlToRel<'_> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        planner_context.check_subquery_allowed()?;
         // Push current schema onto stack to enable multi-level correlation
         let prev_stack_len =
             planner_context.push_outer_query_schema(input_schema.clone().into());
@@ -299,17 +302,17 @@ impl SqlToRel<'_> {
 
         let expr = single_row_element(expr, row.as_deref());
         let expr_obj = self.sql_to_expr_ref(expr, input_schema, planner_context)?;
-        let op = self.parse_sql_binary_op(compare_op)?;
-
-        Ok(Expr::AnyExpr(AnyExpr::new(
-            Box::new(expr_obj),
-            op,
+        self.plan_scalar_quantified(
+            compare_op,
+            expr_obj,
             QuantifiedSource::Subquery(Subquery {
                 subquery: Arc::new(sub_plan),
                 outer_ref_columns,
                 spans,
             }),
-        )))
+            false,
+            input_schema,
+        )
     }
 
     /// Parse an ALL subquery expression like `x > ALL(SELECT ...)`
@@ -321,6 +324,7 @@ impl SqlToRel<'_> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        planner_context.check_subquery_allowed()?;
         // Push current schema onto stack to enable multi-level correlation
         let prev_stack_len =
             planner_context.push_outer_query_schema(input_schema.clone().into());
@@ -364,17 +368,17 @@ impl SqlToRel<'_> {
 
         let expr = single_row_element(expr, row.as_deref());
         let expr_obj = self.sql_to_expr_ref(expr, input_schema, planner_context)?;
-        let op = self.parse_sql_binary_op(compare_op)?;
-
-        Ok(Expr::AllExpr(AllExpr::new(
-            Box::new(expr_obj),
-            op,
+        self.plan_scalar_quantified(
+            compare_op,
+            expr_obj,
             QuantifiedSource::Subquery(Subquery {
                 subquery: Arc::new(sub_plan),
                 outer_ref_columns,
                 spans,
             }),
-        )))
+            true,
+            input_schema,
+        )
     }
 
     /// `row op ANY (subquery)` / `row op ALL (subquery)` over a subquery with

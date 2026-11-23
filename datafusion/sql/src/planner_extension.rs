@@ -33,7 +33,9 @@ use datafusion_common::{
     config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
 };
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
-use datafusion_expr::expr::{NullTreatment, Placeholder, WindowReference};
+use datafusion_expr::expr::{
+    NullTreatment, Placeholder, QuantifiedSource, SortComparison, WindowReference,
+};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::expr_schema::is_type_only_cast_target;
 use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
@@ -46,8 +48,8 @@ use datafusion_expr::{
 };
 
 use sqlparser::ast::{
-    Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName, Query as SQLQuery, SetOperator,
-    TableAlias, TableFactor, UnaryOperator, Value,
+    BinaryOperator, Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName,
+    Query as SQLQuery, SetOperator, TableAlias, TableFactor, UnaryOperator, Value,
 };
 
 use crate::planner::{PlannerContext, SqlToRel};
@@ -319,7 +321,7 @@ pub struct CreateTableLikeOptions {
 
 /// What makes an operator an ordering operator for a sort key: the btree
 /// strategy it has in an operator family over the key's type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OrderingOperator {
     /// The operator is its family's less-than (btree strategy 1) rather than
     /// its greater-than (strategy 5), so the sort it names is ascending.
@@ -327,6 +329,10 @@ pub struct OrderingOperator {
     /// The operator is the `<` or `>` of the type's default btree operator
     /// class, which a sort names by ASC or DESC alone.
     pub default_for_type: bool,
+    /// Catalog identity for an operator whose name may change.
+    pub operator_oid: Option<i32>,
+    /// The comparison implementation this sort requires.
+    pub comparison: SortComparison,
 }
 
 /// Provider-resolved input for one `CREATE TABLE ... LIKE` clause.
@@ -577,6 +583,28 @@ pub trait ContextProvider {
         _schema: &DFSchema,
     ) -> DataFusionError {
         error
+    }
+
+    /// Map a failed partition-key column lookup to the embedding database's
+    /// diagnostic. A named key and a reference inside an expression can
+    /// have distinct diagnostics.
+    fn partition_key_reference_refusal(
+        &self,
+        _error: &DataFusionError,
+        _schema: &DFSchema,
+        _named_column: bool,
+    ) -> Option<DataFusionError> {
+        None
+    }
+
+    /// Validate a bound partition value before the embedding engine
+    /// evaluates it. The binding may report an unresolved reference.
+    fn validate_partition_bound_expression(
+        &self,
+        expression: Result<Expr>,
+        _schema: &DFSchema,
+    ) -> Result<Expr> {
+        expression
     }
 
     /// Build the engine-owned predicate for a physical table sample, over the
@@ -902,13 +930,30 @@ pub trait ContextProvider {
             "<" => Some(OrderingOperator {
                 ascending: true,
                 default_for_type: true,
+                operator_oid: None,
+                comparison: SortComparison::Native,
             }),
             ">" => Some(OrderingOperator {
                 ascending: false,
                 default_for_type: true,
+                operator_oid: None,
+                comparison: SortComparison::Native,
             }),
             _ => None,
         })
+    }
+
+    /// Bind an embedding's operator for `left op ANY/ALL (source)` before
+    /// the native operator is chosen. The source is already planned.
+    fn plan_quantified_operator(
+        &self,
+        _operator: &BinaryOperator,
+        left: Expr,
+        source: QuantifiedSource,
+        _all: bool,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<(Expr, QuantifiedSource)>> {
+        Ok(PlannerResult::Original((left, source)))
     }
 
     /// Resolve provider-owned semantic types across the two inputs of a set

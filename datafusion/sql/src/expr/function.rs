@@ -311,7 +311,7 @@ type WithinGroupExtraction = (Vec<SortExpr>, Vec<Expr>, Vec<Option<String>>);
 /// keys are evaluated once at the original Sort input and stay in scope through
 /// the final projection and row limit. Neither row selection nor deduplication
 /// moves across the aggregate.
-fn scalar_subquery_ordering(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<SortExpr>)> {
+pub fn scalar_subquery_ordering(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<SortExpr>)> {
     let mut used_names = std::collections::HashSet::new();
     plan.apply(|node| {
         used_names.extend(
@@ -2152,6 +2152,7 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, FieldRef)> {
+        planner_context.check_subquery_allowed()?;
         // A trivial scalar wrapper has an empty schema and must retain the
         // outer scopes it inherited. A nonempty query adds a scope rather
         // than replacing the previous one, so nested correlation still sees

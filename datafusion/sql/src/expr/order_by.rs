@@ -26,7 +26,7 @@ use datafusion_common::{
     Column, DFSchema, DataFusionError, Diagnostic, Result, ScalarValue, not_impl_err,
     plan_err,
 };
-use datafusion_expr::expr::Sort;
+use datafusion_expr::expr::{Sort, SortOperator};
 use datafusion_expr::{Expr, SortExpr};
 use sqlparser::ast::{
     BinaryOperator, Expr as SQLExpr, OrderByExpr, OrderByOptions, Spanned, UnaryOperator,
@@ -366,7 +366,11 @@ impl SqlToRel<'_> {
                     };
                     (
                         ordering.ascending,
-                        (!ordering.default_for_type).then_some(name),
+                        (!ordering.default_for_type).then_some(SortOperator {
+                            name,
+                            oid: ordering.operator_oid,
+                            comparison: ordering.comparison,
+                        }),
                     )
                 }
             };

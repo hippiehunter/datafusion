@@ -56,6 +56,7 @@ use crate::planner::{
 
 mod binary_op;
 mod function;
+pub use function::scalar_subquery_ordering;
 pub(crate) mod grouping_set;
 mod identifier;
 pub use identifier::missing_from_entry_refusal;
@@ -401,38 +402,47 @@ impl SqlToRel<'_> {
         )))
     }
 
-    /// `left op ANY (array)`: through the registered expression planners'
-    /// `plan_any`, then the quantified comparison over the array's elements.
-    fn plan_any_over_array(
+    /// Bind a scalar comparison over a subquery's rows or an array's elements.
+    fn plan_scalar_quantified(
         &self,
         compare_op: &BinaryOperator,
-        op: Operator,
         left: Expr,
-        right: Expr,
+        source: QuantifiedSource,
+        all: bool,
+        schema: &DFSchema,
     ) -> Result<Expr> {
-        if self.context_provider.plans_definitions_as_written() {
-            return Ok(Expr::AnyExpr(AnyExpr::new(
-                Box::new(left),
-                op,
-                QuantifiedSource::Array(Box::new(right)),
-            )));
-        }
-        let mut any_expr = RawBinaryExpr {
-            op: compare_op.clone(),
-            left,
-            right,
+        let (left, source) = match self
+            .context_provider
+            .plan_quantified_operator(compare_op, left, source, all, schema)?
+        {
+            PlannerResult::Planned(expr) => return Ok(expr),
+            PlannerResult::Original(original) => original,
         };
-        for planner in self.context_provider.get_expr_planners() {
-            match planner.plan_any(any_expr)? {
-                PlannerResult::Planned(expr) => return Ok(expr),
-                PlannerResult::Original(expr) => any_expr = expr,
-            }
-        }
-        Ok(Expr::AnyExpr(AnyExpr::new(
-            Box::new(any_expr.left),
-            op,
-            QuantifiedSource::Array(Box::new(any_expr.right)),
-        )))
+        let op = self.parse_sql_binary_op(compare_op)?;
+        Ok(if all {
+            Expr::AllExpr(AllExpr::new(Box::new(left), op, source))
+        } else {
+            let (left, source) = match source {
+                QuantifiedSource::Array(array)
+                    if !self.context_provider.plans_definitions_as_written() =>
+                {
+                    let mut comparison = RawBinaryExpr {
+                        op: compare_op.clone(),
+                        left,
+                        right: *array,
+                    };
+                    for planner in self.context_provider.get_expr_planners() {
+                        match planner.plan_any(comparison)? {
+                            PlannerResult::Planned(expr) => return Ok(expr),
+                            PlannerResult::Original(original) => comparison = original,
+                        }
+                    }
+                    (comparison.left, QuantifiedSource::Array(Box::new(comparison.right)))
+                }
+                _ => (left, source),
+            };
+            Expr::AnyExpr(AnyExpr::new(Box::new(left), op, source))
+        })
     }
 
     /// Oracle's quantified comparison with an expression list,
@@ -1550,7 +1560,6 @@ impl SqlToRel<'_> {
                 is_some: _,
                 ..
             } => {
-                let op = self.parse_sql_binary_op(compare_op)?;
                 // Check if right side is a subquery
                 match right.as_ref() {
                     SQLExpr::Subquery(subquery, _) => self.parse_any_subquery(
@@ -1572,7 +1581,13 @@ impl SqlToRel<'_> {
                             schema,
                             planner_context,
                         )?;
-                        self.plan_any_over_array(compare_op, op, left_expr, right_expr)
+                        self.plan_scalar_quantified(
+                            compare_op,
+                            left_expr,
+                            QuantifiedSource::Array(Box::new(right_expr)),
+                            false,
+                            schema,
+                        )
                     }
                 }
             }
@@ -1582,7 +1597,6 @@ impl SqlToRel<'_> {
                 right,
                 ..
             } => {
-                let op = self.parse_sql_binary_op(compare_op)?;
                 // Check if right side is a subquery
                 match right.as_ref() {
                     SQLExpr::Subquery(subquery, _) => self.parse_all_subquery(
@@ -1604,11 +1618,13 @@ impl SqlToRel<'_> {
                             schema,
                             planner_context,
                         )?;
-                        Ok(Expr::AllExpr(AllExpr::new(
-                            Box::new(left_expr),
-                            op,
+                        self.plan_scalar_quantified(
+                            compare_op,
+                            left_expr,
                             QuantifiedSource::Array(Box::new(right_expr)),
-                        )))
+                            true,
+                            schema,
+                        )
                     }
                 }
             }
