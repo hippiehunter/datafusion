@@ -3048,7 +3048,7 @@ impl FeatureInfo {
 mod tests {
     use super::*;
     use datafusion_sql::planner::{PlannerResult, RawCaseExpr, RawCastExpr};
-    use sqlparser::ast::{CastKind, DataType as SQLDataType};
+    use sqlparser::ast::CastKind;
 
     #[derive(Debug)]
     struct TestCastExprPlanner;
@@ -3060,10 +3060,7 @@ mod tests {
             _schema: &DFSchema,
         ) -> Result<PlannerResult<RawCastExpr>> {
             if matches!(expr.cast_kind, CastKind::Cast | CastKind::DoubleColon)
-                && matches!(
-                    expr.sql_data_type,
-                    SQLDataType::Int(_) | SQLDataType::Integer(_)
-                )
+                && expr.field.data_type() == &DataType::Int32
             {
                 return Ok(PlannerResult::Planned(Expr::Literal(
                     ScalarValue::Utf8(Some("planned_cast".to_string())),

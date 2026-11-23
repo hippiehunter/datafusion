@@ -325,6 +325,7 @@ pub(crate) fn value_to_string(value: &Value) -> Option<String> {
         Value::EscapedStringLiteral(s) => Some(s.to_string()),
         Value::DoubleQuotedString(_)
         | Value::NationalStringLiteral(_)
+        | Value::NationalAlternativeQuotedString(_)
         | Value::SingleQuotedByteStringLiteral(_)
         | Value::HexStringLiteral(_)
         | Value::Null

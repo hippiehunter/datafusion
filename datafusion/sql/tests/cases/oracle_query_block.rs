@@ -17,9 +17,8 @@
 
 //! Oracle's query-block operators planned as typed plans: the `(+)`
 //! outer-join operator of a WHERE clause becomes the joins it states over
-//! the planned FROM items (astrm FACTS_BATCH2_ORA_ARB F-30, ora/LANE_A/01),
-//! and the counts of a row-limiting clause reach the Limit as the dialect
-//! reads them (F-29).
+//! the planned FROM items, and the counts of a row-limiting clause reach the
+//! Limit as the dialect reads them.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -139,7 +138,7 @@ fn a_marked_join_condition_null_extends_the_marked_item() {
 
 #[test]
 fn marked_constants_join_and_unmarked_conditions_filter() {
-    // F-30 9 and M1a/M1b: a marked constant restricts the rows the join
+    // A marked constant restricts the rows the join
     // matches; an unmarked one filters the joined rows.
     let sql = "SELECT a.j1_id FROM j1 a, j2 b \
                WHERE a.j1_id = b.j2_id(+) AND b.j2_string(+) = 'x' AND a.j1_string = 'y'";
@@ -157,7 +156,7 @@ fn marked_constants_join_and_unmarked_conditions_filter() {
 
 #[test]
 fn marks_that_read_no_other_item_filter_the_cross_join() {
-    // F-30 11 and ora/LANE_A/01 E5, E19: `(+)` joins nothing.
+    // `(+)` joins nothing.
     for sql in [
         "SELECT a.j1_id FROM j1 a, j2 b WHERE b.j2_string(+) = 'x'",
         "SELECT b.j2_id FROM j2 b WHERE b.j2_string(+) = 'x'",
@@ -176,7 +175,7 @@ fn marks_that_read_no_other_item_filter_the_cross_join() {
 
 #[test]
 fn chains_and_items_outer_joined_to_several() {
-    // F-30 13: a chain.
+    // A chain.
     let sql = "SELECT * FROM j1 a, j2 b, j3 c WHERE a.j1_id = b.j2_id(+) AND b.j2_id = c.j3_id(+)";
     assert_eq!(
         joins(&planned(sql)),
@@ -186,7 +185,7 @@ fn chains_and_items_outer_joined_to_several() {
         ],
         "{sql}"
     );
-    // F-30 14: one item outer-joined to two, which an unmarked condition
+    // One item outer-joined to two, which an unmarked condition
     // joins to each other.
     let sql = "SELECT * FROM j1 a, j2 b, j3 c \
                WHERE a.j1_id = b.j2_id AND a.j1_id = c.j3_id(+) AND b.j2_id = c.j3_id(+)";
@@ -198,7 +197,7 @@ fn chains_and_items_outer_joined_to_several() {
     assert!(found[0].1.contains("b.j2_id = c.j3_id"), "{sql}");
     assert_eq!(found[1], (JoinType::Inner, String::new()), "{sql}");
     assert_eq!(filters(&plan), vec!["a.j1_id = b.j2_id".to_string()], "{sql}");
-    // ora/LANE_A/01 E6: one condition reading two preserved items.
+    // One condition reading two preserved items.
     let sql = "SELECT * FROM j1 a, j3 c, j2 b WHERE a.j1_id + c.j3_id = b.j2_id(+)";
     let found = joins(&planned(sql));
     assert_eq!(found[0], (JoinType::Left, "a.j1_id + c.j3_id = b.j2_id".to_string()), "{sql}");
@@ -206,7 +205,6 @@ fn chains_and_items_outer_joined_to_several() {
 
 #[test]
 fn the_columns_keep_the_from_order() {
-    // ora/LANE_A/01 E7, E23.
     let sql = "SELECT * FROM j2 b, j1 a WHERE a.j1_id = b.j2_id(+)";
     assert_eq!(output_names(&planned(sql)), ["j2_id", "j2_string", "j1_id", "j1_string"], "{sql}");
     let sql = "SELECT * FROM j1 a, j2 b, j3 c WHERE a.j1_id = b.j2_id(+) AND a.j1_id = c.j3_id";
@@ -219,7 +217,6 @@ fn the_columns_keep_the_from_order() {
 
 #[test]
 fn every_form_of_a_marked_condition_is_a_join_condition() {
-    // F-30 2, 3, 10, 16, 19; ora/LANE_A/01 E8, E9, E14.
     for sql in [
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) IN (1, 2)",
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) IN (1, a.j1_id * 10)",
@@ -246,7 +243,7 @@ fn every_form_of_a_marked_condition_is_a_join_condition() {
 
 #[test]
 fn every_query_block_plans_its_own_marks() {
-    // F-30 1, 8, 17: set-operation branches, derived tables and subqueries.
+    // Set-operation branches, derived tables and subqueries.
     let sql = "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) \
                UNION ALL SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id(+) = b.j2_id";
     let found = joins(&planned(sql));
@@ -266,7 +263,6 @@ fn every_query_block_plans_its_own_marks() {
 
 #[test]
 fn a_mark_in_having_marks_nothing() {
-    // ora/LANE_A/01 E3.
     let sql = "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) \
                GROUP BY a.j1_id HAVING MAX(b.j2_id(+)) > 0";
     assert_eq!(joins(&planned(sql)).len(), 1, "{sql}");
@@ -275,9 +271,7 @@ fn a_mark_in_having_marks_nothing() {
 #[test]
 fn oracle_refuses_the_marks_it_refuses() {
     for (sql, code) in [
-        // F-30 5
         ("SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id(+) = b.j2_id(+)", "ORA-01468"),
-        // F-30 6; ora/LANE_A/01 E2, E1b
         (
             "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND a.j1_id(+) = b.j2_id",
             "ORA-01416",
@@ -288,7 +282,6 @@ fn oracle_refuses_the_marks_it_refuses() {
             "ORA-01416",
         ),
         ("SELECT a.j1_id FROM j1 a, j2 b WHERE b.j2_id(+) > b.j2_id", "ORA-01416"),
-        // F-30 4, 7
         (
             "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) IN (SELECT j3_id FROM j3)",
             "ORA-01799",
@@ -298,7 +291,6 @@ fn oracle_refuses_the_marks_it_refuses() {
              WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) = (SELECT MAX(j3_id) FROM j3)",
             "ORA-01799",
         ),
-        // F-30 19; ora/LANE_A/01 E18
         ("SELECT a.j1_id FROM j1 a, j2 b WHERE (a.j1_id = b.j2_id(+) OR a.j1_id = 1)", "ORA-25556"),
         (
             "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND (b.j2_id(+) = 10 OR b.j2_id = 20)",
@@ -308,7 +300,6 @@ fn oracle_refuses_the_marks_it_refuses() {
             "SELECT a.j1_id FROM j1 a, j2 b, j3 c WHERE (a.j1_id = b.j2_id(+) OR a.j1_id = c.j3_id(+))",
             "ORA-01719",
         ),
-        // F-30 12
         (
             "SELECT a.j1_id FROM j1 a JOIN j3 c ON a.j1_id = c.j3_id, j2 b WHERE a.j1_id = b.j2_id(+)",
             "ORA-25156",
@@ -318,12 +309,10 @@ fn oracle_refuses_the_marks_it_refuses() {
             "SELECT a.j1_id FROM j1 a CROSS JOIN j3 c, j2 b WHERE a.j1_id = b.j2_id(+)",
             "ORA-25156",
         ),
-        // F-30 17
         (
             "SELECT a.j1_id FROM j1 a WHERE EXISTS (SELECT 1 FROM j2 b WHERE b.j2_id = a.j1_id(+))",
             "ORA-01705",
         ),
-        // F-30 18; ora/LANE_A/01 E4
         ("SELECT b.j2_id(+) FROM j2 b", "ORA-30563"),
         (
             "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) ORDER BY b.j2_id(+)",
@@ -517,7 +506,7 @@ fn each_written_count_is_read_as_the_dialect_reads_it() {
         assert_eq!(read_by(limits[0].skip.as_deref()).as_deref(), skip, "{sql}");
         assert_eq!(read_by(limits[0].fetch.as_deref()).as_deref(), fetch, "{sql}");
     }
-    // F-29 24: WITH TIES without ORDER BY is ROWS ONLY.
+    // WITH TIES without ORDER BY is ROWS ONLY.
     let sql = "SELECT id FROM person FETCH FIRST 2 ROWS WITH TIES";
     let plan = plan_with(sql, &OracleDialect {}, &context)
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -534,7 +523,7 @@ fn each_written_count_is_read_as_the_dialect_reads_it() {
 
 #[test]
 fn oracle_ties_keep_the_rows_ranked_within_the_bound() {
-    // astrm/ora/LANE_A/04 W5, W6: the rest of a tie group the offset splits
+    // The rest of a tie group the offset splits
     // is kept for a count of zero, and a NULL count keeps nothing; both are
     // a RANK bound, not a Limit.
     let context = oracle_counts();
@@ -572,7 +561,6 @@ fn postgresql_keeps_the_written_count_and_refuses_ties_without_order() {
     let limits = limits_of(&plan);
     assert_eq!(read_by(limits[0].fetch.as_deref()), None, "{sql}");
     assert_eq!(read_by(limits[0].skip.as_deref()), None, "{sql}");
-    // FACTS_BATCH2_PG F-29 7.
     let sql = "SELECT id FROM person FETCH FIRST 2 ROWS WITH TIES";
     let error = plan_with(sql, &PostgreSqlDialect {}, &context).expect_err(sql);
     let DataFusionError::External(external) = error.find_root() else {

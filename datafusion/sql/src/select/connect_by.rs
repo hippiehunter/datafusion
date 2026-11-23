@@ -16,8 +16,7 @@
 // under the License.
 
 //! Oracle's hierarchical query block: START WITH / CONNECT BY planned as a
-//! [`ConnectBy`] over the block's rows (astrm FACTS F-02,
-//! FACTS_BATCH2_ORA_ARB F-02 37-46, astrm/ora/LANE_A/08-10).
+//! [`ConnectBy`] over the block's rows.
 //!
 //! The block's FROM clause is planned as for any block, then the WHERE
 //! conjuncts that read two of its relations (joins written in WHERE, `(+)`
@@ -187,9 +186,8 @@ impl SqlToRel<'_> {
     /// What the hierarchical operator or pseudocolumn `sql` plans as in the
     /// clause being planned: a [`HierarchyValue`] variable in the clauses the
     /// hierarchy evaluates, a column of the hierarchy above it. ORA-01788
-    /// in a query level without CONNECT BY (FACTS_BATCH2_ORA_ARB F-02 37),
-    /// and Oracle's error where a clause does not allow it (astrm/ora/LANE_A
-    /// 08 P4-P6, R1, R5, S1-S3, F2; 09 C1).
+    /// in a query level without CONNECT BY,
+    /// and Oracle's error where a clause does not allow it.
     pub(crate) fn plan_hierarchical_operation(
         &self,
         sql: &SQLExpr,
@@ -257,7 +255,7 @@ impl SqlToRel<'_> {
                 HierarchyClause::Output => scope.output(sql),
                 HierarchyClause::StartWith | HierarchyClause::ConnectBy => Err(oradb(ORA_30007)),
                 // Oracle reads a CONNECT_BY_ROOT written as another's operand
-                // as a column of that name (astrm/ora/W0C/01 M7).
+                // as a column of that name.
                 HierarchyClause::RootOperand => {
                     Err(sqlstate_datafusion_err("42703", ORA_00904_ROOT))
                 }
@@ -307,8 +305,7 @@ impl SqlToRel<'_> {
         let scope = hierarchy_mut(planner_context)?;
         let input = Arc::clone(&scope.input);
         let enclosing = std::mem::replace(&mut scope.clause, clause);
-        // ROWNUM is a pseudocolumn these operands do not allow (astrm/ora/
-        // LANE_A/09 C1).
+        // ROWNUM is a pseudocolumn these operands do not allow.
         let counter = self.context_provider.query_block_row_number_field();
         let planned = match counter {
             Some(counter) if self.writes_counter(&counter, operand) => Err(oradb(ORA_00976)),
@@ -350,7 +347,7 @@ impl SqlToRel<'_> {
         // The WHERE conjuncts: those reading a hierarchical operation or
         // ROWNUM read the hierarchy's rows; the others are planned over the
         // block's rows and, when they join two of its relations, filter
-        // them before the hierarchy (astrm/ora/LANE_A/08 W1, W2, W5-W7).
+        // them before the hierarchy.
         let mut written = Vec::new();
         if let Some(selection) = select.selection.as_deref() {
             outer_join_marker::conjuncts(selection, &mut written);
@@ -395,8 +392,7 @@ impl SqlToRel<'_> {
         }));
 
         // START WITH reads ROWNUM as the number among the roots; the CONNECT
-        // BY condition as the number among the hierarchy's counted rows
-        // (astrm/ora/LANE_A/08 N1-N6, 10 Q1-Q5).
+        // BY condition as the number among the hierarchy's counted rows.
         let numbered_by = |condition: &SQLExpr| {
             row_number.as_ref().filter(|counter| {
                 self.writes_counter(counter, condition) && Self::numbers_rows_of(counter, &rows)
@@ -551,8 +547,7 @@ impl SqlToRel<'_> {
     }
 
     /// ORDER SIBLINGS BY: each key an expression of the input row, or the
-    /// select-list item a position or an alias names (FACTS_BATCH2_ORA_ARB
-    /// F-02 43; astrm/ora/LANE_A/08 O1-O8, 09 G4-G7).
+    /// select-list item a position or an alias names.
     fn plan_sibling_keys(
         &self,
         select: &Select,
@@ -649,8 +644,7 @@ impl SqlToRel<'_> {
 
     /// Plans every PRIOR, CONNECT_BY_ROOT and SYS_CONNECT_BY_PATH the
     /// clauses above the hierarchy write, so the hierarchy computes them.
-    /// SYS_CONNECT_BY_PATH is allowed in the select list only
-    /// (astrm/ora/LANE_A/08 S1, 09 G1, G2).
+    /// SYS_CONNECT_BY_PATH is allowed in the select list only.
     fn plan_written_operations(
         &self,
         select: &Select,
@@ -751,8 +745,7 @@ impl SqlToRel<'_> {
     }
 
     /// `SYS_CONNECT_BY_PATH(element, separator)`: the separator must be a
-    /// non-empty character literal (FACTS_BATCH2_ORA_ARB F-02 41,
-    /// astrm/ora/LANE_A/08 S7); the element is planned at a node and read as
+    /// non-empty character literal; the element is planned at a node and read as
     /// text.
     fn plan_path(
         &self,

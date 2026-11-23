@@ -55,6 +55,25 @@ impl SqlToRel<'_> {
         param_data_types: &[FieldRef],
         planner_context: &PlannerContext,
     ) -> Result<Expr> {
+        self.parse_value_at(
+            value,
+            sqlparser::tokenizer::Span::empty(),
+            param_data_types,
+            planner_context,
+        )
+    }
+
+    /// [`Self::parse_value`] for a value the statement's text writes at
+    /// `span`: a placeholder is offered to the PL unit's scope with the span
+    /// of its occurrence, so a unit that binds each occurrence of a repeated
+    /// placeholder separately can tell them apart.
+    pub(crate) fn parse_value_at(
+        &self,
+        value: Value,
+        span: sqlparser::tokenizer::Span,
+        param_data_types: &[FieldRef],
+        planner_context: &PlannerContext,
+    ) -> Result<Expr> {
         if let Some(expression) = self.context_provider.plan_literal_value(&value)? {
             return Ok(expression);
         }
@@ -73,7 +92,7 @@ impl SqlToRel<'_> {
             Value::Null => Ok(Expr::Literal(ScalarValue::Null, None)),
             Value::Boolean(n) => Ok(lit(n)),
             Value::Placeholder(param) => {
-                self.create_placeholder_expr(param, param_data_types, planner_context)
+                self.create_placeholder_expr(param, span, param_data_types, planner_context)
             }
             // PostgreSQL `X'1F'` is the same bit string, written four bits per
             // hexadecimal digit.
@@ -154,16 +173,18 @@ impl SqlToRel<'_> {
     /// Both named (`$foo`) and positional (`$1`, `$2`, ...) placeholder styles are supported.
     /// Anonymous placeholders (`?`) are converted to unique positional placeholders (`$1`, `$2`, etc.)
     ///
-    /// A named placeholder is first a bind variable of the statement's PL
-    /// unit: the unit's scope is offered the placeholder's whole spelling,
-    /// sigil included, as one unquoted name
+    /// A placeholder is first a bind variable of the statement's PL unit:
+    /// the unit's scope is offered the placeholder's whole spelling, sigil
+    /// included, as one unquoted name
     /// ([`ContextProvider::pl_variable`](crate::planner::ContextProvider::pl_variable)),
     /// and a variable the unit declares under it (an OraDB trigger's `:NEW`
-    /// and `:OLD`) plans as its typed bind, whose fields a field access
-    /// reads.
+    /// and `:OLD`, a PL/pgSQL routine's positional parameter `$n`) plans as
+    /// its typed bind, whose fields a field access reads. The scope may
+    /// refuse a position no parameter of the unit has.
     fn create_placeholder_expr(
         &self,
         param: String,
+        span: sqlparser::tokenizer::Span,
         param_data_types: &[FieldRef],
         planner_context: &PlannerContext,
     ) -> Result<Expr> {
@@ -174,6 +195,17 @@ impl SqlToRel<'_> {
         } else {
             param
         };
+
+        // A placeholder of a statement of a PL unit is first a variable of
+        // the unit, positional ones included: PL/pgSQL resolves `$n` as the
+        // routine parameter of that name, which need not be the statement's
+        // `n`th parameter.
+        if let Some(variable) = self
+            .context_provider
+            .pl_variable(&[sqlparser::ast::Ident::with_span(span, param.as_str())])?
+        {
+            return Ok(variable.value);
+        }
 
         // Try to parse the placeholder as a number. If the placeholder does not have a valid
         // positional value, assume we have a named placeholder.
@@ -196,12 +228,6 @@ impl SqlToRel<'_> {
             }
             Ok(index) => index - 1,
             Err(_) => {
-                if let Some(variable) = self
-                    .context_provider
-                    .pl_variable(&[sqlparser::ast::Ident::new(param.as_str())])?
-                {
-                    return Ok(variable.value);
-                }
                 return if param_data_types.is_empty() {
                     Ok(Expr::Placeholder(Placeholder::new_with_field(param, None)))
                 } else {

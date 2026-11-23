@@ -35,8 +35,7 @@
 //! may be outer-joined to several (`c` preserved by `a` and `b`). The joined
 //! rows keep the columns in FROM order whatever order the joins take.
 //!
-//! Oracle's restrictions, as Oracle Database 23ai raises them
-//! (astrm FACTS_BATCH2_ORA_ARB F-30, astrm/ora/LANE_A/01):
+//! Oracle's restrictions, as Oracle Database 23ai raises them:
 //! - a conjunct marking columns of two FROM items: ORA-01468, or ORA-01719
 //!   when the marks are in operands of an OR;
 //! - an OR operand without a mark in a conjunct that has one: ORA-25556; an

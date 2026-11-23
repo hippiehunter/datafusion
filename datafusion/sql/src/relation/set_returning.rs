@@ -707,7 +707,7 @@ impl SqlToRel<'_> {
             self.sql_expr_to_logical_expr(clause.row_expression, &local, planner_context)?;
         let mut namespaces = Vec::with_capacity(clause.namespaces.len());
         for namespace in clause.namespaces {
-            // PostgreSQL refuses a default namespace (FACTS_BATCH2_PG F-23 3).
+            // PostgreSQL refuses a default namespace.
             let Some(name) = &namespace.name else {
                 return Err(sqlstate_datafusion_err(
                     "0A000",
@@ -783,7 +783,7 @@ impl SqlToRel<'_> {
                         &raw_schema,
                     )?;
                     // The DEFAULT stands for an empty path result only: an
-                    // empty element is a value (01_pg P12).
+                    // empty element is a value.
                     let value = match &default {
                         None => converted,
                         Some(default) => Expr::Case(Case::new(
@@ -835,7 +835,7 @@ pub(super) struct XmlTableClause<'a> {
 }
 
 /// The name of an XMLTABLE item that has no alias: PostgreSQL names its
-/// range-table entry `xmltable` (astrm/ora/LANE_R/F23 01_pg P20).
+/// range-table entry `xmltable`.
 const XML_TABLE_RELATION: &str = "xmltable";
 
 /// Run `plan` with the FROM items written before the one being planned on

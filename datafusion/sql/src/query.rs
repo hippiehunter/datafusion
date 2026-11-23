@@ -184,8 +184,7 @@ impl SqlToRel<'_> {
     /// Refuse an ORDER BY item of a set operation that is neither a
     /// select-list position nor a name: the operation's rows have only its
     /// output columns, so an expression over them is Oracle's ORA-01785
-    /// (astrm/ora/LANE_B/01 R34-R36) and PostgreSQL's 0A000
-    /// (FACTS_BATCH2_PG F-05 6).
+    /// and PostgreSQL's 0A000.
     fn check_set_operation_order_by(&self, items: &[OrderByExpr], width: usize) -> Result<()> {
         let positions = self.select_list_positions(items, PositionClause::OrderBy, width)?;
         for (item, position) in items.iter().zip(positions) {
@@ -483,7 +482,7 @@ impl SqlToRel<'_> {
     /// exactly when `(n - o - 1) * 100 < p * COUNT(*)`. For
     /// `FETCH FIRST c ROWS WITH TIES` it is the count `c` as the dialect reads
     /// it ([`RowLimitingBound::TiedRows`]): the rest of a tie group the offset
-    /// splits is kept for a count of zero (astrm/ora/LANE_A/04).
+    /// splits is kept for a count of zero.
     ///
     /// One pass over `input`: a Window over the sorted rows computes the
     /// analytic values, a one-row input beside it computes the offset and
@@ -731,8 +730,7 @@ pub(crate) fn to_order_by_exprs_with_select<'a>(
         }
         OrderByKind::Expressions(order_by_exprs) => Ok(Cow::Borrowed(order_by_exprs)),
         // A hierarchical query block orders its siblings itself; every
-        // other ORDER SIBLINGS BY is Oracle's error (astrm
-        // FACTS_BATCH2_ORA_ARB F-02 38).
+        // other ORDER SIBLINGS BY is Oracle's error.
         OrderByKind::Siblings(_) => Err(sqlstate_datafusion_err(
             "42601",
             "ORA-30929: ORDER SIBLINGS BY clause not allowed here",

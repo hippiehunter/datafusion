@@ -45,7 +45,8 @@ use sqlparser::ast::{
     CteAsMaterialized, CycleClause, DataType as SQLDataType, Expr as SQLExpr, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     ObjectName, Query, SearchClause, SearchOrder, Select, SelectItem, SetExpr,
-    SetOperator, Statement, TableFactor, TableWithJoins, Value, Visitor, With,
+    SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins, Value, Visitor,
+    With,
 };
 
 /// A WITH item's plan. Planned as written, an item with a SEARCH or CYCLE
@@ -229,6 +230,11 @@ impl SqlToRel<'_> {
             return not_impl_err!("Oracle PL/SQL declarations in WITH are not supported");
         }
         let is_recursive = with.recursive;
+        // Without the keyword, a dialect whose items recurse by reading
+        // themselves keeps the plain list's top-to-bottom scope and makes
+        // each item that reads its own name recursive on its own.
+        let recursion_by_reference =
+            !is_recursive && self.context_provider.with_items_recurse_by_self_reference();
         let cte_names: Vec<String> = with
             .cte_tables
             .iter()
@@ -263,6 +269,14 @@ impl SqlToRel<'_> {
         for idx in order {
             let cte = &with.cte_tables[idx];
             let cte_name = cte_names[idx].clone();
+            let reads_itself = recursion_by_reference
+                && self_referencing_item(
+                    cte,
+                    idx,
+                    &cte_name,
+                    &cte_names,
+                    &self.ident_normalizer,
+                )?;
 
             if let Some(statement) = written_statement(&cte.query) {
                 if is_recursive
@@ -298,7 +312,7 @@ impl SqlToRel<'_> {
                 continue;
             }
 
-            let planned = if is_recursive {
+            let planned = if is_recursive || reads_itself {
                 self.recursive_cte_ref(&cte_name, cte, planner_context)?
             } else {
                 let plan =
@@ -1554,6 +1568,16 @@ fn references_item(
     cte_names: &[String],
     normalizer: &IdentNormalizer,
 ) -> bool {
+    referenced_items(cte, cte_names, normalizer).contains(&idx)
+}
+
+/// The positions in its WITH list of the items `cte`'s query names by bare
+/// name, outside the scope of a WITH nested in it that declares the name.
+fn referenced_items(
+    cte: &Cte,
+    cte_names: &[String],
+    normalizer: &IdentNormalizer,
+) -> HashSet<usize> {
     let mut referenced = WithListReferences {
         names: cte_names,
         normalizer,
@@ -1561,7 +1585,66 @@ fn references_item(
         referenced: HashSet::new(),
     };
     let _ = cte.query.walk(&mut referenced);
-    referenced.referenced.contains(&idx)
+    referenced.referenced
+}
+
+/// Whether the item `cte`, at `idx` of a WITH list written without
+/// `RECURSIVE` and named `cte_name`, is recursive in a dialect whose items
+/// recurse by reading themselves, as Oracle's recursive subquery factoring
+/// does. Oracle 23ai resolves the list's names top to bottom: an item that
+/// names an item declared after it is ORA-32031, even when a table of that
+/// name exists. An item that names itself is recursive, a table of its name
+/// notwithstanding; it declares its column names (ORA-32039) and is the
+/// UNION ALL (ORA-32040) of exactly two branches (ORA-32041).
+fn self_referencing_item(
+    cte: &Cte,
+    idx: usize,
+    cte_name: &str,
+    cte_names: &[String],
+    normalizer: &IdentNormalizer,
+) -> Result<bool> {
+    let referenced = referenced_items(cte, cte_names, normalizer);
+    if referenced.iter().any(|&other| other > idx) {
+        return Err(sqlstate_datafusion_err(
+            "42000",
+            "ORA-32031: illegal reference of a query name in WITH clause",
+        ));
+    }
+    if !referenced.contains(&idx) {
+        return Ok(false);
+    }
+    if cte.alias.columns.is_empty() {
+        return Err(sqlstate_datafusion_err(
+            "42000",
+            format!(
+                "ORA-32039: missing column alias list in recursive WITH clause element {cte_name}"
+            ),
+        ));
+    }
+    match cte.query.body.as_ref() {
+        SetExpr::SetOperation {
+            op: SetOperator::Union,
+            set_quantifier: SetQuantifier::All,
+            left,
+            ..
+        } => {
+            if is_set_operation(left.as_ref()) {
+                return Err(sqlstate_datafusion_err(
+                    "42000",
+                    format!(
+                        "ORA-32041: UNION ALL operation in recursive WITH clause element {cte_name} must have only two branches."
+                    ),
+                ));
+            }
+            Ok(true)
+        }
+        _ => Err(sqlstate_datafusion_err(
+            "42000",
+            format!(
+                "ORA-32040: missing UNION ALL in recursive WITH clause element {cte_name}"
+            ),
+        )),
+    }
 }
 
 /// Collects which items of a WITH list a query references by their bare

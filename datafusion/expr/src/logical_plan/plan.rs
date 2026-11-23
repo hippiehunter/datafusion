@@ -2300,7 +2300,7 @@ impl LogicalPlan {
         self.apply_with_subqueries(|plan| {
             plan.apply_expressions(|expr| {
                 expr.apply(|expr| {
-                    if let Expr::Placeholder(Placeholder { id, field }) = expr {
+                    if let Expr::Placeholder(Placeholder { id, field, .. }) = expr {
                         let prev = param_types.get(id);
                         match (prev, field) {
                             (Some(Some(prev)), Some(field)) => {
@@ -2324,6 +2324,32 @@ impl LogicalPlan {
             })
         })
         .map(|_| param_types)
+    }
+
+    /// This plan with every placeholder's bound value
+    /// ([`Placeholder::bound`]) removed, in every node and every subquery.
+    ///
+    /// A plan built while its placeholders carried values may be kept and
+    /// executed with other values only once it holds none of them: a kept
+    /// plan that still held the values would keep them alive and could hand
+    /// a later reader a value of an execution that is over. The bound value
+    /// is not part of a placeholder's identity, so the result equals `self`.
+    pub fn unbind_placeholders(self) -> Result<LogicalPlan> {
+        self.transform_up_with_subqueries(|plan| {
+            plan.map_expressions(|expr| {
+                expr.transform_up(|expr| match expr {
+                    Expr::Placeholder(Placeholder {
+                        id,
+                        field,
+                        bound: Some(_),
+                    }) => Ok(Transformed::yes(Expr::Placeholder(
+                        Placeholder::new_with_field(id, field),
+                    ))),
+                    expr => Ok(Transformed::no(expr)),
+                })
+            })
+        })
+        .map(|transformed| transformed.data)
     }
 
     // ------------
@@ -5473,6 +5499,7 @@ mod tests {
     use crate::builder::LogicalTableSource;
     use crate::expr::{AllExpr, AnyExpr, QuantifiedSource};
     use crate::logical_plan::table_scan;
+    use crate::planning_values::{BoundValue, PlanningValues};
     use crate::select_expr::SelectExpr;
     use crate::test::function_stub::{count, count_udaf};
     use crate::{
@@ -7128,6 +7155,72 @@ mod tests {
             vec![lit(2_i64)],
         ];
         assert!(!values_rows_are_payload(&two_rows));
+        Ok(())
+    }
+
+    /// The placeholders of `plan` that carry a bound value, in every node and
+    /// every subquery.
+    fn bound_placeholder_count(plan: &LogicalPlan) -> Result<usize> {
+        let mut count = 0;
+        plan.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                expr.apply(|expr| {
+                    if let Expr::Placeholder(Placeholder { bound: Some(_), .. }) = expr {
+                        count += 1;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        Ok(count)
+    }
+
+    #[test]
+    fn unbind_placeholders_strips_every_bound_value() -> Result<()> {
+        let values = Arc::new(PlanningValues::new(Arc::from(vec![
+            ScalarValue::Int32(Some(7)),
+            ScalarValue::Utf8(Some("CO".to_string())),
+            ScalarValue::Int64(Some(10)),
+            ScalarValue::Int32(Some(100)),
+        ])));
+        let bound = |ordinal: u32| -> Result<Expr> {
+            let data_type = values.values_unrecorded()[ordinal as usize].data_type();
+            Ok(Expr::Placeholder(Placeholder::new_bound(
+                format!("${}", ordinal + 1),
+                Some(Arc::new(Field::new("", data_type, true))),
+                BoundValue::new(Arc::clone(&values), ordinal)?,
+            )))
+        };
+        let innermost = table_scan(Some("employee_csv"), &employee_schema(), None)?
+            .filter(col("salary").gt(bound(3)?))?
+            .project(vec![col("id")])?
+            .build()?;
+        let inner = table_scan(Some("employee_csv"), &employee_schema(), None)?
+            .filter(
+                col("state")
+                    .eq(bound(1)?)
+                    .and(in_subquery(col("id"), Arc::new(innermost))),
+            )?
+            .project(vec![col("salary")])?
+            .build()?;
+        let plan = table_scan(Some("employee_csv"), &employee_schema(), None)?
+            .filter(col("id").eq(bound(0)?).and(exists(Arc::new(inner))))?
+            .limit_by_expr(None, Some(bound(2)?))?
+            .build()?;
+        assert_eq!(bound_placeholder_count(&plan)?, 4);
+
+        let unbound = plan.clone().unbind_placeholders()?;
+        assert_eq!(bound_placeholder_count(&unbound)?, 0);
+        assert_eq!(unbound, plan, "a bound value is not part of the plan");
+        assert_eq!(
+            unbound.get_parameter_names()?,
+            HashSet::from(["$1", "$2", "$3", "$4"].map(String::from))
+        );
+        // Building, comparing and unbinding the plan read no value.
+        assert!(values.reads().is_empty());
+        // The kept plan no longer holds the values; only the original does.
+        drop(plan);
+        assert_eq!(Arc::strong_count(&values), 1);
         Ok(())
     }
 }

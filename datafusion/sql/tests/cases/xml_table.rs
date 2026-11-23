@@ -298,7 +298,6 @@ fn xmltable_refusals() {
 
 #[test]
 fn right_and_full_joins_may_not_read_the_left_item() {
-    // astrm/ora/LANE_R/F39 M12 and F23 01_pg P19.
     let provider = provider();
     for sql in [
         "SELECT x FROM unnest_table AS arr RIGHT JOIN LATERAL unnest(arr.array_col) AS x ON true",

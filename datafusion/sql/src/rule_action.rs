@@ -104,6 +104,19 @@ impl RuleRows {
         }
     }
 
+    /// A rule's rows as its stored definition reads them: a leaf of `schema`,
+    /// the columns of the rule's relation under `new` and `old`, standing for
+    /// the rows of whichever statement fires the rule. The definition is
+    /// planned over it to be printed ([`SqlToRel::plan_rule_as_written`]),
+    /// never to run.
+    pub fn stand_in_of(schema: DFSchemaRef) -> RuleRows {
+        RuleRows {
+            plan: LogicalPlan::Extension(Extension {
+                node: Arc::new(RuleRowsStandIn { schema }),
+            }),
+        }
+    }
+
     /// These rows with `read` applied to their plan: how a host that runs a
     /// rule's actions as statements of the rule's owner gives the relations
     /// of the statement that fired the rule the identity of that statement's

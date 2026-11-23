@@ -912,39 +912,151 @@ impl<'a> SqlToRel<'a> {
         }
     }
 
+    /// The row type `columns` declare. A column declared without a type,
+    /// whose generation expression determines it (Oracle's virtual column
+    /// `c AS (expr)`), takes the field
+    /// [`ContextProvider::generation_expression_field`] gives that
+    /// expression bound over the columns that declare their types.
     pub fn build_schema(&self, columns: &[SQLColumnDef]) -> Result<Schema> {
         let mut fields = Vec::with_capacity(columns.len());
-
-        for column in columns {
-            let data_type = self.convert_data_type_to_field(&column.data_type)?;
-            let not_nullable = column
-                .options
-                .iter()
-                .any(|x| {
-                    matches!(
-                        x.option,
-                        ColumnOption::NotNull | ColumnOption::NotNullNoInherit
-                    )
-                })
-                || !data_type.is_nullable();
-            let mut field = data_type
-                .as_ref()
-                .clone()
-                .with_name(self.ident_normalizer.normalize(column.name.clone()))
-                .with_nullable(!not_nullable);
-
-            let identity_meta =
-                extract_identity_metadata(&column.options, &column.data_type);
-            if !identity_meta.is_empty() {
-                let mut metadata = field.metadata().clone();
-                metadata.extend(identity_meta);
-                field = field.with_metadata(metadata);
+        let mut derived = Vec::new();
+        for (position, column) in columns.iter().enumerate() {
+            if column.data_type.is_derived_from_generation_expression() {
+                derived.push(position);
+                continue;
             }
-
-            fields.push(field);
+            let data_type = self.convert_data_type_to_field(&column.data_type)?;
+            let type_not_null = !data_type.is_nullable();
+            fields.push((position, self.column_field(column, &data_type, type_not_null)));
         }
+        if !derived.is_empty() {
+            let declared = fields
+                .iter()
+                .map(|(_, field)| field.clone())
+                .collect::<Vec<_>>();
+            let scope = DFSchema::try_from(Schema::new(declared.clone()))?;
+            for position in derived {
+                let column = &columns[position];
+                let expression =
+                    self.bind_type_determining_expression(column, columns, &declared)?;
+                let data_type = self
+                    .context_provider
+                    .generation_expression_field(&expression, &scope)?;
+                // What the expression computes may be null or not; the
+                // column is NOT NULL only where its options declare it.
+                fields.push((position, self.column_field(column, &data_type, false)));
+            }
+            fields.sort_by_key(|(position, _)| *position);
+        }
+        Ok(Schema::new(
+            fields.into_iter().map(|(_, field)| field).collect::<Vec<_>>(),
+        ))
+    }
 
-        Ok(Schema::new(fields))
+    /// `column`'s field of type `data_type`: named as the column, NOT NULL
+    /// when the column or its type (`type_not_null`) declares it, with the
+    /// identity the column declares.
+    fn column_field(
+        &self,
+        column: &SQLColumnDef,
+        data_type: &FieldRef,
+        type_not_null: bool,
+    ) -> Field {
+        let not_nullable = type_not_null
+            || column.options.iter().any(|x| {
+                matches!(
+                    x.option,
+                    ColumnOption::NotNull | ColumnOption::NotNullNoInherit
+                )
+            });
+        let mut field = data_type
+            .as_ref()
+            .clone()
+            .with_name(self.ident_normalizer.normalize(column.name.clone()))
+            .with_nullable(!not_nullable);
+        let identity_meta = extract_identity_metadata(&column.options, &column.data_type);
+        if !identity_meta.is_empty() {
+            let mut metadata = field.metadata().clone();
+            metadata.extend(identity_meta);
+            field = field.with_metadata(metadata);
+        }
+        field
+    }
+
+    /// The generation expression of `column`, one of `columns` that declares
+    /// no type, bound over the fields of the columns that declare theirs
+    /// (`declared`). A generation expression cannot read a generated
+    /// column, so an expression that fails to bind because it reads a column
+    /// whose type is itself still to be derived -- another such column or
+    /// itself -- is refused as reading a generated column, not as reading a
+    /// missing one.
+    fn bind_type_determining_expression(
+        &self,
+        column: &SQLColumnDef,
+        columns: &[SQLColumnDef],
+        declared: &[Field],
+    ) -> Result<Expr> {
+        let Some(expression) = column.options.iter().find_map(|option| match &option
+            .option
+        {
+            ColumnOption::Generated {
+                generation_expr: Some(expression),
+                ..
+            } => Some(expression),
+            _ => None,
+        }) else {
+            return internal_err!(
+                "column \"{}\" declares neither a type nor a generation expression",
+                column.name.value
+            );
+        };
+        let error = match self.sql_expr_to_logical_expr(
+            expression,
+            &DFSchema::try_from(Schema::new(declared.to_vec()))?,
+            &mut PlannerContext::without_parameters(),
+        ) {
+            Ok(bound) => return Ok(bound),
+            Err(error) => error,
+        };
+        // The undetermined columns in scope, of no type, show whether the
+        // expression reads one of them.
+        let undetermined = columns
+            .iter()
+            .filter(|column| column.data_type.is_derived_from_generation_expression())
+            .map(|column| self.ident_normalizer.normalize(column.name.clone()))
+            .collect::<Vec<_>>();
+        let mut scope = declared.to_vec();
+        scope.extend(
+            undetermined
+                .iter()
+                .map(|name| Field::new(name, DataType::Null, true)),
+        );
+        let Ok(read) = DFSchema::try_from(Schema::new(scope)).and_then(|scope| {
+            self.sql_expr_to_logical_expr(
+                expression,
+                &scope,
+                &mut PlannerContext::without_parameters(),
+            )
+        }) else {
+            return Err(error);
+        };
+        match read
+            .column_refs()
+            .into_iter()
+            .find(|reference| undetermined.contains(&reference.name))
+        {
+            Some(reference) => {
+                Err(datafusion_common::error::sqlstate_datafusion_err_with_detail(
+                    "42P17",
+                    format!(
+                        "cannot use generated column \"{}\" in column generation expression",
+                        reference.name
+                    ),
+                    "A generated column cannot reference another generated column.",
+                ))
+            }
+            None => Err(error),
+        }
     }
 
     /// The DEFAULT each of `columns`, a column's name and its options,
@@ -1618,14 +1730,30 @@ impl<'a> SqlToRel<'a> {
         }
     }
 
+    /// The relation `object_name` names, its schema as the catalog resolves
+    /// a schema alias ([`ContextProvider::resolve_schema_alias`]).
     pub(crate) fn object_name_to_table_reference(
         &self,
         object_name: ObjectName,
     ) -> Result<TableReference> {
-        object_name_to_table_reference(
+        let reference = object_name_to_table_reference(
             object_name,
             self.options.enable_ident_normalization,
-        )
+        )?;
+        let Some(schema) = reference
+            .schema()
+            .and_then(|schema| self.context_provider.resolve_schema_alias(schema))
+        else {
+            return Ok(reference);
+        };
+        Ok(match reference {
+            TableReference::Full { catalog, table, .. } => {
+                TableReference::full(catalog, schema, table)
+            }
+            TableReference::Partial { table, .. } | TableReference::Bare { table } => {
+                TableReference::partial(schema, table)
+            }
+        })
     }
 }
 

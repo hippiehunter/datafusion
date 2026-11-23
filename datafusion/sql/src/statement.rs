@@ -1441,6 +1441,10 @@ impl SqlToRel<'_> {
         plans_returning: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        // A definition planned to be printed keeps the write as it wrote it.
+        if self.context_provider.plans_definitions_as_written() {
+            return self.plan_written_delete(delete, rule, planner_context);
+        }
         if !delete.tables.is_empty() {
             return plan_err!("DELETE <TABLE> not supported");
         }
@@ -1471,6 +1475,10 @@ impl SqlToRel<'_> {
         plans_returning: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        // A definition planned to be printed keeps the write as it wrote it.
+        if self.context_provider.plans_definitions_as_written() {
+            return self.plan_written_update(update, rule, planner_context);
+        }
         if update.error_logging.is_some() {
             return not_impl_err!("Oracle DML error logging is not supported");
         }
@@ -1586,13 +1594,25 @@ impl SqlToRel<'_> {
                 // `pg_temp` target), its tablespace and its default collation
                 // are the host's: its create-table request reads them from
                 // this statement and sets `temporary` on the planned header.
+                // `AS EXECUTE name(...)` defines the table by the prepared
+                // statement's query, which the provider supplies as written;
+                // the statement itself is planned as it was written.
+                let execute_query = execute
+                    .map(|execute| {
+                        self.context_provider
+                            .get_create_table_as_execute_query(&execute.name)
+                    })
+                    .transpose()?
+                    .flatten();
+                let query: Option<&Query> = match (&query, &execute_query) {
+                    (Some(query), _) => Some(&**query),
+                    (None, Some(query)) => Some(&**query),
+                    (None, None) => None,
+                };
                 if !column_aliases.is_empty() && query.is_none() {
                     return plan_err!(
                         "a column name list names the columns of CREATE TABLE ... AS a query"
                     );
-                }
-                if execute.is_some() {
-                    return not_impl_err!("CREATE TABLE ... AS EXECUTE is not supported");
                 }
                 if volatile {
                     return not_impl_err!("Volatile tables not supported")?;
@@ -2015,14 +2035,26 @@ impl SqlToRel<'_> {
                     crate::view_analysis::QueryClauses::of(&query),
                     crate::view_analysis::ViewUpdateRules::PostgreSql,
                 )?;
+                // A temporary view whose name names no schema is created in
+                // the session's temporary schema; a schema the name does name
+                // is the host's to check against the view's persistence.
+                let temporary_schema = self
+                    .context_provider
+                    .temporary_view_schema(view.temporary, &plan)?;
+                let name = match (self.object_name_to_table_reference(view.name)?, &temporary_schema) {
+                    (TableReference::Bare { table }, Some(schema)) => {
+                        TableReference::partial(schema.as_str(), table)
+                    }
+                    (name, _) => name,
+                };
 
                 Ok(LogicalPlan::Ddl(DdlStatement::CreateView(CreateView::new(
                     CreateViewSpec {
-                        name: self.object_name_to_table_reference(view.name)?,
+                        name,
                         or_replace: view.or_replace,
                         if_not_exists: false,
                         definition: Some(sql),
-                        temporary: false,
+                        temporary: temporary_schema.is_some(),
                         check_option,
                         updatability,
                     },
@@ -2982,6 +3014,31 @@ impl SqlToRel<'_> {
         self.statement_to_plan(rewrite.pop_front().unwrap())
     }
 
+    /// The rows of `scan` an UPDATE or DELETE of `table`, read under
+    /// `relation`, writes when its WHERE clause is `CURRENT OF cursor`: the
+    /// one row the cursor stands on, by the condition the context provider
+    /// plans on the row identity of `table`. PostgreSQL refuses the clause on
+    /// a write through a view (0A000): a cursor stands on a row of a table.
+    fn current_of_rows(
+        &self,
+        scan: LogicalPlan,
+        cursor: &Ident,
+        table: &TableReference,
+        relation: &TableReference,
+        view_target: Option<&ViewDmlTarget>,
+    ) -> Result<LogicalPlan> {
+        if view_target.is_some() {
+            return Err(sqlstate_datafusion_err(
+                "0A000",
+                "WHERE CURRENT OF on a view is not implemented",
+            ));
+        }
+        let condition = self
+            .context_provider
+            .plan_current_of(cursor, table, relation)?;
+        self.qualify_dml_rows(scan, condition)
+    }
+
     fn delete_to_plan_ref(
         &self,
         table: &TableWithJoins,
@@ -3077,6 +3134,13 @@ impl SqlToRel<'_> {
 
         let source = match predicate_expr {
             None => scan,
+            Some(SQLExpr::CurrentOf { cursor_name }) => self.current_of_rows(
+                scan,
+                cursor_name,
+                &table_ref,
+                &target_relation,
+                view_target,
+            )?,
             Some(predicate_expr) => {
                 let statement_scan = rule_rows
                     .as_ref()
@@ -3493,7 +3557,7 @@ impl SqlToRel<'_> {
     /// leaves to its sequence or identity, becomes one column of `source`,
     /// drawn once for each source row whatever the row's action, a matched
     /// row and a row no arm takes included, and read by every clause that
-    /// draws it (astrm FACTS_BATCH2_ORA_CKPSI F-27 102-105). In any other
+    /// draws it. In any other
     /// dialect, and for a MERGE that draws no sequence, `source` and
     /// `clauses` as they are.
     fn draw_merge_sequences_per_source_row(
@@ -3878,7 +3942,7 @@ impl SqlToRel<'_> {
                 ast::MergeClauseKind::Matched => (&binding_join_schema, &join_schema),
             };
             // ROWNUM written in a WHEN clause numbers no rows: it is the
-            // NUMBER 0 on every row (astrm FACTS_BATCH2_ORA_ARB F-01 31).
+            // NUMBER 0 on every row.
             let clause_rows = LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 schema: Arc::new(clause_schema.clone()),
@@ -4282,7 +4346,7 @@ impl SqlToRel<'_> {
         let mut steps = Vec::with_capacity(path.len());
         for access in path {
             steps.push(match access {
-                AccessExpr::Subscript(Subscript::Index { index }) => {
+                AccessExpr::Subscript(Subscript::Index { index, .. }) => {
                     AssignmentStep::Index(bind_step(index)?)
                 }
                 AccessExpr::Subscript(Subscript::Slice {
@@ -4666,6 +4730,13 @@ impl SqlToRel<'_> {
         // Filter
         let mut source = match predicate_expr {
             None => scan,
+            Some(SQLExpr::CurrentOf { cursor_name }) => self.current_of_rows(
+                scan,
+                cursor_name,
+                &table_name,
+                &target_relation,
+                view_target,
+            )?,
             Some(predicate_expr) => {
                 let statement_scan = rule_rows
                     .as_ref()
@@ -5104,6 +5175,10 @@ impl SqlToRel<'_> {
         plans_returning: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        // A definition planned to be printed keeps the write as it wrote it.
+        if self.context_provider.plans_definitions_as_written() {
+            return self.plan_written_insert(insert, rule, planner_context);
+        }
         if insert.error_logging.is_some() {
             return not_impl_err!("Oracle DML error logging is not supported");
         }
@@ -5662,22 +5737,6 @@ impl SqlToRel<'_> {
             }
             check_insert_width(self.context_provider, width, fields.len())?;
         }
-        // Adapt source literals to their target columns — canonicalizing a
-        // flexible timestamp text literal, or wrapping a value in a dialect
-        // conversion — before anything below reads them.
-        let adapted_source = written_query.and_then(|query| {
-            crate::dml_front::adapt_insert_source_values(
-                self.context_provider,
-                query,
-                &fields,
-                &wildcard_width,
-            )
-        });
-        let written_query = adapted_source.as_ref().or(written_query);
-        let written_values = written_query.and_then(|query| match query.body.as_ref() {
-            SetExpr::Values(values) => Some(values),
-            _ => None,
-        });
 
         // Projection
         // Create a new context with INSERT-specific settings, starting from the outer context to inherit CTEs

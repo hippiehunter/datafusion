@@ -18,10 +18,8 @@
 //! The variables of a PL unit, read by the SQL binder's own scope
 //! resolution ([`ContextProvider::pl_variable`]): a name is resolved against
 //! the query levels in scope first, from the innermost outward, and a
-//! variable answers by the unit's precedence (astrm FACTS F-15 T1, T13, T14,
-//! P1; FACTS_BATCH2_PG F-15 1, 2, 5; ora/LANE_C/F15_scalar_binds). A record
-//! variable and its fields answer the same way (ora/LANE_C/F15_records*, the
-//! "records" cases).
+//! variable answers by the unit's precedence. A record
+//! variable and its fields answer the same way.
 
 use std::sync::Arc;
 
@@ -212,7 +210,7 @@ fn refused(
 
 #[test]
 fn a_column_of_the_query_beats_a_variable_of_its_name() {
-    // T1: `WHERE x = x` compares the column with itself.
+    // `WHERE x = x` compares the column with itself.
     assert!(oracle("SELECT j1_id FROM j1 WHERE j1_id = j1_id", vec![variable("j1_id")]).is_empty());
     assert!(oracle("SELECT j1_string FROM j1", vec![variable("j1_string")]).is_empty());
 }
@@ -229,7 +227,7 @@ fn a_variable_answers_a_name_no_query_level_has() {
 
 #[test]
 fn a_column_of_an_enclosing_query_beats_a_variable_at_every_depth() {
-    // T13: a column of the inner query; S1: a column two levels up.
+    // A column of the inner query; a column two levels up.
     let unit = || vec![variable("j1_id"), variable("j2_id")];
     assert!(
         oracle(
@@ -259,7 +257,7 @@ fn a_column_of_an_enclosing_query_beats_a_variable_at_every_depth() {
 
 #[test]
 fn a_derived_table_and_a_cte_name_their_columns_before_a_variable() {
-    // T14: the CTE's column wins.
+    // The CTE's column wins.
     assert!(
         oracle(
             "WITH c AS (SELECT j1_id AS x FROM j1) SELECT x FROM c WHERE x = 2",
@@ -278,7 +276,7 @@ fn a_derived_table_and_a_cte_name_their_columns_before_a_variable() {
 
 #[test]
 fn an_output_alias_in_order_by_beats_a_variable() {
-    // T2, P12: ORDER BY reads the select list's alias.
+    // ORDER BY reads the select list's alias.
     for precedence in [PlVariablePrecedence::Column, PlVariablePrecedence::Ambiguous] {
         assert!(
             planned(
@@ -305,7 +303,7 @@ fn a_name_several_columns_have_is_no_variable() {
 
 #[test]
 fn a_block_label_or_routine_name_qualifies_a_variable() {
-    // FACTS_BATCH2_PG F-15 5: `t.x = blk.x`; ora/LANE_C L1, L2.
+    // `t.x = blk.x`.
     assert_eq!(
         oracle(
             "SELECT j1_id FROM j1 WHERE j1_id = blk.j1_id",
@@ -334,7 +332,7 @@ fn a_block_label_or_routine_name_qualifies_a_variable() {
 
 #[test]
 fn postgresql_refuses_a_name_a_column_and_a_variable_both_answer() {
-    // P1, FACTS_BATCH2_PG F-15 1 and 5: 42702 with PL/pgSQL's DETAIL,
+    // 42702 with PL/pgSQL's DETAIL,
     // through an alias, in a correlated subquery, and in ORDER BY.
     for sql in [
         "SELECT j1_id FROM j1 WHERE j1_id = 2",
@@ -374,7 +372,7 @@ fn postgresql_reads_a_name_only_a_variable_answers_as_the_variable() {
 
 #[test]
 fn variable_conflict_settings_choose_the_column_or_the_variable() {
-    // FACTS_BATCH2_PG F-15 2: use_column and use_variable.
+    // use_column and use_variable.
     assert!(
         planned(
             "SELECT j1_id FROM j1 WHERE j1_id = 2",
@@ -397,7 +395,7 @@ fn variable_conflict_settings_choose_the_column_or_the_variable() {
 
 #[test]
 fn a_quoted_name_is_its_own_spelling() {
-    // ora/LANE_C Q1, PG q1: `"X"` and `x` are different names.
+    // `"X"` and `x` are different names.
     let unit = || {
         vec![
             Declared {
@@ -476,7 +474,7 @@ fn record() -> Vec<Declared> {
 
 #[test]
 fn a_record_field_is_the_bind_of_the_field() {
-    // astrm FACTS F-15 records R1, R3, P1: `r.x` beside a column `x`.
+    // `r.x` beside a column `x`.
     for precedence in [PlVariablePrecedence::Column, PlVariablePrecedence::Ambiguous] {
         assert_eq!(
             planned(
@@ -504,9 +502,9 @@ fn a_record_field_is_the_bind_of_the_field() {
 
 #[test]
 fn a_from_item_named_like_a_record_ranks_by_the_units_precedence() {
-    // Oracle R2, R2c, R11b: the FROM item's column wins.
+    // Oracle: the FROM item's column wins.
     assert!(oracle("SELECT 1 FROM j1 r WHERE r.j1_id = 2", record()).is_empty());
-    // A FROM item without the column leaves the name to the record (R2b).
+    // A FROM item without the column leaves the name to the record.
     assert_eq!(
         oracle("SELECT 1 FROM j1 r WHERE r.j1_id = r.x", record()),
         ["$2"]
@@ -516,7 +514,7 @@ fn a_from_item_named_like_a_record_ranks_by_the_units_precedence() {
         unit.push(labeled("r", "j1_id"));
         unit
     };
-    // use_column (P2c) reads the column, use_variable (P2v) the field.
+    // use_column reads the column, use_variable the field.
     assert!(
         planned(
             "SELECT 1 FROM j1 r WHERE r.j1_id = 2",
@@ -535,7 +533,7 @@ fn a_from_item_named_like_a_record_ranks_by_the_units_precedence() {
         ),
         ["$4"]
     );
-    // PostgreSQL's default (P2, P2d, P12b, P15b): both answer, 42702.
+    // PostgreSQL's default: both answer, 42702.
     let error = refused(
         "SELECT 1 FROM j1 r WHERE r.j1_id = 2",
         unit(),
@@ -547,7 +545,7 @@ fn a_from_item_named_like_a_record_ranks_by_the_units_precedence() {
 
 #[test]
 fn postgresql_refuses_a_field_the_record_does_not_have() {
-    // P6: no column answers; P6b and P2b: a FROM item named like the
+    // No column answers; a FROM item named like the
     // record has the column, and the record's field is still looked for.
     for sql in [
         "SELECT j1_id FROM j1 WHERE j1_id = r.zz",
@@ -563,8 +561,8 @@ fn postgresql_refuses_a_field_the_record_does_not_have() {
             );
         }
     }
-    // Reading columns first, the FROM item's column answers (R13b), and a
-    // name nothing answers is refused as no column (R13).
+    // Reading columns first, the FROM item's column answers, and a
+    // name nothing answers is refused as no column.
     assert!(oracle("SELECT 1 FROM j1 r WHERE r.j1_id = 1", record()).is_empty());
     assert!(
         plan(
@@ -579,7 +577,7 @@ fn postgresql_refuses_a_field_the_record_does_not_have() {
 
 #[test]
 fn a_whole_record_is_one_bind_of_its_composite_type() {
-    // P4, P5: the bare record name.
+    // The bare record name.
     let plan = plan(
         "SELECT r FROM j1",
         &PostgreSqlDialect {},
@@ -592,7 +590,7 @@ fn a_whole_record_is_one_bind_of_its_composite_type() {
         plan.schema().field(0).data_type(),
         DataType::Struct(_)
     ));
-    // A record named like a column: Oracle R18 reads the column, P11 42702.
+    // A record named like a column: Oracle reads the column, PostgreSQL 42702.
     let named_like_a_column = || {
         let mut unit = record();
         unit[0].name = "j1_id";
@@ -609,7 +607,7 @@ fn a_whole_record_is_one_bind_of_its_composite_type() {
 
 #[test]
 fn a_select_list_record_wildcard_expands_into_the_binds_of_its_fields() {
-    // P3: `SELECT r.* INTO s` and `INSERT INTO t SELECT r.*`, where no FROM
+    // `SELECT r.* INTO s` and `INSERT INTO t SELECT r.*`, where no FROM
     // item answers to `r`, and `(r.*)`, which is the same item.
     for sql in ["SELECT r.*", "SELECT (r.*)", "SELECT r.*, 1 FROM j1"] {
         for precedence in [PlVariablePrecedence::Column, PlVariablePrecedence::Ambiguous] {
@@ -678,7 +676,7 @@ fn a_select_list_record_wildcard_expands_into_the_binds_of_its_fields() {
 #[test]
 fn a_named_placeholder_is_a_bind_variable_the_unit_declares() {
     // An OraDB trigger's `:NEW`, declared under its whole spelling, in any
-    // letter case (ora/LANE_C F15_records_trg R17).
+    // letter case.
     let unit = || {
         let mut unit = record();
         unit[0].name = ":new";
@@ -696,8 +694,7 @@ fn a_named_placeholder_is_a_bind_variable_the_unit_declares() {
 
 /// An array or collection variable `a` and an OBJECT-like row `o`: each is
 /// one bind of its type, resolved by name exactly as a scalar is, whatever
-/// its type (astrm ora/LANE_C F15_collections CL5-CL8, CL13c; F15_arrays_pg
-/// A3, A4).
+/// its type.
 fn values() -> Vec<Declared> {
     vec![
         Declared {
@@ -743,8 +740,8 @@ fn a_collection_or_object_variable_is_one_bind_of_its_type() {
         ),
         ["$1"]
     );
-    // CL13c: a column of the variable's name is the column; PostgreSQL
-    // refuses the name both answer to (A4d).
+    // A column of the variable's name is the column; PostgreSQL
+    // refuses the name both answer to.
     let named_like_a_column = || {
         let mut unit = values();
         unit[0].name = "j1_id";
@@ -761,7 +758,7 @@ fn a_collection_or_object_variable_is_one_bind_of_its_type() {
 
 #[test]
 fn a_record_expands_in_place_into_the_binds_of_its_fields() {
-    // P3: `VALUES (r.*)` reads each field once, as its own bind.
+    // `VALUES (r.*)` reads each field once, as its own bind.
     for precedence in [PlVariablePrecedence::Column, PlVariablePrecedence::Ambiguous] {
         assert_eq!(
             planned(

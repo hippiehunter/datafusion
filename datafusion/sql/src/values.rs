@@ -466,6 +466,7 @@ fn is_quoted_literal(value: &SQLExpr) -> bool {
                 | Value::DollarQuotedString(_)
                 | Value::NationalStringLiteral(_)
                 | Value::AlternativeQuotedString(_)
+                | Value::NationalAlternativeQuotedString(_)
         ),
         _ => false,
     }

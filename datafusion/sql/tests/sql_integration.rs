@@ -1697,8 +1697,7 @@ fn created_view_updatability(sql: &str) -> CreateViewUpdatability {
     }
 }
 
-/// PostgreSQL 18.6 (astrm/ora/UPDVIEW, updview.out and updview_reasons.out):
-/// a WITH clause, read or not, makes a view not automatically updatable, as
+/// PostgreSQL 18.6: a WITH clause, read or not, makes a view not automatically updatable, as
 /// any LIMIT, OFFSET or FETCH clause does, `OFFSET 0` and `LIMIT ALL`
 /// included. The reason reported is the first of DISTINCT, GROUP BY, HAVING,
 /// a set operation (UNION, INTERSECT or EXCEPT, with or without ALL), WITH,
@@ -1781,7 +1780,7 @@ fn views_are_not_updatable_for_the_reason_postgresql_reports() {
             "CREATE VIEW v AS SELECT * FROM (SELECT * FROM j1 ORDER BY j1_id) s",
             CreateViewNotUpdatable::NotARelation,
         ),
-        // astrm/ora/LANE_A/16: a derived table's `OFFSET 0` is no clause of
+        // A derived table's `OFFSET 0` is no clause of
         // the view's, and the view still reads no relation directly.
         (
             "CREATE VIEW v AS SELECT * FROM (SELECT * FROM j1 ORDER BY j1_id OFFSET 0) s",
@@ -1894,7 +1893,7 @@ fn views_are_not_updatable_for_the_reason_postgresql_reports() {
     }
 }
 
-/// PostgreSQL 18.6 (astrm/ora/UPDVIEW): one relation read under its name, an
+/// PostgreSQL 18.6: one relation read under its name, an
 /// alias, or an alias that renames its columns (`t AS x(p, q)`, every column
 /// or the first ones) is automatically updatable, as `TABLE t` and a sorted
 /// query are; each view column writes the base column it renames, by the
@@ -1976,7 +1975,7 @@ fn oracle_view_updatability(query: &str) -> CreateViewUpdatability {
         .unwrap_or_else(|error| panic!("{query}: {error}"))
 }
 
-/// Oracle 23ai (astrm/ora/VW4, FACTS 24-27, 37, 39, 40): a view over one
+/// Oracle 23ai: a view over one
 /// table carries writes whether it reads the table directly, under an alias,
 /// through a derived table or a WITH query, or sorted; each view column
 /// writes the base column it is, and a computed column writes none while
@@ -2060,7 +2059,7 @@ fn oracle_views_over_one_table_write_its_columns() {
     );
 }
 
-/// Oracle 23ai (astrm/ora/VW4, FACTS 29-36, 38, 39 and 03): why a view over
+/// Oracle 23ai: why a view over
 /// one table carries no write, in the reasons that choose Oracle's error.
 /// GROUP BY, an aggregate, an analytic function (the bound form of ROWNUM in
 /// the select list), a FETCH clause or the row limit a ROWNUM bound in WHERE
@@ -2117,7 +2116,7 @@ fn oracle_views_carry_no_write_for_the_reason_oracle_reports() {
             CreateViewNotUpdatable::UnmergeableRowSource,
         ),
         // An ordered derived table, with or without `OFFSET 0 ROWS`
-        // (astrm/ora/LANE_A/15: ORA-01733).
+        // (ORA-01733).
         (
             "SELECT k, nxt FROM (SELECT j1_id AS k, j1_id + 1 AS nxt FROM j1 ORDER BY j1_id) d",
             CreateViewNotUpdatable::UnmergeableRowSource,
@@ -9086,8 +9085,7 @@ mod postgres_clause_analysis {
     /// The SQL/JSON aggregates are grammar: only the unquoted, unqualified
     /// keyword plans the form, and a quoted or schema-qualified call of the
     /// name is an ordinary call no function answers to, as PostgreSQL
-    /// refuses it with 42883 (astrm/ora/W0D/03 A9, A10; astrm/ora/FORK2/01
-    /// N19-N22).
+    /// refuses it with 42883.
     #[test]
     fn sql_json_aggregates_are_reached_by_their_grammar_only() -> Result<()> {
         for sql in [
@@ -9113,7 +9111,7 @@ mod postgres_clause_analysis {
     /// `IS JSON` is grammar: its implementation is the one the provider hands
     /// the planner for the item type and the uniqueness constraint, and no
     /// function of a predicate's name is reached by the predicate or by a
-    /// call (PostgreSQL 18: astrm/ora/FORK2/07 M1).
+    /// call (PostgreSQL 18).
     #[test]
     fn is_json_is_reached_through_its_typed_hook() -> Result<()> {
         let predicate = Arc::new(make_udf(
@@ -9149,10 +9147,10 @@ mod postgres_clause_analysis {
 
     /// How a call naming a SQL/JSON keyword reads where it is no form is the
     /// provider's dialect data: by default an ordinary call; the form itself
-    /// for a keyword Oracle reads quoted as its built-in
-    /// (astrm/ora/FORK2/08 Q16); and for PostgreSQL's unquoted
+    /// for a keyword Oracle reads quoted as its built-in; and for
+    /// PostgreSQL's unquoted
     /// `json_object(...)` the function of that name in `pg_catalog`,
-    /// whatever else the search path holds (astrm/ora/FORK2/01 N25).
+    /// whatever else the search path holds.
     #[test]
     fn a_sql_json_keyword_call_reads_as_the_provider_says() -> Result<()> {
         let quoted = "SELECT \"json_arrayagg\"(age) FROM person";

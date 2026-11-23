@@ -109,6 +109,14 @@ impl SqlToRel<'_> {
                 (Some(resolved), _) => Ok(resolved),
                 (None, Some(variable)) => Ok(variable.value),
                 (None, None) => {
+                    if let Some(function) =
+                        self.context_provider.bare_name_value_function(id)
+                    {
+                        return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+                            function,
+                            Vec::new(),
+                        )));
+                    }
                     // A name no column, relation or variable in scope answers
                     // to keeps where it is written whether or not spans are
                     // collected: when nothing resolves it later (a USING
@@ -770,6 +778,7 @@ impl SqlToRel<'_> {
             {
                 return Err(missing_record_field_error(&record, &field, ids_span));
             }
+            let written = ids;
             let (resolved, ids) =
                 self.compound_identifier_in_scope(ids, ids_span, schema, planner_context)?;
             match (resolved, variable) {
@@ -781,6 +790,14 @@ impl SqlToRel<'_> {
                 (Some(resolved), _) => Ok(resolved),
                 (None, Some(variable)) => Ok(variable.value),
                 (None, None) => {
+                    // A name no column or variable answers to can be a
+                    // sequence pseudo-column, whatever FROM item its
+                    // qualifier also names.
+                    if let Some(pseudo_column) =
+                        self.context_provider.sequence_pseudo_column(written)?
+                    {
+                        return Ok(pseudo_column);
+                    }
                     // No match found in any outer schema, return as a regular column
                     let (relation, column_name) = form_identifier(&ids)?;
                     if let Some(relation) = &relation {
@@ -806,6 +823,40 @@ impl SqlToRel<'_> {
         }
     }
 
+    /// The normalized name `ids` with its schema written as an alias the
+    /// catalog resolves ([`ContextProvider::resolve_schema_alias`]), such as
+    /// PostgreSQL's `pg_temp.t.c` or `db.pg_temp.t.c`, replaced by the schema
+    /// it names, when a query level in scope has the column so named. As
+    /// PostgreSQL's `transformColumnRef` does, a name read as
+    /// `schema.relation.column` comes before `relation.column.field`.
+    ///
+    /// [`ContextProvider::resolve_schema_alias`]: crate::planner::ContextProvider::resolve_schema_alias
+    fn schema_alias_qualified(
+        &self,
+        ids: &[String],
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Option<Vec<String>> {
+        let in_scope = |candidate: &[String]| {
+            search_dfschema(candidate, schema, planner_context).is_some()
+                || planner_context
+                    .outer_query_schema_stack()
+                    .iter()
+                    .any(|outer| search_dfschema(candidate, outer, planner_context).is_some())
+        };
+        // The schema is the first part of `schema.relation.column` and the
+        // second of `catalog.schema.relation.column`.
+        [(0, 3), (1, 4)].into_iter().find_map(|(position, parts)| {
+            if ids.len() < parts {
+                return None;
+            }
+            let resolved = self.context_provider.resolve_schema_alias(&ids[position])?;
+            let mut aliased = ids.to_vec();
+            aliased[position] = resolved;
+            in_scope(&aliased).then_some(aliased)
+        })
+    }
+
     /// The column, field of a column or outer reference the qualified name
     /// `ids` denotes in the query levels in scope, from the innermost
     /// outward, and the name's normalized parts. `None` when no query level
@@ -826,6 +877,9 @@ impl SqlToRel<'_> {
             .cloned()
             .map(|id| self.ident_normalizer.normalize(id))
             .collect::<Vec<_>>();
+        if let Some(aliased) = self.schema_alias_qualified(&ids, schema, planner_context) {
+            ids = aliased;
+        }
 
         let needs_provider_name = search_dfschema(&ids, schema, planner_context).is_none();
         if needs_provider_name

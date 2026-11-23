@@ -126,6 +126,7 @@ pub fn placeholder(id: impl Into<String>) -> Expr {
     Expr::Placeholder(Placeholder {
         id: id.into(),
         field: None,
+        bound: None,
     })
 }
 

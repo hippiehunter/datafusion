@@ -375,7 +375,7 @@ fn normalize_visible_column(plan: &LogicalPlan, name: &str) -> Result<Column> {
 
 /// PostgreSQL's `check_lateral_ref_ok`: a RIGHT or FULL join keeps every row
 /// of its right input whatever the left holds, so the right input may not
-/// read the left one (astrm/ora/LANE_R/F39 M12).
+/// read the left one.
 fn refuse_lateral_reference(left: &LogicalPlan, right: &LogicalPlan) -> Result<()> {
     for expr in right.all_out_ref_exprs() {
         if let Expr::OuterReferenceColumn(_, column) = expr

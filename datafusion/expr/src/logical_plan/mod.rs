@@ -32,6 +32,7 @@ pub mod row_counter;
 mod set_operation;
 pub use set_operation::{SetOperation, SetOperationKind};
 pub mod tree_node;
+pub mod written_dml;
 pub mod xml_table;
 
 pub use builder::{

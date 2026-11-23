@@ -394,7 +394,7 @@ fn not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
 }
 
 /// [`view_updatability`] under Oracle's rules for a view over one table, as
-/// Oracle 23ai decides them (astrm/ora/VW4, FACTS heading 2). The view reads
+/// Oracle 23ai decides them. The view reads
 /// one table directly, under an alias, or through derived tables and the
 /// queries of a WITH clause, which Oracle merges into the view's query: each
 /// level's projection maps the view's columns onto the table's, and each
@@ -467,8 +467,8 @@ fn oracle_view_updatability(
             // The view's own LIMIT, OFFSET and FETCH clauses were refused
             // above, so a sort or a Limit here is a derived table's or a WITH
             // query's: Oracle merges no ordered, skipping or bounded query
-            // block into the view's (astrm/ora/LANE_A/15, 17: ORA-01733 with
-            // or without `OFFSET 0 ROWS`).
+            // block into the view's (ORA-01733 with or without
+            // `OFFSET 0 ROWS`).
             LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => {
                 return Ok(CreateViewUpdatability::NotUpdatable(
                     CreateViewNotUpdatable::UnmergeableRowSource,
@@ -551,8 +551,7 @@ fn oracle_not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
         LogicalPlan::Union(_) => CreateViewNotUpdatable::SetOperation,
         LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
         // ROWNUM anywhere in the view's query (its WHERE clause or its
-        // select list) makes it carry no write (astrm FACTS_BATCH2_ORA_ARB
-        // F-01 36).
+        // select list) makes it carry no write.
         _ if RowCounter::of(plan).is_some() => CreateViewNotUpdatable::RowLimit,
         _ => CreateViewNotUpdatable::NotARelation,
     }

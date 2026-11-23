@@ -19,9 +19,7 @@
 //! condition and sequence draw computed once per source row; a MERGE draws
 //! its sequences once per source row and reads ROWNUM as 0 in its WHEN
 //! clauses; IGNORE_ROW_ON_DUPKEY_INDEX names one unique index of an INSERT's
-//! target and is refused on other writes (astrm FACTS F-27,
-//! FACTS_BATCH2_ORA_CKPSI F-27, FACTS_BATCH2_ORA_ARB F-01 31,
-//! astrm/ora/LANE_K/09-11).
+//! target and is refused on other writes.
 
 use std::sync::Arc;
 

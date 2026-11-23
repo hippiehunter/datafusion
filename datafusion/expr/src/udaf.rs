@@ -866,8 +866,13 @@ pub fn udaf_default_schema_name<F: AggregateUDFImpl + ?Sized>(
     } = params;
 
     // exclude the first function argument(= column) in ordered set aggregate function,
-    // because it is duplicated with the WITHIN GROUP clause in schema name.
-    let args = if func.supports_within_group_clause() && !order_by.is_empty() {
+    // because it is duplicated with the WITHIN GROUP clause in schema name. An
+    // aggregate whose WITHIN GROUP orders the values it aggregates takes no
+    // sort key as an argument.
+    let args = if func.supports_within_group_clause()
+        && func.within_group_arguments_are_direct()
+        && !order_by.is_empty()
+    {
         &args[1..]
     } else {
         &args[..]

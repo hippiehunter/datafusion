@@ -46,15 +46,36 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
-use datafusion_common::{DFSchema, DFSchemaRef, Result, TableReference, internal_err};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{
+    DFSchema, DFSchemaRef, Result, TableReference, internal_err, not_impl_err,
+    sqlstate_datafusion_err,
+};
+use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::expr::ScalarFunction;
+use datafusion_expr::logical_plan::written_dml::{
+    WrittenAssignment, WrittenConflict, WrittenConflictAction, WrittenConflictTarget,
+    WrittenDml, WrittenDmlOp, WrittenOverriding, WrittenSource, WrittenValue,
+};
+use datafusion_expr::utils::is_system_column;
 use datafusion_expr::{
-    ColumnarValue, Expr, Extension, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs,
-    ScalarUDF, ScalarUDFImpl, Signature, SortExpr, UserDefinedLogicalNode,
-    UserDefinedLogicalNodeCore, Volatility, WindowFrame,
+    ColumnarValue, Expr, Extension, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr,
+    UserDefinedLogicalNode, UserDefinedLogicalNodeCore, Volatility, WindowFrame,
+};
+use sqlparser::ast::{
+    Assignment, AssignmentTarget, ConflictTarget as SQLConflictTarget, Delete,
+    Expr as SQLExpr, FromTable, Ident, Insert, ObjectName, OnConflict, OnConflictAction,
+    OnInsert, OverridingKind, Query, ReturningClause, SetExpr, Statement, TableObject,
+    TableWithJoins, Update, UpdateTableFromKind,
 };
 
-use crate::planner::TableSampleMethod;
+use crate::dml_carry::{ReturningList, ReturningScope, ReturningStatement};
+use crate::planner::{PlannerContext, SqlToRel, TableSampleMethod};
+use crate::rule_action::{
+    DmlRuleMode, DmlRulePlanning, RULE_NEW_RELATION, RULE_OLD_RELATION, RuleRows, RuleScope,
+};
+use crate::values::is_default_identifier;
 
 /// Metadata on a definition-only window expression: `between` or `short`.
 pub const WINDOW_FRAME_SYNTAX_METADATA_KEY: &str = "datafusion.window_frame_syntax";
@@ -882,5 +903,847 @@ pub fn as_definition_node<T: 'static>(plan: &LogicalPlan) -> Option<&T> {
             node.as_any().downcast_ref::<T>()
         }
         _ => None,
+    }
+}
+
+/// A rewrite rule's `NEW` and `OLD` as a written action reads them: the
+/// action binds its own relations with them as its enclosing scope, so only
+/// a reference that names `new` or `old` reaches them, and reads them in
+/// place once bound.
+struct WrittenRuleRows {
+    plan: LogicalPlan,
+    schema: DFSchemaRef,
+}
+
+impl WrittenRuleRows {
+    fn of(scope: Option<RuleScope<'_>>) -> Result<Option<Self>> {
+        let Some(scope) = scope else {
+            return Ok(None);
+        };
+        if scope.qualification.is_some() {
+            return internal_err!(
+                "a rule action planned as written is printed apart from its rule's qualification"
+            );
+        }
+        let plan = scope.rows.plan().clone();
+        let schema = Arc::clone(plan.schema());
+        Ok(Some(Self { plan, schema }))
+    }
+
+    /// `expr`, bound with the rows as its enclosing scope, reading the rows'
+    /// columns it reads itself as columns of the write's scope. A subquery
+    /// of `expr` keeps reading them as its enclosing query's.
+    fn read_in_place(&self, expr: Expr) -> Result<Expr> {
+        expr.transform(|expr| match expr {
+            Expr::OuterReferenceColumn(field, column) => {
+                if self.schema.has_column(&column) {
+                    Ok(Transformed::yes(Expr::Column(column)))
+                } else {
+                    Ok(Transformed::no(Expr::OuterReferenceColumn(field, column)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .map(|transformed| transformed.data)
+    }
+}
+
+fn read_rule_rows(rows: Option<&WrittenRuleRows>, expr: Expr) -> Result<Expr> {
+    match rows {
+        Some(rows) => rows.read_in_place(expr),
+        None => Ok(expr),
+    }
+}
+
+/// `scope` with the rule rows after it, when the write is a rule action.
+fn written_scope(scope: &DFSchema, rows: Option<&WrittenRuleRows>) -> Result<DFSchemaRef> {
+    Ok(Arc::new(match rows {
+        Some(rows) => scope.join(&rows.schema)?,
+        None => scope.clone(),
+    }))
+}
+
+/// The user columns of a scan of a write's target, in the target's order.
+fn target_columns(target: &LogicalPlan) -> Vec<String> {
+    target
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| !is_system_column(field))
+        .map(|field| field.name().clone())
+        .collect()
+}
+
+/// The qualifier a write's target is read under: its alias, or its catalog
+/// key.
+fn target_qualifier(target: &LogicalPlan) -> Result<TableReference> {
+    match target {
+        LogicalPlan::TableScan(scan) => Ok(scan.table_name.clone()),
+        LogicalPlan::SubqueryAlias(alias) => Ok(alias.alias.clone()),
+        other => internal_err!("a write's target planned as {}", other.display()),
+    }
+}
+
+/// The scan a write's target reads, under no alias.
+fn target_scan(target: &LogicalPlan) -> Result<LogicalPlan> {
+    match target {
+        LogicalPlan::TableScan(_) => Ok(target.clone()),
+        LogicalPlan::SubqueryAlias(alias) => target_scan(&alias.input),
+        other => internal_err!("a write's target planned as {}", other.display()),
+    }
+}
+
+/// The rows `query` writes when it is a bare `VALUES` list: one PostgreSQL
+/// plans as the write's own rows rather than as a query.
+fn values_rows(query: &Query) -> Option<&[Vec<SQLExpr>]> {
+    let SetExpr::Values(values) = query.body.as_ref() else {
+        return None;
+    };
+    (query.with.is_none()
+        && query.order_by.is_none()
+        && query.limit_clause.is_none()
+        && query.fetch.is_none()
+        && query.locks.is_empty())
+    .then_some(values.rows.as_slice())
+}
+
+/// The rule row a query of a WITH list in `plan` reads, if one does:
+/// PostgreSQL refuses a rule action whose WITH queries read `NEW` or `OLD`.
+fn refuse_rule_rows_in_with(plan: &LogicalPlan) -> Result<()> {
+    let mut read: Option<&'static str> = None;
+    plan.apply_with_subqueries(|node| {
+        let Some(with) = as_definition_node::<WithQuery>(node) else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        for (_, item) in with.items_with_plans() {
+            item.apply_with_subqueries(|item_node| {
+                item_node.apply_expressions(|expr| {
+                    expr.apply(|expr| {
+                        if let Expr::OuterReferenceColumn(_, column) = expr
+                            && let Some(TableReference::Bare { table }) = &column.relation
+                        {
+                            if table.as_ref() == RULE_OLD_RELATION {
+                                read = Some("OLD");
+                                return Ok(TreeNodeRecursion::Stop);
+                            }
+                            if table.as_ref() == RULE_NEW_RELATION {
+                                read = Some("NEW");
+                                return Ok(TreeNodeRecursion::Stop);
+                            }
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })?;
+            if read.is_some() {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match read {
+        Some(row) => Err(sqlstate_datafusion_err(
+            "0A000",
+            format!("cannot refer to {row} within WITH query"),
+        )),
+        None => Ok(()),
+    }
+}
+
+impl SqlToRel<'_> {
+    /// A rewrite rule's qualification and actions planned as written, to be
+    /// printed: the qualification bound over `rows` (the rule's `NEW` and
+    /// `OLD`, [`RuleRows::stand_in_of`]), each action a [`WrittenDml`] (under
+    /// the [`WithQuery`] of its WITH list) reading them by name. An empty
+    /// action list is `NOTHING`.
+    pub fn plan_rule_as_written(
+        &self,
+        rows: &RuleRows,
+        qualification: Option<&SQLExpr>,
+        actions: &[Statement],
+        planner_context: &mut PlannerContext,
+    ) -> Result<(Option<Expr>, Vec<LogicalPlan>)> {
+        if !self.context_provider.plans_definitions_as_written() {
+            return internal_err!("a rule is planned as written only to be printed");
+        }
+        let rows_schema = Arc::clone(rows.plan().schema());
+        let qualification = qualification
+            .map(|qualification| {
+                let expr = self.sql_to_expr_ref(qualification, &rows_schema, planner_context)?;
+                self.plan_condition_expr(expr, "WHERE", &rows_schema)
+            })
+            .transpose()?;
+        let rule = DmlRulePlanning {
+            scope: Some(RuleScope {
+                rows,
+                qualification: None,
+            }),
+            mode: DmlRuleMode::Write,
+        };
+        let mut planned = Vec::with_capacity(actions.len());
+        for action in actions {
+            let plan = match action {
+                Statement::Insert(insert) => {
+                    self.plan_written_insert(insert, rule, planner_context)?
+                }
+                Statement::Update(update) => {
+                    self.plan_written_update(update, rule, planner_context)?
+                }
+                Statement::Delete(delete) => {
+                    self.plan_written_delete(delete, rule, planner_context)?
+                }
+                // A write under a WITH list: the list's queries read the
+                // rule's rows as an enclosing query's, which is refused below.
+                Statement::Query(query) => {
+                    let depth = planner_context.push_outer_query_schema(Arc::clone(&rows_schema));
+                    let plan = self.query_to_plan_ref(query, planner_context);
+                    planner_context.pop_outer_query_schema(depth);
+                    plan?
+                }
+                other => {
+                    return not_impl_err!(
+                        "a rule action must be INSERT, UPDATE, DELETE or NOTHING, not {other}"
+                    );
+                }
+            };
+            refuse_rule_rows_in_with(&plan)?;
+            planned.push(plan);
+        }
+        Ok((qualification, planned))
+    }
+
+    /// `insert` planned as written ([`WrittenDml`]), as one of a rule's
+    /// actions when `rule` gives its rows.
+    pub(crate) fn plan_written_insert(
+        &self,
+        insert: &Insert,
+        rule: DmlRulePlanning<'_>,
+        outer_planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        if !matches!(rule.mode, DmlRuleMode::Write) {
+            return internal_err!("only a write is planned as written");
+        }
+        let TableObject::TableName(name) = &insert.table else {
+            return not_impl_err!("INSERT INTO a table function planned as written");
+        };
+        if insert.partitioned.is_some()
+            || !insert.after_columns.is_empty()
+            || insert.ignore
+            || insert.priority.is_some()
+            || insert.insert_alias.is_some()
+            || !insert.assignments.is_empty()
+            || insert.overwrite
+            || insert.replace_into
+            || insert.error_logging.is_some()
+            || !insert.hints.is_empty()
+        {
+            return not_impl_err!(
+                "an INSERT with a clause PostgreSQL has no form of, planned as written"
+            );
+        }
+        if insert.column_targets.is_some() {
+            return not_impl_err!(
+                "an INSERT writing a subscript or a field of a column, planned as written"
+            );
+        }
+        let rows = WrittenRuleRows::of(rule.scope)?;
+        let mut planner_context = outer_planner_context.clone();
+        if let Some(rows) = &rows {
+            planner_context.push_outer_query_schema(Arc::clone(&rows.schema));
+        }
+        let target = self.written_insert_target(name, insert.table_alias.as_ref())?;
+        let qualifier = target_qualifier(&target)?;
+        let table_columns = target_columns(&target);
+        let mut written_columns = Vec::with_capacity(insert.columns.len());
+        for column in &insert.columns {
+            let column = self.written_target_column(&table_columns, &qualifier, column)?;
+            if written_columns.contains(&column) {
+                return Err(sqlstate_datafusion_err(
+                    "42701",
+                    format!("column \"{column}\" specified more than once"),
+                ));
+            }
+            written_columns.push(column);
+        }
+        let (source, width) = match insert.source.as_deref() {
+            None => (WrittenSource::DefaultValues, None),
+            Some(query) => match values_rows(query) {
+                Some(values) => {
+                    let empty = DFSchema::empty();
+                    let written = values
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|value| {
+                                    self.written_value(
+                                        value,
+                                        &empty,
+                                        rows.as_ref(),
+                                        &mut planner_context,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let width = written.first().map_or(0, Vec::len);
+                    if written.iter().any(|row| row.len() != width) {
+                        return Err(sqlstate_datafusion_err(
+                            "42601",
+                            "VALUES lists must all be the same length",
+                        ));
+                    }
+                    (WrittenSource::Values(written), Some(width))
+                }
+                None => {
+                    // The source's untyped values take the types of the
+                    // columns they are assigned to.
+                    planner_context.set_resolve_unknowns(false);
+                    let planned = self.query_to_plan_ref(query, &mut planner_context)?;
+                    let width = planned.schema().fields().len();
+                    (WrittenSource::Query(planned), Some(width))
+                }
+            },
+        };
+        let columns = match width {
+            None => written_columns,
+            Some(width) => {
+                let named = if written_columns.is_empty() {
+                    &table_columns
+                } else {
+                    &written_columns
+                };
+                if width > named.len() {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        "INSERT has more expressions than target columns",
+                    ));
+                }
+                if !written_columns.is_empty() && width < written_columns.len() {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        "INSERT has more target columns than expressions",
+                    ));
+                }
+                named[..width].to_vec()
+            }
+        };
+        let on_conflict = match &insert.on {
+            None => None,
+            Some(OnInsert::OnConflict(conflict)) => Some(self.written_conflict(
+                conflict,
+                &target,
+                &qualifier,
+                &table_columns,
+                rows.as_ref(),
+                &mut planner_context,
+            )?),
+            Some(other) => {
+                return not_impl_err!("INSERT ... {other} planned as written");
+            }
+        };
+        let returning = self.written_returning(
+            insert.returning.as_ref(),
+            &target,
+            &qualifier,
+            target.schema().fields().len(),
+            ReturningStatement::Insert,
+            rows.as_ref(),
+            &mut planner_context,
+        )?;
+        let overriding = insert.overriding.as_ref().map(|overriding| match overriding {
+            OverridingKind::SystemValue => WrittenOverriding::SystemValue,
+            OverridingKind::UserValue => WrittenOverriding::UserValue,
+        });
+        let scope = written_scope(target.schema(), rows.as_ref())?;
+        Ok(WrittenDml::try_new(
+            WrittenDmlOp::Insert,
+            target,
+            Vec::new(),
+            rows.map(|rows| rows.plan),
+            scope,
+            columns,
+            overriding,
+            Some(source),
+            Vec::new(),
+            None,
+            on_conflict,
+            returning,
+        )?
+        .into_plan())
+    }
+
+    /// `update` planned as written ([`WrittenDml`]), as one of a rule's
+    /// actions when `rule` gives its rows.
+    pub(crate) fn plan_written_update(
+        &self,
+        update: &Update,
+        rule: DmlRulePlanning<'_>,
+        outer_planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        if !matches!(rule.mode, DmlRuleMode::Write) {
+            return internal_err!("only a write is planned as written");
+        }
+        if update.for_portion_of.is_some()
+            || update.limit.is_some()
+            || update.error_logging.is_some()
+            || !update.hints.is_empty()
+            || !update.table.joins.is_empty()
+        {
+            return not_impl_err!(
+                "an UPDATE with a clause PostgreSQL has no form of, planned as written"
+            );
+        }
+        let rows = WrittenRuleRows::of(rule.scope)?;
+        let mut planner_context = outer_planner_context.clone();
+        if let Some(rows) = &rows {
+            planner_context.push_outer_query_schema(Arc::clone(&rows.schema));
+        }
+        let target = self.plan_table_with_joins_ref(&update.table, &mut planner_context)?;
+        let qualifier = target_qualifier(&target)?;
+        let table_columns = target_columns(&target);
+        let from: &[TableWithJoins] = match &update.from {
+            Some(UpdateTableFromKind::AfterSet(items)) => items,
+            None => &[],
+        };
+        let (binding, relations) =
+            self.written_relations(target.clone(), from, &mut planner_context)?;
+        let assignments = self.written_assignments(
+            &update.assignments,
+            &table_columns,
+            &qualifier,
+            binding.schema(),
+            rows.as_ref(),
+            &mut planner_context,
+        )?;
+        let filter = self.written_filter(
+            update.selection.as_ref(),
+            binding.schema(),
+            rows.as_ref(),
+            &mut planner_context,
+        )?;
+        let returning = self.written_returning(
+            update.returning.as_ref(),
+            &binding,
+            &qualifier,
+            target.schema().fields().len(),
+            ReturningStatement::Update,
+            rows.as_ref(),
+            &mut planner_context,
+        )?;
+        let scope = written_scope(binding.schema(), rows.as_ref())?;
+        Ok(WrittenDml::try_new(
+            WrittenDmlOp::Update,
+            target,
+            relations,
+            rows.map(|rows| rows.plan),
+            scope,
+            Vec::new(),
+            None,
+            None,
+            assignments,
+            filter,
+            None,
+            returning,
+        )?
+        .into_plan())
+    }
+
+    /// `delete` planned as written ([`WrittenDml`]), as one of a rule's
+    /// actions when `rule` gives its rows.
+    pub(crate) fn plan_written_delete(
+        &self,
+        delete: &Delete,
+        rule: DmlRulePlanning<'_>,
+        outer_planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        if !matches!(rule.mode, DmlRuleMode::Write) {
+            return internal_err!("only a write is planned as written");
+        }
+        if !delete.tables.is_empty()
+            || delete.for_portion_of.is_some()
+            || !delete.order_by.is_empty()
+            || delete.limit.is_some()
+            || !delete.hints.is_empty()
+        {
+            return not_impl_err!(
+                "a DELETE with a clause PostgreSQL has no form of, planned as written"
+            );
+        }
+        let table = match &delete.from {
+            FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from) => match from
+                .as_slice()
+            {
+                [table] if table.joins.is_empty() => table,
+                _ => {
+                    return not_impl_err!("a DELETE from other than one relation");
+                }
+            },
+        };
+        let rows = WrittenRuleRows::of(rule.scope)?;
+        let mut planner_context = outer_planner_context.clone();
+        if let Some(rows) = &rows {
+            planner_context.push_outer_query_schema(Arc::clone(&rows.schema));
+        }
+        let target = self.plan_table_with_joins_ref(table, &mut planner_context)?;
+        let qualifier = target_qualifier(&target)?;
+        let using = delete.using.as_deref().unwrap_or_default();
+        let (binding, relations) =
+            self.written_relations(target.clone(), using, &mut planner_context)?;
+        let filter = self.written_filter(
+            delete.selection.as_ref(),
+            binding.schema(),
+            rows.as_ref(),
+            &mut planner_context,
+        )?;
+        let returning = self.written_returning(
+            delete.returning.as_ref(),
+            &binding,
+            &qualifier,
+            target.schema().fields().len(),
+            ReturningStatement::Delete,
+            rows.as_ref(),
+            &mut planner_context,
+        )?;
+        let scope = written_scope(binding.schema(), rows.as_ref())?;
+        Ok(WrittenDml::try_new(
+            WrittenDmlOp::Delete,
+            target,
+            relations,
+            rows.map(|rows| rows.plan),
+            scope,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            filter,
+            None,
+            returning,
+        )?
+        .into_plan())
+    }
+
+    /// The scan of an `INSERT`'s target, by its catalog key, under the alias
+    /// the statement gives it.
+    fn written_insert_target(&self, name: &ObjectName, alias: Option<&Ident>) -> Result<LogicalPlan> {
+        let written = self.object_name_to_table_reference(name.clone())?;
+        let resolved = self.context_provider.resolve_table_reference(written)?;
+        let source = self.context_provider.get_table_source(resolved.clone())?;
+        let scan = LogicalPlanBuilder::scan(resolved, source, None)?.build()?;
+        match alias {
+            Some(alias) => subquery_alias(
+                scan,
+                TableReference::bare(self.ident_normalizer.normalize(alias.clone())),
+            ),
+            None => Ok(scan),
+        }
+    }
+
+    /// The target column `written` names, by the dialect's folding of it.
+    fn written_target_column(
+        &self,
+        columns: &[String],
+        relation: &TableReference,
+        written: &Ident,
+    ) -> Result<String> {
+        let column = self.ident_normalizer.normalize(written.clone());
+        if columns.contains(&column) {
+            Ok(column)
+        } else {
+            Err(sqlstate_datafusion_err(
+                "42703",
+                format!(
+                    "column \"{column}\" of relation \"{}\" does not exist",
+                    relation.table()
+                ),
+            ))
+        }
+    }
+
+    /// The target column an assignment's `name` names: one unqualified
+    /// column name.
+    fn written_assignment_column(
+        &self,
+        name: &ObjectName,
+        columns: &[String],
+        relation: &TableReference,
+    ) -> Result<String> {
+        match name.0.as_slice() {
+            [part] => match part.as_ident() {
+                Some(ident) => self.written_target_column(columns, relation, ident),
+                None => not_impl_err!("an assignment to {name} planned as written"),
+            },
+            _ => not_impl_err!(
+                "an assignment to a field or a qualified column {name}, planned as written"
+            ),
+        }
+    }
+
+    /// A value `VALUES` row or an assignment writes, bound over `scope`.
+    fn written_value(
+        &self,
+        value: &SQLExpr,
+        scope: &DFSchema,
+        rows: Option<&WrittenRuleRows>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<WrittenValue> {
+        if let SQLExpr::Identifier(ident) = value
+            && is_default_identifier(ident)
+        {
+            return Ok(WrittenValue::Default);
+        }
+        let expr = self.sql_to_expr_ref(value, scope, planner_context)?;
+        Ok(WrittenValue::Expr(read_rule_rows(rows, expr)?))
+    }
+
+    /// A `WHERE` condition bound over `scope`.
+    fn written_filter(
+        &self,
+        selection: Option<&SQLExpr>,
+        scope: &DFSchema,
+        rows: Option<&WrittenRuleRows>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Option<Expr>> {
+        selection
+            .map(|selection| {
+                let expr = self.sql_to_expr_ref(selection, scope, planner_context)?;
+                let expr = self.plan_condition_expr(expr, "WHERE", scope)?;
+                read_rule_rows(rows, expr)
+            })
+            .transpose()
+    }
+
+    /// A `SET` list bound over `scope`, which reads the target's row and the
+    /// statement's other relations.
+    fn written_assignments(
+        &self,
+        assignments: &[Assignment],
+        columns: &[String],
+        relation: &TableReference,
+        scope: &DFSchemaRef,
+        rows: Option<&WrittenRuleRows>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<WrittenAssignment>> {
+        let mut assigned: Vec<String> = Vec::new();
+        let mut assign = |column: String| -> Result<String> {
+            if assigned.contains(&column) {
+                return Err(sqlstate_datafusion_err(
+                    "42601",
+                    format!("multiple assignments to same column \"{column}\""),
+                ));
+            }
+            assigned.push(column.clone());
+            Ok(column)
+        };
+        let mut written = Vec::with_capacity(assignments.len());
+        for assignment in assignments {
+            match &assignment.target {
+                AssignmentTarget::ColumnName(name) => {
+                    let column = assign(self.written_assignment_column(name, columns, relation)?)?;
+                    let value = self.written_value(&assignment.value, scope, rows, planner_context)?;
+                    written.push(WrittenAssignment::Column { column, value });
+                }
+                AssignmentTarget::Tuple(names) => {
+                    let names = names
+                        .iter()
+                        .map(|name| self.written_assignment_column(name, columns, relation))
+                        .collect::<Result<Vec<_>>>()?;
+                    match &assignment.value {
+                        SQLExpr::Subquery(query) => {
+                            let depth = planner_context.push_outer_query_schema(Arc::clone(scope));
+                            let planned = self.query_to_plan_ref(query, planner_context);
+                            planner_context.pop_outer_query_schema(depth);
+                            let planned = planned?;
+                            if planned.schema().fields().len() != names.len() {
+                                return Err(sqlstate_datafusion_err(
+                                    "42601",
+                                    "number of columns does not match number of values",
+                                ));
+                            }
+                            let columns = names
+                                .into_iter()
+                                .map(&mut assign)
+                                .collect::<Result<Vec<_>>>()?;
+                            written.push(WrittenAssignment::Row {
+                                columns,
+                                query: planned,
+                            });
+                        }
+                        SQLExpr::Tuple(values) => {
+                            if values.len() != names.len() {
+                                return Err(sqlstate_datafusion_err(
+                                    "42601",
+                                    "number of columns does not match number of values",
+                                ));
+                            }
+                            for (name, value) in names.into_iter().zip(values) {
+                                let column = assign(name)?;
+                                let value =
+                                    self.written_value(value, scope, rows, planner_context)?;
+                                written.push(WrittenAssignment::Column { column, value });
+                            }
+                        }
+                        other => {
+                            return not_impl_err!(
+                                "a multiple-column assignment from {other}, planned as written"
+                            );
+                        }
+                    }
+                }
+                other => {
+                    return not_impl_err!("an assignment to {other} planned as written");
+                }
+            }
+        }
+        Ok(written)
+    }
+
+    /// The scan of a write's target joined with its `FROM` or `USING`
+    /// `items`, each planned as a `FROM` item: the scope the write's
+    /// expressions bind over, and the items as planned.
+    fn written_relations(
+        &self,
+        target: LogicalPlan,
+        items: &[TableWithJoins],
+        planner_context: &mut PlannerContext,
+    ) -> Result<(LogicalPlan, Vec<LogicalPlan>)> {
+        let mut binding = target;
+        let mut relations = Vec::with_capacity(items.len());
+        let enclosing = planner_context.set_outer_from_schema(Some(Arc::clone(binding.schema())));
+        for item in items {
+            let planned = self.plan_table_with_joins_ref(item, planner_context)?;
+            relations.push(planned.clone());
+            binding = LogicalPlanBuilder::from(binding).cross_join(planned)?.build()?;
+            planner_context.set_outer_from_schema(Some(Arc::clone(binding.schema())));
+        }
+        planner_context.set_outer_from_schema(enclosing);
+        Ok((binding, relations))
+    }
+
+    /// An `INSERT`'s `ON CONFLICT` clause planned as written.
+    fn written_conflict(
+        &self,
+        conflict: &OnConflict,
+        target: &LogicalPlan,
+        qualifier: &TableReference,
+        columns: &[String],
+        rows: Option<&WrittenRuleRows>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<WrittenConflict> {
+        let excluded = subquery_alias(target_scan(target)?, TableReference::bare("excluded"))?;
+        let scope = Arc::new(target.schema().join(excluded.schema())?);
+        let conflict_target = match &conflict.conflict_target {
+            None => WrittenConflictTarget::Any,
+            Some(SQLConflictTarget::Columns(written)) => WrittenConflictTarget::Columns {
+                columns: written
+                    .iter()
+                    .map(|column| self.written_target_column(columns, qualifier, column))
+                    .collect::<Result<Vec<_>>>()?,
+                predicate: None,
+            },
+            Some(SQLConflictTarget::Inference(inference)) => {
+                let mut inferred = Vec::with_capacity(inference.elements.len());
+                for element in &inference.elements {
+                    match &element.expr {
+                        SQLExpr::Identifier(column)
+                            if element.collation.is_none()
+                                && element.opclass.is_none()
+                                && element.options.asc.is_none()
+                                && element.options.nulls_first.is_none() =>
+                        {
+                            inferred.push(self.written_target_column(columns, qualifier, column)?);
+                        }
+                        _ => {
+                            return not_impl_err!(
+                                "an ON CONFLICT index element {element}, planned as written"
+                            );
+                        }
+                    }
+                }
+                WrittenConflictTarget::Columns {
+                    columns: inferred,
+                    predicate: self.written_filter(
+                        inference.predicate.as_ref(),
+                        target.schema(),
+                        rows,
+                        planner_context,
+                    )?,
+                }
+            }
+            Some(SQLConflictTarget::OnConstraint(name)) => {
+                match name.0.last().and_then(|part| part.as_ident()) {
+                    Some(constraint) => WrittenConflictTarget::Constraint(
+                        self.ident_normalizer.normalize(constraint.clone()),
+                    ),
+                    None => return not_impl_err!("ON CONFLICT ON CONSTRAINT {name}"),
+                }
+            }
+        };
+        let action = match &conflict.action {
+            OnConflictAction::DoNothing => WrittenConflictAction::Nothing,
+            OnConflictAction::DoUpdate(update) => WrittenConflictAction::Update {
+                assignments: self.written_assignments(
+                    &update.assignments,
+                    columns,
+                    qualifier,
+                    &scope,
+                    rows,
+                    planner_context,
+                )?,
+                filter: self.written_filter(
+                    update.selection.as_ref(),
+                    &scope,
+                    rows,
+                    planner_context,
+                )?,
+            },
+        };
+        Ok(WrittenConflict {
+            target: conflict_target,
+            action,
+            excluded,
+            scope: written_scope(&scope, rows)?,
+        })
+    }
+
+    /// A `RETURNING` list bound over `binding`, whose first `target_width`
+    /// columns are the target's, read under `target`: each entry under its
+    /// output name.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the list, the scope it binds in, and the rule rows it reads"
+    )]
+    fn written_returning(
+        &self,
+        returning: Option<&ReturningClause>,
+        binding: &LogicalPlan,
+        target: &TableReference,
+        target_width: usize,
+        statement: ReturningStatement,
+        rows: Option<&WrittenRuleRows>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<Expr>> {
+        let Some(returning) = returning else {
+            return Ok(Vec::new());
+        };
+        if returning.bulk_collect || returning.into.is_some() {
+            return not_impl_err!("RETURNING ... INTO planned as written");
+        }
+        let list = ReturningList {
+            items: &returning.expressions,
+            row_aliases: returning.row_aliases.as_deref().unwrap_or_default(),
+        };
+        let scope = ReturningScope {
+            binding,
+            target: target.clone(),
+            target_width,
+            statement,
+        };
+        let bound = self.bind_returning(&scope, list, planner_context)?;
+        bound
+            .exprs
+            .into_iter()
+            .zip(bound.labels)
+            .map(|(expr, label)| Ok(read_rule_rows(rows, expr.unalias())?.alias(label)))
+            .collect()
     }
 }

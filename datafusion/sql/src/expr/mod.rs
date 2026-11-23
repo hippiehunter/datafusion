@@ -24,7 +24,8 @@ use sqlparser::ast::{
     CeilFloorKind,
     DataType as SQLDataType, DateTimeField, Expr as SQLExpr,
     ExprWithAlias as SQLExprWithAlias, Ident, JsonPathElem, ListQuantifier,
-    ObjectName, OracleVectorKeyword, QuantifiedPredicateKind, RowPatternSemantics,
+    ObjectName, OracleIsPredicate, OracleVectorKeyword, QuantifiedPredicateKind,
+    RowPatternSemantics,
     StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
     VectorDistanceOperator,
 };
@@ -467,7 +468,9 @@ impl SqlToRel<'_> {
             return plan_err!("a quantified comparison list has no element");
         }
         let typed_operand = match &operand {
-            Expr::Placeholder(Placeholder { id, field: None }) => {
+            Expr::Placeholder(Placeholder {
+                id, field: None, ..
+            }) => {
                 elements.iter().find_map(|element| {
                     element
                         .to_field(schema)
@@ -721,10 +724,18 @@ impl SqlToRel<'_> {
         if let Some(expr) = self.model_rule_expr(sql, planner_context)? {
             return Ok(expr);
         }
+        // A collection element of the statement's PL unit (`v(i)`,
+        // `v(i).f`) is the unit's bind.
+        if matches!(sql, SQLExpr::Function(_) | SQLExpr::CompoundFieldAccess { .. })
+            && let Some(expr) = self.context_provider.pl_unit_expression(sql)?
+        {
+            return Ok(expr);
+        }
         match sql {
             SQLExpr::Value(value) => {
-                let expr = self.parse_value(
-                    value.clone().into(),
+                let expr = self.parse_value_at(
+                    value.value.clone(),
+                    value.span,
                     planner_context.prepare_param_data_types(),
                     planner_context,
                 )?;
@@ -838,6 +849,28 @@ impl SqlToRel<'_> {
 
             SQLExpr::IsNotNull { expr, .. } => {
                 self.sql_null_test_to_expr(expr.as_ref(), true, schema, planner_context)
+            }
+
+            SQLExpr::OracleIs {
+                expr,
+                negated,
+                predicate: OracleIsPredicate::Dangling,
+            } => {
+                let mut operand = self.sql_expr_to_logical_expr_internal(
+                    expr.as_ref(),
+                    schema,
+                    planner_context,
+                )?;
+                for planner in self.context_provider.get_expr_planners() {
+                    match planner.plan_dangling_test(operand, schema)? {
+                        PlannerResult::Planned(test) if *negated => {
+                            return Ok(Expr::Not(Box::new(test)));
+                        }
+                        PlannerResult::Planned(test) => return Ok(test),
+                        PlannerResult::Original(original) => operand = original,
+                    }
+                }
+                not_impl_err!("IS DANGLING is not supported by this planner")
             }
 
             SQLExpr::IsDistinctFrom(left, right) => self.sql_distinct_from_to_expr(
@@ -1402,22 +1435,30 @@ impl SqlToRel<'_> {
                 timestamp,
                 time_zone,
             } => {
-                let timestamp = self.sql_expr_to_logical_expr_internal(
+                let mut timestamp = self.sql_expr_to_logical_expr_internal(
                     timestamp.as_ref(),
                     schema,
                     planner_context,
                 )?;
+                let mut zone = self.sql_expr_to_logical_expr_internal(
+                    time_zone.as_ref(),
+                    schema,
+                    planner_context,
+                )?;
+                // A dialect whose operator reads the operand's type plans it
+                // here.
+                for planner in self.context_provider.get_expr_planners() {
+                    match planner.plan_at_time_zone(timestamp, zone, schema)? {
+                        PlannerResult::Planned(planned) => return Ok(planned),
+                        PlannerResult::Original(original) => (timestamp, zone) = original,
+                    }
+                }
                 // `x AT TIME ZONE z` is `timezone(z, x)` when the catalog
                 // provides that function; otherwise a cast to a zoned
                 // timestamp type.
                 if let Some(timezone) =
                     self.context_provider.get_function_meta("timezone")
                 {
-                    let zone = self.sql_expr_to_logical_expr_internal(
-                        time_zone.as_ref(),
-                        schema,
-                        planner_context,
-                    )?;
                     return self.sql_syntax_call(
                         SqlSyntaxCall::AtTimeZone,
                         Expr::ScalarFunction(ScalarFunction::new_udf(
@@ -2340,7 +2381,6 @@ impl SqlToRel<'_> {
             cast_kind,
             expr,
             field: Arc::clone(&target),
-            sql_data_type,
             format,
         };
 
@@ -2553,7 +2593,7 @@ impl SqlToRel<'_> {
         let mut accesses = Vec::with_capacity(access_chain.len());
         for access in access_chain {
             let subscript = match access {
-                AccessExpr::Subscript(Subscript::Index { index }) => match index {
+                AccessExpr::Subscript(Subscript::Index { index, .. }) => match index {
                     // A quoted name is a named field access.
                     SQLExpr::Value(ValueWithSpan {
                         value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),

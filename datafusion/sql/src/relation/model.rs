@@ -643,7 +643,10 @@ impl Canonical<'_> {
 /// `expr` of `field`'s type: an untyped bind takes it, another type is cast
 /// to it.
 fn typed_as(expr: Expr, field: &FieldRef, schema: &DFSchema) -> Result<Expr> {
-    if let Expr::Placeholder(Placeholder { id, field: None }) = &expr {
+    if let Expr::Placeholder(Placeholder {
+        id, field: None, ..
+    }) = &expr
+    {
         return Ok(Expr::Placeholder(Placeholder::new_with_field(
             id.clone(),
             Some(Arc::clone(field)),
@@ -718,7 +721,7 @@ fn call_arguments(function: &Function) -> Option<Vec<&SQLExpr>> {
 /// The coordinates of a cell subscript (`[c1, c2]`).
 fn subscript_coordinates(access_chain: &[AccessExpr]) -> Option<Vec<&SQLExpr>> {
     match access_chain {
-        [AccessExpr::Subscript(Subscript::Index { index })] => Some(vec![index]),
+        [AccessExpr::Subscript(Subscript::Index { index, .. })] => Some(vec![index]),
         [AccessExpr::Subscript(Subscript::IndexList { indexes })] => {
             Some(indexes.iter().collect())
         }
@@ -1466,7 +1469,9 @@ impl SqlToRel<'_> {
                     let planned = canonical.expr(planned, ColumnContext::Nothing)?;
                     let (planned, _) = planned.infer_placeholder_types(&columns.slots)?;
                     let planned = match planned {
-                        Expr::Placeholder(Placeholder { id, field: None }) => Expr::Placeholder(
+                        Expr::Placeholder(Placeholder {
+                            id, field: None, ..
+                        }) => Expr::Placeholder(
                             Placeholder::new_with_field(id, Some(Arc::clone(&field))),
                         ),
                         planned => planned,

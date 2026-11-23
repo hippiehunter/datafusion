@@ -65,6 +65,7 @@ pub mod interval_arithmetic {
 }
 pub mod logical_plan;
 pub mod model;
+pub mod planning_values;
 pub mod registry;
 pub mod row_pattern;
 pub mod session;

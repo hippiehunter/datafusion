@@ -371,8 +371,8 @@ fn unpivot_labels_unaliased_entries_with_their_column_names() {
     assert_eq!(labels, ["age_salary", "a2_s2"]);
 }
 
-/// A label is any constant, a bind included (Oracle takes `a AS :b`,
-/// astrm/ora/LANE_R/F25 03_unpivot E7), typed as the entries' labels
+/// A label is any constant, a bind included (Oracle takes `a AS :b`), typed
+/// as the entries' labels
 /// together; `FOR (k1, k2)` names one label column per tuple element.
 #[test]
 fn unpivot_labels_are_constant_expressions_over_one_or_several_columns() {

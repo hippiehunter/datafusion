@@ -46,8 +46,8 @@ use datafusion_expr::{
 };
 
 use sqlparser::ast::{
-    Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName, SetOperator, TableAlias, TableFactor,
-    UnaryOperator, Value,
+    Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName, Query as SQLQuery, SetOperator,
+    TableAlias, TableFactor, UnaryOperator, Value,
 };
 
 use crate::planner::{PlannerContext, SqlToRel};
@@ -66,7 +66,7 @@ pub enum SetReturningColumns {
 /// grammar, not calls: PostgreSQL has no function `json_array`,
 /// `json_scalar`, `json_serialize`, `json_value`, `json_query` or
 /// `json_exists` (`pg_catalog.json_array(1)` and `"json_array"(1)` are
-/// 42883, astrm/ora/FORK2/01), so the planner reaches each implementation
+/// 42883), so the planner reaches each implementation
 /// through [`ContextProvider::get_sql_json_function`], never by a name an
 /// ordinary call could also resolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -196,7 +196,7 @@ pub enum SqlJsonKeywordCall {
     Form,
     /// A call of the function of the keyword's name in this schema, whatever
     /// else the search path holds: PostgreSQL's grammar names unquoted
-    /// `json_object(...)` `pg_catalog.json_object` (astrm/ora/FORK2/01 N25).
+    /// `json_object(...)` `pg_catalog.json_object`.
     SchemaCall(&'static str),
 }
 
@@ -204,8 +204,7 @@ pub enum SqlJsonKeywordCall {
 /// `JSON_ARRAY(query)`) and `JSON_OBJECTAGG`. PostgreSQL has no function
 /// `json_arrayagg` or `json_objectagg`: `pg_catalog.json_arrayagg(v)` and
 /// `"json_arrayagg"(v)` are 42883 while the unquoted grammar form is the
-/// aggregate even beside a user function of that name (astrm/ora/W0D/03
-/// A9, A10; astrm/ora/FORK2/01 N19-N24). The planner reaches it through
+/// aggregate even beside a user function of that name. The planner reaches it through
 /// [`ContextProvider::get_sql_json_aggregate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SqlJsonAggregate {
@@ -440,6 +439,51 @@ pub trait ContextProvider {
         Ok(name)
     }
 
+    /// Gantry: the schema a schema name written to qualify a relation names,
+    /// when the catalog reads the name as an alias. PostgreSQL's `pg_temp`
+    /// names the session's own temporary schema (`LookupExplicitNamespace`),
+    /// whatever `search_path` holds. `None`, the default, is the schema of the
+    /// name as written, and so is the alias in a session with no temporary
+    /// schema, where the relation it qualifies is missing.
+    fn resolve_schema_alias(&self, _schema: &str) -> Option<String> {
+        None
+    }
+
+    /// Gantry: the session's temporary schema when a view is temporary,
+    /// which a view whose name names no schema is created in. PostgreSQL's
+    /// view is temporary when its statement declares it TEMPORARY
+    /// (`declared_temporary`) or when `query`, its planned defining query,
+    /// reads a temporary relation (`isQueryUsingTempRelation`). `None`, the
+    /// default, is a permanent view.
+    fn temporary_view_schema(
+        &self,
+        _declared_temporary: bool,
+        _query: &LogicalPlan,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Gantry: whether an item of a `WITH` list written without `RECURSIVE`
+    /// is recursive when its query reads its own name, as Oracle's recursive
+    /// subquery factoring is. Such a list keeps the plain list's scope: an
+    /// item reads the items before it and, when it is recursive, itself.
+    /// `false`, the default, is PostgreSQL's: only `WITH RECURSIVE` makes a
+    /// list's items recursive.
+    fn with_items_recurse_by_self_reference(&self) -> bool {
+        false
+    }
+
+    /// Gantry: whether a call drops `argument`, a positional argument the
+    /// planner planned from a bare parameter, from its argument list before
+    /// the function is resolved. PostgreSQL drops a parameter of type `void`
+    /// (`ParseFuncOrColumn`), which is how a driver binds the OUT placeholders
+    /// of a call it cannot tell from IN ones; a named argument and the direct
+    /// arguments of an ordered-set aggregate keep theirs. `false`, the
+    /// default, keeps every argument.
+    fn call_discards_argument(&self, _argument: &Expr) -> bool {
+        false
+    }
+
     /// Whether the planner plans a query to print it back as SQL rather than
     /// to execute it. Such a plan keeps each `WITH` list as written, as the
     /// nodes of [`crate::definition_plan`], instead of inlining its items
@@ -483,11 +527,43 @@ pub trait ContextProvider {
         not_impl_err!("CREATE TABLE LIKE is not supported by this table provider")
     }
 
+    /// The query of the prepared statement `name` that
+    /// `CREATE TABLE ... AS EXECUTE name(...)` creates its table from, as that
+    /// statement was written. The planner plans it as the statement's
+    /// defining query, in the statement's planner context, whose parameters
+    /// are the prepared statement's: the embedding evaluates each `EXECUTE`
+    /// argument and binds its value to its parameter, as `EXECUTE` does.
+    /// PostgreSQL refuses a prepared statement that is not a query (42809).
+    /// `None` when the statement creates no table: under `IF NOT EXISTS` it
+    /// names an existing table, which PostgreSQL answers with a notice
+    /// without looking the prepared statement up, and the statement plans as
+    /// a CREATE TABLE with no defining query.
+    fn get_create_table_as_execute_query(
+        &self,
+        _name: &Ident,
+    ) -> Result<Option<Arc<SQLQuery>>> {
+        not_impl_err!("CREATE TABLE ... AS EXECUTE is not supported")
+    }
+
     /// Provider-specific error identity for a duplicate column introduced by
     /// `CREATE TABLE ... LIKE`. The default remains a normal planning error;
     /// database embeddings can preserve their wire-level error classification.
     fn create_table_like_duplicate_column_error(&self, name: &str) -> DataFusionError {
         DataFusionError::Plan(format!("column \"{name}\" specified more than once"))
+    }
+
+    /// The type of a column declared without one, which its generation
+    /// expression determines (Oracle's virtual column `c [GENERATED ALWAYS]
+    /// AS (expr)`): `expression` is that expression bound over the table's
+    /// columns that declare their types, `schema`. The default is the
+    /// expression's own field; a database gives the column the declaration
+    /// its dialect derives for the expression.
+    fn generation_expression_field(
+        &self,
+        expression: &Expr,
+        schema: &DFSchema,
+    ) -> Result<FieldRef> {
+        expression.to_field(schema).map(|(_, field)| field)
     }
 
     /// Build the engine-owned predicate for a physical table sample, over the
@@ -530,12 +606,34 @@ pub trait ContextProvider {
     ///
     /// The default preserves DataFusion's exact identifier semantics. Catalog
     /// providers can opt in for narrowly scoped virtual schemas whose field
-    /// names are fixed by another database surface.
+    /// names are fixed by another database surface. A dialect's pseudocolumn
+    /// carried by a relation's system column (Oracle's ROWID, the row's
+    /// identity) answers here too, quoted or not, as the dialect folds it:
+    /// it is asked only once no column of the written name is in scope.
     fn resolve_unquoted_column_name(
         &self,
         _identifier: &Ident,
         _schema: &DFSchema,
     ) -> Option<String> {
+        None
+    }
+
+    /// Gantry: the SQL value function a bare name calls where no column,
+    /// relation or variable in scope answers to it, when the dialect reads
+    /// one there (an Oracle-compatible session reads PostgreSQL's
+    /// `CURRENT_CATALOG`, which its parser does not reserve). The function
+    /// takes no argument. `None`, the default, leaves the name an unresolved
+    /// column, refused where it is bound.
+    fn bare_name_value_function(&self, _name: &Ident) -> Option<Arc<ScalarUDF>> {
+        None
+    }
+
+    /// Gantry: the result column name an unaliased select-list item that
+    /// reads the system column `field_name` takes, when that column carries a
+    /// pseudocolumn of the dialect (Oracle's ROWID is a result column `ROWID`
+    /// whichever system column carries the row's identity). `None`, the
+    /// default, keeps the column's own name.
+    fn system_column_output_name(&self, _field_name: &str) -> Option<String> {
         None
     }
 
@@ -684,6 +782,21 @@ pub trait ContextProvider {
         _table: &ObjectName,
     ) -> Result<Option<DmlGeneratedColumns>> {
         Ok(None)
+    }
+
+    /// Gantry: the condition `WHERE CURRENT OF cursor` stands for in an
+    /// UPDATE or DELETE of the table `table`, whose rows the statement reads
+    /// under the relation name `relation`: the row identity of `table`
+    /// (its primary key, or its hidden row id) equal to that of the row the
+    /// cursor stands on, or the refusal of a cursor that stands on no row of
+    /// `table`. The default knows no cursor.
+    fn plan_current_of(
+        &self,
+        cursor: &Ident,
+        _table: &TableReference,
+        _relation: &TableReference,
+    ) -> Result<Expr> {
+        not_impl_err!("WHERE CURRENT OF {cursor} names no cursor this planner knows")
     }
 
     /// What the rewrite rules on the relation `statement` (an `INSERT`,
@@ -852,15 +965,15 @@ pub trait ContextProvider {
     /// ([`RowCounter`](datafusion_expr::logical_plan::row_counter::RowCounter))
     /// whose counter column is this field, and the block's other clauses
     /// read it as a column. The field's type is the number's type (Oracle's
-    /// NUMBER, astrm FACTS_BATCH2_ORA_ARB F-01 28). `None`, the default, for
+    /// NUMBER). `None`, the default, for
     /// a dialect without the pseudocolumn.
     fn query_block_row_number_field(&self) -> Option<FieldRef> {
         None
     }
 
     /// Gantry: the type of the numbers Oracle's hierarchical query gives a
-    /// row (LEVEL, CONNECT_BY_ISLEAF, CONNECT_BY_ISCYCLE: Oracle's NUMBER,
-    /// astrm FACTS_BATCH2_ORA_ARB F-02 39), when the dialect has
+    /// row (LEVEL, CONNECT_BY_ISLEAF, CONNECT_BY_ISCYCLE: Oracle's NUMBER),
+    /// when the dialect has
     /// hierarchical queries. A query block with START WITH / CONNECT BY
     /// connects its rows through a
     /// [`ConnectBy`](datafusion_expr::logical_plan::connect_by::ConnectBy).
@@ -908,7 +1021,7 @@ pub trait ContextProvider {
     /// default keeps the count as written, for the Limit's own typing:
     /// PostgreSQL's, which assigns it to bigint (rounding a fraction),
     /// refuses a negative count and bounds nothing for NULL. Oracle reads a
-    /// count as a NUMBER and `FLOOR`s it (astrm/ora/LANE_A/04): an
+    /// count as a NUMBER and `FLOOR`s it: an
     /// [`RowLimitingBound::Offset`] is `max(FLOOR(n), 0)` and a NULL one
     /// skips every row; a [`RowLimitingBound::Rows`] count is
     /// `max(FLOOR(n), 0)` and a NULL one keeps no row; a
@@ -981,14 +1094,6 @@ pub trait ContextProvider {
         _table_schema: &Schema,
         _value: &DataType,
     ) -> Option<Vec<String>> {
-        None
-    }
-
-    /// Gantry: adapt one INSERT source value for its target column before
-    /// planning — canonicalizing a flexible timestamp text literal, or
-    /// wrapping a value in a dialect conversion. `None` leaves the value as
-    /// written.
-    fn adapt_insert_value(&self, _value: &SQLExpr, _target: &Field) -> Option<SQLExpr> {
         None
     }
 
@@ -1224,6 +1329,28 @@ pub trait ContextProvider {
         Ok(None)
     }
 
+    /// Gantry: the typed bind of `expr` when it is one of the expressions
+    /// of the PL unit whose statement is being planned: an element of the
+    /// unit's collection (`v(i)`, `v(i).f`, `v(i)(j)`). PL/SQL evaluates
+    /// such an expression itself before the statement runs and the statement
+    /// reads it as one bind, so the unit answers by where `expr` is written,
+    /// never by what its names would denote in SQL. The planner asks before
+    /// planning a call, or a field or subscript access, as SQL. The default
+    /// answers no expression: a statement outside a PL unit has none.
+    fn pl_unit_expression(&self, _expr: &SQLExpr) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+
+    /// Gantry: the sequence pseudo-column the qualified name `ids` denotes,
+    /// asked only once no column of a query level in scope and no PL variable
+    /// answers to the name: Oracle's `seq.NEXTVAL` and `schema.seq.CURRVAL`,
+    /// where the qualifier names a sequence or a synonym of one. An error for
+    /// a pseudo-column whose qualifier names no sequence. The default answers
+    /// no name: a dialect without sequence pseudo-columns.
+    fn sequence_pseudo_column(&self, _ids: &[Ident]) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+
     /// Return overall configuration options
     fn options(&self) -> &ConfigOptions;
 
@@ -1285,6 +1412,35 @@ pub trait ExprPlanner: Debug + Send + Sync {
         _schema: &DFSchema,
     ) -> Result<PlannerResult<Expr>> {
         Ok(PlannerResult::Original(operand))
+    }
+
+    /// Gantry: plan Oracle's `operand IS DANGLING` over the planned operand,
+    /// which the result must evaluate once: whether the object a REF
+    /// addresses no longer exists, NULL for a NULL REF. `IS NOT DANGLING` is
+    /// the negation of the planned test. A planner refuses an operand that is
+    /// no REF. The default plans nothing; with no planner the predicate is
+    /// refused.
+    fn plan_dangling_test(
+        &self,
+        operand: Expr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        Ok(PlannerResult::Original(operand))
+    }
+
+    /// Gantry: plan `timestamp AT TIME ZONE zone` over the planned operands,
+    /// when the dialect gives the operator a meaning of its own for the
+    /// operand's type (Oracle's moves a TIMESTAMP or TIMESTAMP WITH TIME ZONE
+    /// to the zone and refuses a DATE). Each operand is evaluated once. The
+    /// default returns the operands, which are then planned as PostgreSQL's
+    /// `timezone(zone, timestamp)` when the catalog provides that function.
+    fn plan_at_time_zone(
+        &self,
+        timestamp: Expr,
+        zone: Expr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<(Expr, Expr)>> {
+        Ok(PlannerResult::Original((timestamp, zone)))
     }
 
     /// Plan the field access expression, such as `foo.bar`
@@ -1905,9 +2061,11 @@ pub struct RawCastExpr {
     pub cast_kind: sqlparser::ast::CastKind,
     pub expr: Expr,
     /// The field the written type declares, which the cast yields: its
-    /// metadata replaces whatever the source carried.
+    /// metadata replaces whatever the source carried. It is the cast's only
+    /// description of its target: the type planner records in it every part
+    /// of the declaration a planner decides by (the type's identity, its
+    /// modifiers, its array dimensions, the domain or enum it names).
     pub field: FieldRef,
-    pub sql_data_type: sqlparser::ast::DataType,
     pub format: Option<sqlparser::ast::CastFormat>,
 }
 

@@ -33,8 +33,8 @@ use datafusion_common::{
     plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlanBuilder, Operator, ScalarUDF, SortExpr, Subquery,
-    WindowFrame, WindowFunctionDefinition, expr,
+    AggregateUDF, Expr, ExprSchemable, LogicalPlanBuilder, Operator, ScalarUDF, SortExpr,
+    Subquery, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, expr,
     expr::{
         BinaryExpr, Case, NullTreatment, ScalarFunction, Unnest, WildcardOptions,
         WindowFunction,
@@ -47,7 +47,7 @@ use datafusion_expr::utils::{
 use sqlparser::ast::{
     AstBox as SQLBox, CastKind, DuplicateTreatment, Expr as SQLExpr,
     Function as SQLFunction, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
-    FunctionArgumentList, FunctionArguments, ObjectName, OracleVectorKeyword,
+    FunctionArgumentList, FunctionArguments, ListAggOnOverflow, ObjectName, OracleVectorKeyword,
     OrderByExpr, Spanned, Value, VectorUnconstrainedPosition, WindowSpec, WindowType,
 };
 use std::collections::BTreeMap;
@@ -140,6 +140,8 @@ struct FunctionArgs<'a> {
     distinct: bool,
     /// WITHIN GROUP clause, if any
     within_group: &'a [OrderByExpr],
+    /// LISTAGG's ON OVERFLOW clause, if any
+    on_overflow: Option<&'a ListAggOnOverflow>,
     /// Was the function called without parenthesis, i.e. could this also be a column reference?
     function_without_parentheses: bool,
 }
@@ -164,6 +166,7 @@ impl<'a> FunctionArgs<'a> {
                 null_treatment: null_treatment.cloned().map(convert_null_treatment),
                 distinct: false,
                 within_group,
+                on_overflow: None,
                 function_without_parentheses: matches!(args, FunctionArguments::None),
             });
         };
@@ -183,6 +186,7 @@ impl<'a> FunctionArgs<'a> {
 
         // Pull out argument handling
         let mut order_by = None;
+        let mut on_overflow = None;
         for clause in clauses {
             match clause {
                 FunctionArgumentClause::IgnoreOrRespectNulls(nt) => {
@@ -212,9 +216,9 @@ impl<'a> FunctionArgs<'a> {
                     );
                 }
                 FunctionArgumentClause::OnOverflow(overflow) => {
-                    return not_impl_err!(
-                        "Calling {name}: ON OVERFLOW not supported in function arguments: {overflow}"
-                    );
+                    if on_overflow.replace(overflow).is_some() {
+                        return plan_err!("Calling {name}: Duplicated ON OVERFLOW clause");
+                    }
                 }
                 FunctionArgumentClause::Having(having) => {
                     return not_impl_err!(
@@ -294,6 +298,7 @@ impl<'a> FunctionArgs<'a> {
             null_treatment: null_treatment.cloned().map(convert_null_treatment),
             distinct,
             within_group,
+            on_overflow,
             function_without_parentheses: false,
         })
     }
@@ -688,6 +693,7 @@ impl SqlToRel<'_> {
             null_treatment,
             distinct,
             within_group,
+            on_overflow,
             function_without_parentheses,
         } = function_args;
 
@@ -722,6 +728,21 @@ impl SqlToRel<'_> {
             resolved,
         };
 
+        // An aggregate whose WITHIN GROUP orders the values it aggregates
+        // (LISTAGG) is also an analytic function over a partition, and the
+        // one that takes an ON OVERFLOW clause; an ordered-set aggregate is
+        // neither.
+        let orders_its_values = (!within_group.is_empty() || on_overflow.is_some())
+            && self
+                .context_provider
+                .get_aggregate_meta(&name)
+                .is_some_and(|aggregate| aggregate_orders_its_values(&aggregate));
+        if on_overflow.is_some() && !orders_its_values {
+            return plan_err!(
+                "ON OVERFLOW is a clause of an aggregate whose WITHIN GROUP orders its values, which {name} is not"
+            );
+        }
+
         // A call that writes WITHIN GROUP is checked against the routine its
         // arguments and sort keys select before any family plans it.
         if !within_group.is_empty() {
@@ -732,7 +753,7 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             )?;
-            if over.is_some() {
+            if over.is_some() && !orders_its_values {
                 return plan_err!(
                     "OVER and WITHIN GROUP clause cannot be used together. \
                     OVER is for window functions, whereas WITHIN GROUP is for ordered set aggregate functions"
@@ -1099,10 +1120,38 @@ impl SqlToRel<'_> {
         if let Some((window, window_reference)) = window {
             let (partition_by, order_by, window_frame) =
                 self.plan_window_spec(&window, schema, planner_context)?;
+            // An analytic call with WITHIN GROUP aggregates its whole
+            // partition in the WITHIN GROUP order, so its OVER clause only
+            // partitions.
+            let (order_by, window_frame) = if within_group.is_empty() {
+                (order_by, window_frame)
+            } else {
+                if !window.order_by.is_empty() || window.window_frame.is_some() {
+                    return Err(sqlstate_datafusion_err(
+                        "42P20",
+                        "ORA-30487: ORDER BY not allowed here",
+                    ));
+                }
+                (
+                    self.order_by_to_sort_expr(
+                        within_group,
+                        schema,
+                        planner_context,
+                        false,
+                        None,
+                    )?,
+                    WindowFrame::new_bounds(
+                        WindowFrameUnits::Rows,
+                        WindowFrameBound::Preceding(ScalarValue::Null),
+                        WindowFrameBound::Following(ScalarValue::Null),
+                    ),
+                )
+            };
 
             if let Ok(fun) = self.find_window_func(&name) {
-                let (args, arg_names) =
+                let (mut args, arg_names) =
                     self.function_args_to_expr_with_names(args, schema, planner_context)?;
+                self.append_overflow_arguments(on_overflow, &mut args, schema, planner_context)?;
 
                 let resolved_args = if arg_names.iter().any(|name| name.is_some()) {
                     let signature = match &fun {
@@ -1179,20 +1228,25 @@ impl SqlToRel<'_> {
                 let supports_within_group = fm.supports_within_group_clause();
                 let uses_within_group = !within_group.is_empty();
 
-                // `f(*)` passes an ordered-set aggregate no argument.
-                let (mut args, mut arg_names): (Vec<Expr>, Vec<Option<String>>) = args
+                // `f(*)` passes an ordered-set aggregate no argument. The
+                // direct arguments of an ordered-set aggregate keep every
+                // argument the call wrote.
+                let mut args_with_names = Vec::with_capacity(args.len());
+                for arg in args
                     .iter()
                     .filter(|arg| !(uses_within_group && is_star_argument(arg)))
-                    .map(|arg| {
-                        self.sql_fn_arg_to_logical_expr_with_name(
-                            arg,
-                            schema,
-                            planner_context,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .unzip();
+                {
+                    let planned = self.sql_fn_arg_to_logical_expr_with_name(
+                        arg,
+                        schema,
+                        planner_context,
+                    )?;
+                    if uses_within_group || !self.call_discards(arg, &planned.0) {
+                        args_with_names.push(planned);
+                    }
+                }
+                let (mut args, mut arg_names): (Vec<Expr>, Vec<Option<String>>) =
+                    args_with_names.into_iter().unzip();
 
                 if !within_group.is_empty() && !supports_within_group {
                     return plan_err!(
@@ -1208,9 +1262,12 @@ impl SqlToRel<'_> {
                 } else {
                     order_by
                 };
-                // WITHIN GROUP prepends its sort keys to the direct arguments.
-                // A family can also contain ordinary aggregate overloads.
-                let order_by = if uses_within_group {
+                // WITHIN GROUP prepends its sort keys to the direct arguments
+                // of an ordered-set aggregate. A family can also contain
+                // ordinary aggregate overloads. An aggregate whose WITHIN
+                // GROUP orders the values it aggregates takes the sort keys
+                // as its ordering only.
+                let order_by = if uses_within_group && fm.within_group_arguments_are_direct() {
                     let (within_group_sorts, new_args, new_arg_names) = self
                         .extract_and_prepend_within_group_args(
                             written_order,
@@ -1282,6 +1339,13 @@ impl SqlToRel<'_> {
                 } else {
                     args
                 };
+                let mut resolved_args = resolved_args;
+                self.append_overflow_arguments(
+                    on_overflow,
+                    &mut resolved_args,
+                    schema,
+                    planner_context,
+                )?;
 
                 if distinct {
                     // DISTINCT reduces the input to its distinct argument
@@ -1644,6 +1708,10 @@ impl SqlToRel<'_> {
             }
             let (expr, _) =
                 self.sql_fn_arg_to_logical_expr_with_name(arg, schema, planner_context)?;
+            // An ordered-set aggregate's direct arguments are all its own.
+            if within_group.is_empty() && self.call_discards(arg, &expr) {
+                continue;
+            }
             call.args.push(expr);
             call.arg_spans
                 .push(crate::utils::convert_parser_span(arg.span()));
@@ -1670,9 +1738,24 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<Expr>> {
-        args.iter()
-            .map(|a| self.sql_fn_arg_to_logical_expr(a, schema, planner_context))
-            .collect::<Result<Vec<Expr>>>()
+        let mut exprs = Vec::with_capacity(args.len());
+        for arg in args {
+            let expr = self.sql_fn_arg_to_logical_expr(arg, schema, planner_context)?;
+            if !self.call_discards(arg, &expr) {
+                exprs.push(expr);
+            }
+        }
+        Ok(exprs)
+    }
+
+    /// Whether a call drops its argument `written`, planned as `planned`, from
+    /// its argument list ([`ContextProvider::call_discards_argument`]). Only a
+    /// positional argument is ever dropped.
+    ///
+    /// [`ContextProvider::call_discards_argument`]: crate::planner::ContextProvider::call_discards_argument
+    pub(crate) fn call_discards(&self, written: &FunctionArg, planned: &Expr) -> bool {
+        matches!(written, FunctionArg::Unnamed(FunctionArgExpr::Expr(_)))
+            && self.context_provider.call_discards_argument(planned)
     }
 
     pub(super) fn function_args_to_expr_with_names(
@@ -1681,15 +1764,16 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Vec<Expr>, Vec<Option<String>>)> {
-        let results: Result<Vec<(Expr, Option<String>)>> = args
-            .iter()
-            .map(|a| {
-                self.sql_fn_arg_to_logical_expr_with_name(a, schema, planner_context)
-            })
-            .collect();
-
-        let pairs = results?;
-        let (exprs, names): (Vec<Expr>, Vec<Option<String>>) = pairs.into_iter().unzip();
+        let mut exprs = Vec::with_capacity(args.len());
+        let mut names = Vec::with_capacity(args.len());
+        for arg in args {
+            let (expr, name) =
+                self.sql_fn_arg_to_logical_expr_with_name(arg, schema, planner_context)?;
+            if !self.call_discards(arg, &expr) {
+                exprs.push(expr);
+                names.push(name);
+            }
+        }
         Ok((exprs, names))
     }
 
@@ -1738,6 +1822,32 @@ impl SqlToRel<'_> {
             }
         }
         Ok((exprs, names))
+    }
+
+    /// The arguments an `ON OVERFLOW TRUNCATE [filler] WITH | WITHOUT COUNT`
+    /// clause appends to a LISTAGG call's measure and delimiter: the filler
+    /// (`'...'` when the clause writes none) and whether the count is
+    /// written, after a NULL delimiter when the call wrote none. `ON
+    /// OVERFLOW ERROR` is the aggregate's own behaviour and appends nothing.
+    fn append_overflow_arguments(
+        &self,
+        overflow: Option<&ListAggOnOverflow>,
+        args: &mut Vec<Expr>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<()> {
+        let Some(ListAggOnOverflow::Truncate { filler, with_count }) = overflow else {
+            return Ok(());
+        };
+        if args.len() == 1 {
+            args.push(Expr::Literal(ScalarValue::Utf8(None), None));
+        }
+        args.push(match filler {
+            Some(filler) => self.sql_expr_to_logical_expr(&**filler, schema, planner_context)?,
+            None => Expr::Literal(ScalarValue::Utf8(Some("...".to_owned())), None),
+        });
+        args.push(Expr::Literal(ScalarValue::Boolean(Some(*with_count)), None));
+        Ok(())
     }
 
     fn extract_and_prepend_within_group_args(
@@ -2009,7 +2119,7 @@ impl SqlToRel<'_> {
     pub(super) fn plan_scalar_subquery_aggregate(
         &self,
         query: &sqlparser::ast::Query,
-        aggregate: std::sync::Arc<datafusion_expr::AggregateUDF>,
+        aggregate: std::sync::Arc<AggregateUDF>,
         extra_args: Vec<Expr>,
         value_wrapper: Option<std::sync::Arc<ScalarUDF>>,
         schema: &DFSchema,
@@ -2298,6 +2408,12 @@ pub const VARIADIC_MARKER_FUNCTION: &str = "__dbl_variadic";
 /// Whether `arg` is the bare `*` of `count(*)`.
 fn is_star_argument(arg: &FunctionArg) -> bool {
     matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
+}
+
+/// Whether `aggregate`'s WITHIN GROUP orders the values it aggregates
+/// (LISTAGG) rather than supplying an ordered-set aggregate's input.
+fn aggregate_orders_its_values(aggregate: &AggregateUDF) -> bool {
+    aggregate.supports_within_group_clause() && !aggregate.within_group_arguments_are_direct()
 }
 
 /// PostgreSQL spells the Unicode normal form of `normalize(text, NFC)` as a

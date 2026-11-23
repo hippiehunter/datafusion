@@ -21,21 +21,18 @@
 //! [`MultiTableInsertSource`] every INTO clause reads. Its rows carry, beside
 //! the query's columns, one column per WHEN condition and one per sequence
 //! the INTO clauses draw, so each condition and each draw is computed once
-//! per source row: a row reaches exactly the clauses its routing picks
-//! (astrm FACTS F-27 MT-c, astrm/ora/LANE_K/09 M11), and every clause taking
-//! a row reads the one value each sequence drew for it, a sequence drawing
-//! for every source row whatever clause takes it (FACTS F-27 MT-b,
-//! astrm/ora/LANE_K/09 M1-M3, 10 I1 and I3).
+//! per source row: a row reaches exactly the clauses its routing picks, and
+//! every clause taking a row reads the one value each sequence drew for it, a
+//! sequence drawing for every source row whatever clause takes it.
 //!
 //! Each INTO clause is then an ordinary INSERT of its VALUES, bound over the
 //! source's columns by their names (the query's own relation names are out
-//! of scope there: 09 M12), into its own target, which keeps the target's
+//! of scope there), into its own target, which keeps the target's
 //! column mapping, defaults, coercion, triggers and constraints. Two equal
-//! clauses are two writes (FACTS F-27 MT-a).
+//! clauses are two writes.
 
 use std::sync::Arc;
 
-use arrow::datatypes::Field;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DataFusionError, Result};
@@ -332,8 +329,7 @@ impl SqlToRel<'_> {
                     .as_ref()
                     .and_then(|generated| generated.explicit_default(&name)),
                 Some(value) => {
-                    let field = table_schema.field_with_name(&name).ok();
-                    Some(self.bind_multitable_value(value, field, row_schema, planner_context)?)
+                    Some(self.bind_over_source_rows(value, row_schema, planner_context)?)
                 }
             };
             if let Some(value) = value {
@@ -370,23 +366,8 @@ impl SqlToRel<'_> {
         })
     }
 
-    /// `value`, written in an INTO clause's VALUES for the column `field`,
-    /// bound over the source rows.
-    fn bind_multitable_value(
-        &self,
-        value: &SQLExpr,
-        field: Option<&Field>,
-        row_schema: &DFSchema,
-        planner_context: &mut PlannerContext,
-    ) -> Result<Expr> {
-        let adapted =
-            field.and_then(|field| self.context_provider.adapt_insert_value(value, field));
-        self.bind_over_source_rows(adapted.as_ref().unwrap_or(value), row_schema, planner_context)
-    }
-
     /// `expr`, written in a WHEN condition or a VALUES list, bound over the
-    /// source rows. Neither is a query block: ROWNUM numbers no rows there
-    /// (astrm/ora/LANE_K/09 M13).
+    /// source rows. Neither is a query block: ROWNUM numbers no rows there.
     fn bind_over_source_rows(
         &self,
         expr: &SQLExpr,

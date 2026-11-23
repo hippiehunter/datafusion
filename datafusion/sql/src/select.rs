@@ -477,8 +477,7 @@ impl SqlToRel<'_> {
         // later clause reads the number. A hierarchical block connects its
         // rows before the WHERE clause filters them, ordering siblings by its
         // ORDER SIBLINGS BY, which orders nothing else. A PL variable named
-        // ROWNUM hides the pseudocolumn (astrm/ora/LANE_C/F15_scalar_binds
-        // B3).
+        // ROWNUM hides the pseudocolumn.
         let counter = match self.query_block_counter(select, query_order_by) {
             Some(counter) if self.names_pl_variable(counter.name())? => None,
             counter => counter,
@@ -639,10 +638,10 @@ impl SqlToRel<'_> {
 
         // Optionally the HAVING expression. A dialect whose HAVING reads the
         // select list's output names (Oracle, where a name an output column
-        // and a PL variable share is the column: astrm/ora/LANE_B/22 HA1)
+        // and a PL variable share is the column)
         // plans it over the FROM clause's and the output's columns;
         // PostgreSQL reads the FROM clause's columns only, so such a name is
-        // the variable (astrm/ora/LANE_C/F15_scalar_binds_pg H1).
+        // the variable.
         let having_reads_output = self.context_provider.having_reads_output_names();
         let having_schema = if having_reads_output {
             &combined_schema
@@ -1342,6 +1341,80 @@ impl SqlToRel<'_> {
         Ok((plan, vec![]))
     }
 
+    /// The select list `items` and the WHERE condition `selection` of a query
+    /// level whose FROM clause is the planned relation `input`, planned as a
+    /// query level plans its own over the plan of its FROM clause: the
+    /// condition over `input`'s rows, each item over the rows the condition
+    /// keeps, and a set-returning function of the list as an unnest of its
+    /// members, so an input row yields none to many output rows. `carried`,
+    /// expressions the engine planned over `input` (an input row's identity),
+    /// lead the output, beside each output row the input row it came from.
+    /// This is how an engine plans expressions written as SQL over rows it
+    /// supplies itself, with no SQL text of its own around them.
+    ///
+    /// A select list over its input's rows produces its rows from each input
+    /// row alone: an aggregate or a window function, which reads many rows
+    /// to produce one, is refused.
+    pub fn plan_select_items_over(
+        &self,
+        input: LogicalPlan,
+        carried: Vec<Expr>,
+        items: &[SelectItem],
+        selection: Option<&SQLExpr>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let enclosing_relations = planner_context.enter_select_scope();
+        let enclosing_marks = planner_context.replace_outer_join_marks(None);
+        let enclosing_hierarchy = planner_context.hierarchy.take();
+        let plan =
+            self.select_items_over(input, carried, items, selection, planner_context);
+        planner_context.hierarchy = enclosing_hierarchy;
+        planner_context.replace_outer_join_marks(enclosing_marks);
+        planner_context.leave_select_scope(enclosing_relations);
+        plan
+    }
+
+    /// [`Self::plan_select_items_over`] inside the select scope it opens.
+    fn select_items_over(
+        &self,
+        input: LogicalPlan,
+        carried: Vec<Expr>,
+        items: &[SelectItem],
+        selection: Option<&SQLExpr>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let plan = self.plan_selection_ref(selection, input, planner_context)?;
+        let prepared = self.prepare_select_exprs_ref(&plan, items, false, planner_context)?;
+        let select_exprs = carried
+            .into_iter()
+            .map(SelectExpr::Expression)
+            .map(Ok)
+            .chain(prepared.exprs.into_iter().map(|select_expr| match select_expr {
+                SelectExpr::Expression(expr) => hoist_outer_level_aggregates(
+                    expr,
+                    plan.schema().as_ref(),
+                    planner_context,
+                )
+                .map(SelectExpr::Expression),
+                other => Ok(other),
+            }))
+            .collect::<Result<Vec<_>>>()?;
+        let select_exprs = self.project(plan.clone(), select_exprs)?.expressions();
+        if !find_aggregate_exprs(select_exprs.iter()).is_empty() {
+            return Err(sqlstate_datafusion_err(
+                "42803",
+                "aggregate functions are not allowed in a select list over supplied rows",
+            ));
+        }
+        if !find_window_exprs(select_exprs.iter()).is_empty() {
+            return Err(sqlstate_datafusion_err(
+                "42P20",
+                "window functions are not allowed in a select list over supplied rows",
+            ));
+        }
+        self.try_process_unnest(plan, select_exprs)
+    }
+
     /// Try converting Expr(Unnest(Expr)) to Projection/Unnest/Projection
     pub(super) fn try_process_unnest(
         &self,
@@ -1972,7 +2045,9 @@ impl SqlToRel<'_> {
     /// prefer them to input columns, and an enclosing query refers to the
     /// column by them, as `SELECT nextval('s')` is a column `nextval` and
     /// `SELECT 1` one named `?column?`. A column reference keeps its column's
-    /// name and qualifier. Items that share a label all take it, as two
+    /// name and qualifier, except a system column carrying a pseudocolumn,
+    /// which takes the pseudocolumn's name (Oracle's ROWID). Items that share
+    /// a label all take it, as two
     /// `count(...)` calls are both a column `count`: the projection gives each
     /// repeated name after the first the `name:N` field name every repeated
     /// output takes, which keeps the schema unambiguous and which a result
@@ -1987,9 +2062,13 @@ impl SqlToRel<'_> {
             .iter()
             .zip(prepared.iter())
             .map(|(item, prepared)| match (item, prepared) {
+                // A pseudocolumn the dialect carries in a system column is
+                // a result column of its own name.
+                (SelectItem::UnnamedExpr(_), SelectExpr::Expression(Expr::Column(column))) => {
+                    self.context_provider.system_column_output_name(&column.name)
+                }
                 (SelectItem::UnnamedExpr(expression), SelectExpr::Expression(expr))
-                    if !matches!(expr, Expr::Column(_))
-                        && !unnests_struct(expr, input_schema) =>
+                    if !unnests_struct(expr, input_schema) =>
                 {
                     self.context_provider
                         .implicit_output_column_name(expression)

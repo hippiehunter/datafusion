@@ -58,7 +58,7 @@
 //! ([`RowCounter::counter_variable`]).
 //!
 //! A query block correlated with an enclosing query is evaluated once for
-//! each enclosing row (FACTS_BATCH2_ORA_ARB F-02 46). Decorrelation evaluates
+//! each enclosing row. Decorrelation evaluates
 //! it once for every enclosing row together: the hierarchy's input gains the
 //! correlation values each row is read for, and its expressions read those
 //! columns where they read the enclosing row. The hierarchy then connects,

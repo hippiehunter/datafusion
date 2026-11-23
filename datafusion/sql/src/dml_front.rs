@@ -18,20 +18,18 @@
 //! DML front-end semantics resolved during planning, driven by the host
 //! through [`ContextProvider`]: generated-column write rejection and
 //! UPDATE-time recomputation, narrowing an INSERT to the columns its VALUES
-//! actually write, per-value adaptation of INSERT source literals, and
-//! Oracle's `IGNORE_ROW_ON_DUPKEY_INDEX` hint.
+//! actually write, and Oracle's `IGNORE_ROW_ON_DUPKEY_INDEX` hint.
 //!
 //! [`ContextProvider`]: crate::planner::ContextProvider
 
 use crate::planner::{ContextProvider, DmlGeneratedColumns};
-use arrow::datatypes::Fields;
 use datafusion_common::Result;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_expr::{Expr, LogicalPlan, UniqueIndexArbiter};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, AstBox, Expr as SQLExpr, Ident, MergeAction,
-    MergeClause, MergeInsertKind, ObjectName, OnConflict as SqlOnConflict,
-    OverridingKind, Query, SelectItem, SetExpr, Value,
+    Assignment, AssignmentTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
+    MergeInsertKind, ObjectName, OnConflict as SqlOnConflict, OverridingKind, Query,
+    SetExpr, Value,
 };
 use sqlparser::optimizer_hints::{HintArgument, OptimizerHint, OptimizerHintDirective};
 
@@ -314,8 +312,7 @@ fn is_default_identifier_expr(expr: &SQLExpr) -> bool {
 }
 
 /// The name of Oracle's hint that has an INSERT skip, rather than refuse,
-/// each row whose key one named unique index of the target already holds
-/// (astrm FACTS_BATCH2_ORA_CKPSI F-27 109-114, astrm/ora/LANE_K/09 and 11).
+/// each row whose key one named unique index of the target already holds.
 /// The parser keeps every hint's name in upper case.
 const IGNORE_ROW_ON_DUPKEY_INDEX: &str = "IGNORE_ROW_ON_DUPKEY_INDEX";
 
@@ -483,94 +480,5 @@ pub(crate) fn dupkey_hint_arbiter(
             "42601",
             "ORA-38915: Multiple indexes in change or ignore duplicate key hint",
         )),
-    }
-}
-
-/// Adapt INSERT source values to their target columns through the host's
-/// [`ContextProvider::adapt_insert_value`] — VALUES rows and SELECT
-/// projections positionally, set-operation arms recursively. `None` when
-/// nothing changes.
-///
-/// [`ContextProvider::adapt_insert_value`]: crate::planner::ContextProvider::adapt_insert_value
-pub(crate) fn adapt_insert_source_values(
-    provider: &dyn ContextProvider,
-    source: &Query,
-    fields: &Fields,
-    wildcard_width: WildcardWidth<'_>,
-) -> Option<Query> {
-    let adapted = adapt_set_expr(provider, source.body.as_ref(), fields, wildcard_width)?;
-    let mut source = source.clone();
-    *source.body = adapted;
-    Some(source)
-}
-
-fn adapt_set_expr(
-    provider: &dyn ContextProvider,
-    body: &SetExpr,
-    fields: &Fields,
-    wildcard_width: WildcardWidth<'_>,
-) -> Option<SetExpr> {
-    match body {
-        SetExpr::Values(values) => {
-            let mut changed = false;
-            let mut values = values.clone();
-            for row in &mut values.rows {
-                let positions = values_item_positions(row, wildcard_width);
-                for (position, value) in positions.into_iter().zip(row.iter_mut()) {
-                    if matches!(value, SQLExpr::QualifiedWildcard(..)) {
-                        continue;
-                    }
-                    let Some(field) = fields.get(position) else {
-                        continue;
-                    };
-                    if let Some(adapted) = provider.adapt_insert_value(value, field) {
-                        *value = adapted;
-                        changed = true;
-                    }
-                }
-            }
-            changed.then(|| SetExpr::Values(values))
-        }
-        SetExpr::Select(select) => {
-            let mut changed = false;
-            let mut select = select.clone();
-            for (position, item) in select.projection.iter_mut().enumerate() {
-                let Some(field) = fields.get(position) else {
-                    continue;
-                };
-                // A wildcard fills as many positions as its relation has
-                // columns, which only planning knows: the items after it
-                // write positions this list cannot tell.
-                let expr = match item {
-                    SelectItem::UnnamedExpr(expr) => expr,
-                    SelectItem::ExprWithAlias { expr, .. } => expr,
-                    SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => break,
-                };
-                if let Some(adapted) = provider.adapt_insert_value(expr, field) {
-                    *expr = adapted;
-                    changed = true;
-                }
-            }
-            changed.then(|| SetExpr::Select(select))
-        }
-        SetExpr::SetOperation {
-            op,
-            set_quantifier,
-            left,
-            right,
-        } => {
-            let adapted_left = adapt_set_expr(provider, left, fields, wildcard_width);
-            let adapted_right = adapt_set_expr(provider, right, fields, wildcard_width);
-            if adapted_left.is_none() && adapted_right.is_none() {
-                return None;
-            }
-            Some(SetExpr::SetOperation {
-                op: *op,
-                set_quantifier: *set_quantifier,
-                left: AstBox::new(adapted_left.unwrap_or_else(|| (**left).clone())),
-                right: AstBox::new(adapted_right.unwrap_or_else(|| (**right).clone())),
-            })
-        }
-        _ => None,
     }
 }

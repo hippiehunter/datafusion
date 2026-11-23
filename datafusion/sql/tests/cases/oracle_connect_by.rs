@@ -18,8 +18,7 @@
 //! Oracle's hierarchical query block planned as a `ConnectBy`: which WHERE
 //! conjuncts filter its rows and which its output, where each hierarchical
 //! operator binds and plans as, and Oracle's errors where a clause does not
-//! allow one (astrm FACTS F-02, FACTS_BATCH2_ORA_ARB F-02 37-46,
-//! astrm/ora/LANE_A/08-10).
+//! allow one.
 
 use std::sync::Arc;
 
@@ -213,7 +212,7 @@ fn a_condition_without_prior_generates_rows() {
     assert!(generator.spec().prior.is_empty());
     assert!(generator.spec().start_with.is_none());
     assert!(!reads_prior(&generator.spec().condition));
-    // LEVEL is one value wherever it is written (S2-1): the hierarchy's
+    // LEVEL is one value wherever it is written: the hierarchy's
     // column in WHERE, ORDER BY and the select list.
     let plan = planned("SELECT LEVEL * 2 FROM j1 WHERE LEVEL > 1 CONNECT BY LEVEL <= 4 ORDER BY LEVEL DESC");
     assert_eq!(filters(&plan, true), vec!["__connect_by_level > Int64(1)"]);
@@ -221,7 +220,6 @@ fn a_condition_without_prior_generates_rows() {
 
 #[test]
 fn where_conjuncts_joining_two_relations_filter_the_rows_before_the_hierarchy() {
-    // astrm/ora/LANE_A/08 W1, W2, W7.
     let plan = planned(
         "SELECT j1_id FROM j1, j2 WHERE j1_id = j2_id AND j2_string = 'x' AND j1_id <= j2_id + 5 \
          START WITH j1_id = 1 CONNECT BY PRIOR j1_id = j1_id - 1",
@@ -258,7 +256,7 @@ fn the_select_list_reads_the_hierarchy_values_and_a_wildcard_does_not() {
 
 #[test]
 fn rownum_in_connect_by_makes_the_hierarchy_number_its_rows() {
-    // astrm/ora/LANE_A/08 N3: the WHERE clause decides the counted rows.
+    // The WHERE clause decides the counted rows.
     let plan = planned("SELECT ROWNUM, LEVEL FROM j1 WHERE j1_id > 1 CONNECT BY ROWNUM <= 4");
     let [found] = hierarchies(&plan).try_into().expect("one hierarchy");
     let numbering = found.spec().numbering.clone().expect("numbered");
@@ -308,7 +306,7 @@ fn oracle_refuses_an_operator_where_its_clause_does_not_allow_it() {
         ("SELECT j1_id FROM j1 ORDER SIBLINGS BY j1_id", "ORA-30929"),
         ("SELECT COUNT(*) FROM j1 CONNECT BY PRIOR j1_id = j1_id GROUP BY j1_id ORDER SIBLINGS BY 1", "ORA-30929"),
         ("SELECT j1_id, LEVEL lv FROM j1 CONNECT BY PRIOR j1_id = j1_id ORDER SIBLINGS BY lv", "ORA-00976"),
-        // LEVEL binds to its own query level (FACTS_BATCH2_ORA_ARB F-02 37).
+        // LEVEL binds to its own query level.
         ("SELECT j1_id, (SELECT LEVEL FROM j2) FROM j1 CONNECT BY PRIOR j1_id = j1_id", "ORA-01788"),
     ] {
         let message = refused(sql);
@@ -318,7 +316,7 @@ fn oracle_refuses_an_operator_where_its_clause_does_not_allow_it() {
 
 #[test]
 fn a_hierarchy_reading_an_enclosing_row_reads_it_as_an_outer_reference() {
-    // FACTS_BATCH2_ORA_ARB F-02 46: START WITH and the CONNECT BY condition
+    // START WITH and the CONNECT BY condition
     // read the enclosing row; decorrelation partitions the hierarchy by it.
     let plan = planned(
         "SELECT j1_id, (SELECT COUNT(*) FROM j2 START WITH j2_id = j1.j1_id \

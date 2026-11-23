@@ -27,6 +27,7 @@ use std::sync::Arc;
 use crate::expr_fn::binary_expr;
 use crate::function::WindowFunctionSimplification;
 use crate::logical_plan::Subquery;
+use crate::planning_values::BoundValue;
 use crate::{AggregateUDF, Volatility};
 use crate::{
     ExprSchemable, Operator, Signature, WindowFrame, WindowFrameBound, WindowFrameUnits,
@@ -1421,12 +1422,56 @@ impl AllExpr {
 ///
 /// The type of these parameters is inferred using [`Expr::infer_placeholder_types`]
 /// or can be specified directly using `PREPARE` statements.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Hash, Debug)]
+///
+/// While its statement is planned, a placeholder may carry the value it
+/// stands for ([`Self::bound`]). Planning reaches that value only through
+/// [`Expr::constant`], which records the read in the value's
+/// [`PlanningValues`](crate::planning_values::PlanningValues); a plan that
+/// never read it is valid for every value. The bound value is not part of the
+/// placeholder's identity: equality, ordering, hashing, `Display` and `Debug`
+/// see only [`Self::id`] and [`Self::field`], so a plan built with a value is
+/// the same plan as one built without it, and
+/// [`LogicalPlan::unbind_placeholders`](crate::LogicalPlan::unbind_placeholders)
+/// removes every bound value before a plan outlives its planning. Physical
+/// planning treats a bound placeholder exactly as an unbound one.
+#[derive(Clone)]
 pub struct Placeholder {
     /// The identifier of the parameter, including the leading `$` (e.g, `"$1"` or `"$foo"`)
     pub id: String,
     /// The type the parameter will be filled in with
     pub field: Option<FieldRef>,
+    /// The value the parameter stands for while its statement is planned.
+    pub bound: Option<BoundValue>,
+}
+
+impl PartialEq for Placeholder {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.field == other.field
+    }
+}
+
+impl Eq for Placeholder {}
+
+impl PartialOrd for Placeholder {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        (&self.id, &self.field).partial_cmp(&(&other.id, &other.field))
+    }
+}
+
+impl Hash for Placeholder {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.field.hash(state);
+    }
+}
+
+impl fmt::Debug for Placeholder {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Placeholder")
+            .field("id", &self.id)
+            .field("field", &self.field)
+            .finish()
+    }
 }
 
 impl Placeholder {
@@ -1436,12 +1481,26 @@ impl Placeholder {
         Self {
             id,
             field: data_type.map(|dt| Arc::new(Field::new("", dt, true))),
+            bound: None,
         }
     }
 
     /// Create a new Placeholder expression from a Field
     pub fn new_with_field(id: String, field: Option<FieldRef>) -> Self {
-        Self { id, field }
+        Self {
+            id,
+            field,
+            bound: None,
+        }
+    }
+
+    /// A placeholder that stands for `bound` while its statement is planned.
+    pub fn new_bound(id: String, field: Option<FieldRef>, bound: BoundValue) -> Self {
+        Self {
+            id,
+            field,
+            bound: Some(bound),
+        }
     }
 }
 
@@ -2150,6 +2209,26 @@ impl Expr {
     pub fn is_volatile(&self) -> bool {
         self.exists(|expr| Ok(expr.is_volatile_node()))
             .expect("exists closure is infallible")
+    }
+
+    /// The constant value this expression is, for planning code that decides
+    /// something from it: a literal's value, or the value a bound placeholder
+    /// stands for ([`Placeholder::bound`]), which this records as read so the
+    /// plan is known to hold only for that value. Any other expression,
+    /// including an unbound placeholder, is `None`.
+    ///
+    /// Call this only where the value decides the plan. Code that merely
+    /// checks whether an operand is a constant without using its value should
+    /// match on the expression instead, so a bound placeholder stays a
+    /// parameter.
+    pub fn constant(&self) -> Option<&ScalarValue> {
+        match self {
+            Expr::Literal(value, _) => Some(value),
+            Expr::Placeholder(Placeholder {
+                bound: Some(bound), ..
+            }) => Some(bound.value()),
+            _ => None,
+        }
     }
 
     /// Recursively find all [`Expr::Placeholder`] expressions, and
@@ -2888,7 +2967,7 @@ impl HashNode for Expr {
 // Modifies expr to match the DataType, metadata, and nullability of other if it is
 // a placeholder with previously unspecified type information (i.e., most placeholders)
 fn rewrite_placeholder(expr: &mut Expr, other: &Expr, schema: &DFSchema) -> Result<()> {
-    if let Expr::Placeholder(Placeholder { id: _, field }) = expr
+    if let Expr::Placeholder(Placeholder { field, .. }) = expr
         && field.is_none()
     {
         let other_field = other.to_field(schema);
@@ -3883,18 +3962,9 @@ mod test {
         // SELECT * FROM employees WHERE department_id IN ($1, $2, $3);
         let column = col("department_id");
         let param_placeholders = vec![
-            Expr::Placeholder(Placeholder {
-                id: "$1".to_string(),
-                field: None,
-            }),
-            Expr::Placeholder(Placeholder {
-                id: "$2".to_string(),
-                field: None,
-            }),
-            Expr::Placeholder(Placeholder {
-                id: "$3".to_string(),
-                field: None,
-            }),
+            Expr::Placeholder(Placeholder::new_with_field("$1".to_string(), None)),
+            Expr::Placeholder(Placeholder::new_with_field("$2".to_string(), None)),
+            Expr::Placeholder(Placeholder::new_with_field("$3".to_string(), None)),
         ];
         let in_list = Expr::InList(InList {
             expr: Box::new(column),
@@ -3942,10 +4012,10 @@ mod test {
 
         let like = Like {
             expr: Box::new(col("name")),
-            pattern: Box::new(Expr::Placeholder(Placeholder {
-                id: "$1".to_string(),
-                field: None,
-            })),
+            pattern: Box::new(Expr::Placeholder(Placeholder::new_with_field(
+                "$1".to_string(),
+                None,
+            ))),
             negated: false,
             case_insensitive: false,
             escape_char: None,

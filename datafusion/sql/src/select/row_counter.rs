@@ -23,15 +23,14 @@
 //! the rows every later clause of the block reads, so the select list,
 //! GROUP BY, HAVING, the aggregates, the analytic functions and ORDER BY
 //! read the number each row took, before they group, sort or remove
-//! duplicates (astrm FACTS F-01 A13, A14, A19; FACTS_BATCH2_ORA_ARB F-01
-//! 29). A `*` of the block does not return it.
+//! duplicates. A `*` of the block does not return it.
 //!
 //! The WHERE clause is planned over the numbered rows. Its conjuncts that do
 //! not read the counter filter the rows before they are numbered: a row they
 //! reject is rejected whatever its number, so it takes none. The conjuncts
 //! that read the counter are the counter's condition, decided row by row
-//! with the number the row would take (astrm FACTS F-01 A1-A12, A21, A22,
-//! A25). A subquery such a conjunct reads is computed for each row before
+//! with the number the row would take. A subquery such a conjunct reads is
+//! computed for each row before
 //! the row is numbered: a subquery numbers its own rows, so its value does
 //! not depend on the counter. A correlated block's correlation conjuncts
 //! filter the rows first like any other conjunct that does not read the
@@ -39,7 +38,7 @@
 //! [`RowCounter::partition_by`]).
 //!
 //! ROWNUM is a pseudocolumn only where it is written unquoted and
-//! unqualified (`"ROWNUM"` and `t.ROWNUM` name columns, A20, A26), and only
+//! unqualified (`"ROWNUM"` and `t.ROWNUM` name columns), and only
 //! in a block whose FROM clause provides no column of that name.
 
 use std::collections::HashMap;
@@ -152,8 +151,7 @@ impl SqlToRel<'_> {
     /// `rows`) keeps: a filter, or, over rows [`Self::number_dml_rows`]
     /// numbered, the counter whose condition it is, as a query block's WHERE
     /// clause numbers its rows. The numbered rows keep the counter column, so
-    /// a SET list reads the number each row took (astrm FACTS F-01 A16,
-    /// A17).
+    /// a SET list reads the number each row took.
     pub(crate) fn qualify_dml_rows(
         &self,
         rows: LogicalPlan,
@@ -202,8 +200,8 @@ pub(super) fn counter_out_of_wildcards(
 ///
 /// A conjunct that reads a column of an enclosing query and not the counter
 /// filters the rows first too: the block is then a correlated subquery,
-/// which numbers its rows afresh for each row of the enclosing query (astrm
-/// ora/LANE_A/05 R8-R11), and a row it rejects takes no number in that
+/// which numbers its rows afresh for each row of the enclosing query, and a
+/// row it rejects takes no number in that
 /// evaluation. Decorrelation numbers the rows of each correlation value
 /// apart (the counter's partition keys), so the filter stays beneath the
 /// counter and becomes the join of the rows with the correlation values.

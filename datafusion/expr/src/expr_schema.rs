@@ -640,13 +640,11 @@ impl ExprSchemable for Expr {
                     .map(|(f, d)| f.retyped(d))
                     .collect::<Vec<FieldRef>>();
 
-                let arguments = args
-                    .iter()
-                    .map(|e| match e {
-                        Expr::Literal(sv, _) => Some(sv),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
+                // A function may choose its result type from a constant
+                // argument, so each constant argument is handed over through
+                // `Expr::constant`, which records a bound placeholder's value
+                // as read: the plan is then valid only for that value.
+                let arguments = args.iter().map(Expr::constant).collect::<Vec<_>>();
                 let args = ReturnFieldArgs {
                     arg_fields: &new_fields,
                     scalar_arguments: &arguments,
@@ -662,8 +660,7 @@ impl ExprSchemable for Expr {
                 .to_field(schema)
                 .map(|(_, source)| cast_output_field(&source, field, true)),
             Expr::Placeholder(Placeholder {
-                id: _,
-                field: Some(field),
+                field: Some(field), ..
             }) => Ok(placeholder_value_field(field).renamed(&schema_name)),
             Expr::Case(case) => {
                 // CASE unifies its branch types, and extension typing (e.g.
@@ -991,10 +988,16 @@ fn coercion_error(
 mod tests {
     use std::collections::HashMap;
 
+    use std::any::Any;
+
     use super::*;
     use crate::expr_fn::{in_subquery, not_in_subquery};
     use crate::logical_plan::table_scan;
-    use crate::{Operator, and, col, lit, not, or, out_ref_col_with_metadata, when};
+    use crate::planning_values::{BoundValue, PlanningValues};
+    use crate::{
+        ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+        Volatility, and, col, lit, not, or, out_ref_col_with_metadata, when,
+    };
 
     use arrow::datatypes::Schema;
 
@@ -1451,6 +1454,108 @@ mod tests {
         fn field_from_column(&self, _col: &Column) -> Result<&FieldRef> {
             Ok(&self.field)
         }
+    }
+
+    /// A function whose result type is chosen by its second argument's
+    /// value: `Decimal128(38, scale)` for a constant integer scale, `Float64`
+    /// for any other argument.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct ScaledByConstant {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for ScaledByConstant {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "scaled_by_constant"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Float64)
+        }
+
+        fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+            let data_type = match args.scalar_arguments.get(1) {
+                Some(Some(ScalarValue::Int64(Some(scale)))) => {
+                    DataType::Decimal128(38, i8::try_from(*scale).unwrap())
+                }
+                _ => DataType::Float64,
+            };
+            Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            plan_err!("scaled_by_constant is only typed, never invoked")
+        }
+    }
+
+    fn scaled_by_constant(args: Vec<Expr>) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(
+            Arc::new(ScalarUDF::from(ScaledByConstant {
+                signature: Signature::any(2, Volatility::Immutable),
+            })),
+            args,
+        ))
+    }
+
+    fn bound_parameter(values: &Arc<PlanningValues>, ordinal: u32) -> Expr {
+        let data_type = values.values_unrecorded()[ordinal as usize].data_type();
+        Expr::Placeholder(Placeholder::new_bound(
+            format!("${}", ordinal + 1),
+            Some(Arc::new(Field::new("", data_type, true))),
+            BoundValue::new(Arc::clone(values), ordinal).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn a_result_type_chosen_by_a_bound_argument_records_the_read() {
+        let values = Arc::new(PlanningValues::new(Arc::from(vec![
+            ScalarValue::Float64(Some(1.5)),
+            ScalarValue::Int64(Some(2)),
+        ])));
+        let schema = MockExprSchema::new();
+
+        // Typing a bound placeholder on its own reads no value.
+        let (_, field) = bound_parameter(&values, 1).to_field(&schema).unwrap();
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert!(values.reads().is_empty());
+
+        // A function call hands its constant arguments' values over, so the
+        // bound arguments are recorded and the type follows the value.
+        let call = scaled_by_constant(vec![
+            bound_parameter(&values, 0),
+            bound_parameter(&values, 1),
+        ]);
+        let (_, field) = call.to_field(&schema).unwrap();
+        assert_eq!(field.data_type(), &DataType::Decimal128(38, 2));
+        assert_eq!(values.reads().ordinals().collect::<Vec<_>>(), vec![0, 1]);
+
+        // The same call over unbound placeholders is typed generically.
+        let unbound = |id: &str, data_type: DataType| {
+            Expr::Placeholder(Placeholder::new_with_field(
+                id.to_string(),
+                Some(Arc::new(Field::new("", data_type, true))),
+            ))
+        };
+        let generic = scaled_by_constant(vec![
+            unbound("$1", DataType::Float64),
+            unbound("$2", DataType::Int64),
+        ]);
+        assert_eq!(generic, call, "a bound value is not part of the call");
+        let (_, field) = generic.to_field(&schema).unwrap();
+        assert_eq!(field.data_type(), &DataType::Float64);
+
+        // A literal argument is a constant as before.
+        let literal = scaled_by_constant(vec![lit(1.5f64), lit(3i64)]);
+        let (_, field) = literal.to_field(&schema).unwrap();
+        assert_eq!(field.data_type(), &DataType::Decimal128(38, 3));
     }
 
     #[test]

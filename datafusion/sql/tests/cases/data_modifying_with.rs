@@ -207,7 +207,6 @@ fn a_merge_item_is_a_write_of_the_statement() {
     assert!(producer.has_returning(), "{sql}");
 }
 
-/// FACTS: astrm/ora/LANE_K/07_dml_cte.out D1-D4, D7, D9, D10, D12.
 #[test]
 fn a_write_only_in_the_statements_own_list() {
     let top_level = "WITH clause containing a data-modifying statement must be at the top level";
@@ -254,9 +253,7 @@ fn a_write_only_in_the_statements_own_list() {
 }
 
 /// A reference to a write without a `RETURNING` list reads no rows,
-/// whatever the reference asks of it; a nested list may shadow the name.
-/// FACTS: astrm/ora/LANE_K/07_dml_cte.out D8, E (MERGE).
-#[test]
+/// whatever the reference asks of it; a nested list may shadow the name.#[test]
 fn a_write_without_returning_cannot_be_read() {
     for write in [
         "INSERT INTO j1 VALUES (1, 'a')",

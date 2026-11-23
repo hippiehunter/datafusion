@@ -176,14 +176,15 @@ impl SqlToRel<'_> {
         let mut arg_names: Vec<Option<String>> = Vec::new();
         let mut planned: Vec<Expr> = Vec::new();
         for arg in args {
-            arg_names.push(match &arg {
+            let name = match &arg {
                 FunctionArg::Named { name, .. } => Some(name.value.clone()),
                 FunctionArg::ExprNamed {
                     name: SQLExpr::Identifier(name),
                     ..
                 } => Some(name.value.clone()),
                 _ => None,
-            });
+            };
+            let positional = matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(_)));
             let expr = match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
                 | FunctionArg::Variadic(FunctionArgExpr::Expr(expr))
@@ -199,6 +200,10 @@ impl SqlToRel<'_> {
                     return plan_err!("Unsupported function argument: {other:?}");
                 }
             };
+            if positional && self.context_provider.call_discards_argument(&expr) {
+                continue;
+            }
+            arg_names.push(name);
             // Every column in a function argument refers to the preceding
             // (implicit-lateral) FROM items.
             planned.push(outer_references_of(expr, schema)?);

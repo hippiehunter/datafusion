@@ -18,8 +18,7 @@
 //! Oracle's ROWNUM planned as the row counter of its query block
 //! (`RowCounter`): which block numbers its rows, which WHERE conjuncts
 //! decide the numbering and which filter the rows before it, and which
-//! clauses read the number (astrm FACTS F-01, FACTS_BATCH2_ORA_ARB F-01,
-//! astrm/ora/LANE_A/05).
+//! clauses read the number.
 
 use std::sync::Arc;
 
@@ -151,14 +150,14 @@ fn output_names(plan: &LogicalPlan) -> Vec<String> {
 
 #[test]
 fn a_block_that_reads_rownum_numbers_its_rows_once() {
-    // F-01 A13: the select list reads the number, the ORDER BY sorts the
+    // The select list reads the number, the ORDER BY sorts the
     // numbered rows.
     let plan = planned("SELECT ROWNUM, j1_id FROM j1 WHERE j1_id <= 4 ORDER BY j1_id DESC");
     assert_eq!(counters(&plan), vec![(None, None)]);
     assert_eq!(filters_below_counters(&plan), vec!["j1.j1_id <= Int64(4)"]);
     assert_eq!(output_names(&plan), vec!["rownum", "j1_id"]);
-    // ORDER BY ROWNUM (A14), HAVING over it (A19), GROUP BY of it
-    // (BATCH2 F-01 29), an analytic function over it (LANE_A/05 R38).
+    // ORDER BY ROWNUM, HAVING over it, GROUP BY of it, an analytic
+    // function over it.
     for sql in [
         "SELECT j1_id FROM j1 WHERE j1_id <= 3 ORDER BY ROWNUM DESC",
         "SELECT j1_string FROM j1 GROUP BY j1_string HAVING MAX(ROWNUM) > 0",
@@ -182,8 +181,8 @@ fn the_conjuncts_reading_rownum_decide_the_numbering_and_the_others_filter_first
         panic!("the bound is the counter's condition");
     };
     assert_eq!(predicate, "rownum <= Int64(2)");
-    // A disjunction with a column is one condition of the counter
-    // (A12, A25, LANE_A/05 R26-R28), however it is nested.
+    // A disjunction with a column is one condition of the counter,
+    // however it is nested.
     for (sql, condition) in [
         (
             "SELECT j1_id FROM j1 WHERE ROWNUM <= 2 OR j1_id = 3",
@@ -208,7 +207,7 @@ fn the_conjuncts_reading_rownum_decide_the_numbering_and_the_others_filter_first
 
 #[test]
 fn a_bind_bound_stays_an_expression_of_the_plan() {
-    // S1-8: nothing is read when the plan is built; one plan serves every
+    // Nothing is read when the plan is built; one plan serves every
     // value.
     let plan = planned("SELECT j1_id FROM j1 WHERE ROWNUM <= $1 + 1");
     let counter: [(Option<String>, Option<String>); 1] =
@@ -221,8 +220,8 @@ fn a_bind_bound_stays_an_expression_of_the_plan() {
 
 #[test]
 fn every_block_numbers_its_own_rows() {
-    // A24, LANE_A/05 R19: each branch of a set operation; A23, R3-R5: a
-    // derived table and the block reading it; R34: a CTE body and its reader.
+    // Each branch of a set operation; a derived table and the block reading
+    // it; a CTE body and its reader.
     for (sql, count) in [
         (
             "SELECT j1_id FROM j1 WHERE ROWNUM <= 2 UNION ALL SELECT j2_id FROM j2 WHERE ROWNUM <= 3",
@@ -251,7 +250,6 @@ fn every_block_numbers_its_own_rows() {
 
 #[test]
 fn a_rownum_over_a_join_numbers_the_joined_rows() {
-    // A18, LANE_A/05 R17, R18.
     let plan = planned("SELECT COUNT(*) FROM j1 a, j2 b WHERE a.j1_id = b.j2_id AND ROWNUM <= 5");
     assert_eq!(filters_below_counters(&plan), vec!["a.j1_id = b.j2_id"]);
     assert_eq!(counters(&plan).len(), 1);
@@ -259,7 +257,7 @@ fn a_rownum_over_a_join_numbers_the_joined_rows() {
 
 #[test]
 fn a_correlated_conjunct_filters_beneath_the_counter() {
-    // LANE_A/05 R8-R11: a correlated block numbers the rows each outer row
+    // A correlated block numbers the rows each outer row
     // keeps; a row its correlation rejects takes no number, as a row any
     // other conjunct rejects. Decorrelation partitions the counter by the
     // correlation, so the filter stays beneath it.
@@ -299,7 +297,6 @@ fn a_correlated_conjunct_filters_beneath_the_counter() {
 
 #[test]
 fn a_subquery_in_a_rownum_condition_is_computed_beneath_the_counter() {
-    // LANE_A/05 R30.
     let plan = planned(
         "SELECT j1_id FROM j1 WHERE ROWNUM <= 2 OR EXISTS (SELECT 1 FROM j2 WHERE j2_id = j1.j1_id)",
     );
@@ -318,7 +315,6 @@ fn a_subquery_in_a_rownum_condition_is_computed_beneath_the_counter() {
 
 #[test]
 fn a_wildcard_returns_the_rows_columns_and_not_the_number() {
-    // LANE_A/05 R42.
     for sql in [
         "SELECT * FROM j1 WHERE ROWNUM <= 2",
         "SELECT j1.* FROM j1 WHERE ROWNUM <= 2",
@@ -334,7 +330,7 @@ fn a_wildcard_returns_the_rows_columns_and_not_the_number() {
 
 #[test]
 fn only_an_unquoted_unqualified_rownum_is_the_pseudocolumn() {
-    // A20: quoted, A26: qualified; both name columns.
+    // Quoted or qualified, both name columns.
     for sql in ["SELECT \"rownum\" FROM j1", "SELECT t.rownum FROM j1 t"] {
         assert!(oracle(sql).is_err(), "{sql}");
     }
@@ -348,7 +344,6 @@ fn only_an_unquoted_unqualified_rownum_is_the_pseudocolumn() {
 
 #[test]
 fn a_rownum_that_is_not_grouped_is_refused() {
-    // A15, BATCH2 F-01 29.
     for sql in [
         "SELECT j1_string, ROWNUM FROM j1 GROUP BY j1_string",
         "SELECT j1_string FROM j1 GROUP BY j1_string HAVING ROWNUM > 0",

@@ -431,10 +431,14 @@ impl RowPatternScope<'_> {
 fn offset_argument(offset: Expr) -> Result<Expr> {
     match offset {
         Expr::Literal(..) => Ok(offset),
-        Expr::Placeholder(Placeholder { id, field }) => {
+        Expr::Placeholder(Placeholder { id, field, bound }) => {
             let field = field
                 .unwrap_or_else(|| Arc::new(Field::new("", DataType::Int64, true)));
-            Ok(Expr::Placeholder(Placeholder::new_with_field(id, Some(field))))
+            Ok(Expr::Placeholder(Placeholder {
+                id,
+                field: Some(field),
+                bound,
+            }))
         }
         _ => Err(illegal_offset()),
     }
@@ -574,8 +578,8 @@ impl SqlToRel<'_> {
                 AfterMatchSkip::ToLast(skip_target(ident)?)
             }
             // `SKIP TO v` skips to the first row of `v` on Oracle Database
-            // 23.26, against its documentation's "same as LAST"
-            // (FACTS_BATCH2 F-26 fact 103, measured twice).
+            // 23.26, against its documentation's "same as LAST" (measured
+            // twice).
             Some(SqlAfterMatchSkip::To(ident)) => {
                 AfterMatchSkip::ToFirst(skip_target(ident)?)
             }

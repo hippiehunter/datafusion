@@ -401,6 +401,10 @@ pub fn create_physical_expr(
                 expressions::in_list(value_expr, list_exprs, negated, input_schema)
             }
         },
+        // A placeholder's value comes from its execution, never from a value
+        // it was bound to while its statement was planned
+        // (`Placeholder::bound`): a physical expression built from that value
+        // would be valid for that one execution only.
         Expr::Placeholder(Placeholder { id, .. }) => {
             exec_err!("Placeholder '{id}' was not provided a value for execution.")
         }
@@ -493,6 +497,7 @@ mod tests {
     use arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field};
 
+    use datafusion_expr::planning_values::{BoundValue, PlanningValues};
     use datafusion_expr::{col, lit};
 
     use super::*;
@@ -566,6 +571,44 @@ mod tests {
             .expect("a scalar function plans to a ScalarFunctionExpr");
         assert_eq!(function.config_options().execution.batch_size, 123);
         Ok(())
+    }
+
+    #[test]
+    fn a_bound_placeholder_plans_as_an_unbound_one() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+        let df_schema = DFSchema::try_from_qualified_schema("data", &schema)?;
+        let props = ExecutionProps::new();
+        let values = Arc::new(PlanningValues::new(Arc::from(vec![ScalarValue::Int64(
+            Some(5),
+        )])));
+        let field = Arc::new(Field::new("", DataType::Int64, true));
+        let bound = Expr::Placeholder(Placeholder::new_bound(
+            "$1".to_string(),
+            Some(Arc::clone(&field)),
+            BoundValue::new(Arc::clone(&values), 0)?,
+        ));
+        let unbound =
+            Expr::Placeholder(Placeholder::new_with_field("$1".to_string(), Some(field)));
+        for (bound, unbound) in [
+            (bound.clone(), unbound.clone()),
+            (col("a").eq(bound.clone()), col("a").eq(unbound.clone())),
+            (identity_of_expr(bound), identity_of_expr(unbound)),
+        ] {
+            let bound_error = create_physical_expr(&bound, &df_schema, &props)
+                .expect_err("a bound placeholder has no value for execution");
+            let unbound_error = create_physical_expr(&unbound, &df_schema, &props)
+                .expect_err("an unbound placeholder has no value for execution");
+            assert_eq!(bound_error.to_string(), unbound_error.to_string());
+        }
+        assert!(values.reads().is_empty());
+        Ok(())
+    }
+
+    fn identity_of_expr(arg: Expr) -> Expr {
+        let udf = ScalarUDF::new_from_impl(Identity {
+            signature: Signature::any(1, Volatility::Immutable),
+        });
+        udf.call(vec![arg])
     }
 
     #[test]

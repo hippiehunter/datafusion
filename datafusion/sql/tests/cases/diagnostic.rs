@@ -442,7 +442,7 @@ fn reference_refusal_start(sql: &'static str) -> Option<Location> {
 /// (42703), and an INSERT or UPDATE target column the table lacks its
 /// `checkInsertTargets` / `transformUpdateTargetList` refusal: each is
 /// reported where the reference starts whether or not spans are collected,
-/// at the line and column PostgreSQL 18 reports (astrm/ora/UNKFN/17), in
+/// at the line and column PostgreSQL 18 reports, in
 /// every clause and whatever else the statement spells the same way. A
 /// RETURNING wildcard whose qualifier no FROM item answers to is reported
 /// where the qualifier is written.
@@ -482,8 +482,7 @@ fn an_unknown_column_is_reported_where_its_reference_starts() {
 }
 
 /// An INSERT or UPDATE target column the table lacks is refused with
-/// PostgreSQL's 42703 and message, which names the relation
-/// (astrm/ora/UNKFN/17).
+/// PostgreSQL's 42703 and message, which names the relation.
 #[test]
 fn an_unknown_target_column_names_its_relation() {
     for sql in [
@@ -509,7 +508,7 @@ fn an_unknown_target_column_names_its_relation() {
 /// A reference whose qualifier no FROM item answers to is PostgreSQL's
 /// `errorMissingRTE`, reported at the first identifier the reference is
 /// written with whether or not spans are collected: the line and column
-/// PostgreSQL 18 reports (astrm/ora/UNKFN/16), on every path that refuses
+/// PostgreSQL 18 reports, on every path that refuses
 /// it (a column whose qualifier names no entry, a wildcard, an entry the
 /// reference cannot reach, a VALUES row).
 #[test]

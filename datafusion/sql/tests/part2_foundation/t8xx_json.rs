@@ -792,7 +792,6 @@ fn t8xx_summary_json_features() {
 
 // ============================================================================
 // SQL/JSON clauses are planned by the forms that own them
-// (astrm/ora/W0D/03_pg_json_agg A1-A10, FACTS F-22 J1)
 // ============================================================================
 
 mod typed_clauses {
@@ -863,7 +862,7 @@ mod typed_clauses {
         (args[0].clone(), input)
     }
 
-    /// A1/A2: `FORMAT JSON` makes the member the JSON document its text
+    /// `FORMAT JSON` makes the member the JSON document its text
     /// spells; without it the member is the text itself.
     #[test]
     fn format_json_member_is_the_document_its_text_spells() {
@@ -886,7 +885,7 @@ mod typed_clauses {
                 "{sql}: the member is typed JSON"
             );
         }
-        // A3: the value of an OBJECTAGG member alike.
+        // The value of an OBJECTAGG member alike.
         let (args, input) = aggregate_arguments(&plan(
             "SELECT JSON_OBJECTAGG(first_name: last_name FORMAT JSON) FROM person",
         ));
@@ -899,7 +898,7 @@ mod typed_clauses {
         );
     }
 
-    /// A4: a bytea member with `FORMAT JSON ENCODING UTF8` is its UTF8 text
+    /// A bytea member with `FORMAT JSON ENCODING UTF8` is its UTF8 text
     /// read as JSON; the encoding belongs to bytea and is UTF8 only.
     #[test]
     fn bytea_format_json_member_reads_its_utf8_text() {
@@ -930,7 +929,7 @@ mod typed_clauses {
         refused_with("SELECT JSON_ARRAYAGG(age FORMAT JSON) FROM person", "42804");
     }
 
-    /// A5-A8: RETURNING text, varchar and bytea, with and without FORMAT JSON.
+    /// RETURNING text, varchar and bytea, with and without FORMAT JSON.
     #[test]
     fn aggregate_returning_types_plan() {
         for sql in [
@@ -943,7 +942,7 @@ mod typed_clauses {
         }
     }
 
-    /// A9/A10: only the unquoted, unqualified keyword is the SQL/JSON
+    /// Only the unquoted, unqualified keyword is the SQL/JSON
     /// aggregate; a quoted or qualified name calls the function it names, as
     /// any other call does.
     #[test]
@@ -992,7 +991,7 @@ mod typed_clauses {
         found.expect("a json_equal call")
     }
 
-    /// FACTS F-22 J1: JSON_EQUAL's ON ERROR clause is its third argument,
+    /// JSON_EQUAL's ON ERROR clause is its third argument,
     /// which decides what a document that does not parse makes of it; with
     /// none it is false. The clause binds wherever the condition is written.
     #[test]

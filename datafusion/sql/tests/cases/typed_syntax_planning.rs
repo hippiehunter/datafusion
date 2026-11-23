@@ -24,6 +24,7 @@
 //! column references.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType, Field};
@@ -47,7 +48,6 @@ use datafusion_sql::parser::DFParser;
 use datafusion_sql::planner::{
     ExprPlanner, ParserOptions, PlannerResult, RawBinaryExpr, RawCastExpr, SqlToRel,
 };
-use sqlparser::ast::DataType as SQLDataType;
 use sqlparser::dialect::{Dialect, OracleDialect, PostgreSqlDialect};
 
 use crate::{MockContextProvider, MockSessionState};
@@ -136,11 +136,12 @@ impl ExprPlanner for ArrayLiterals {
     }
 }
 
-/// Records the type each cast the SQL writes is planned with.
+/// Records the target each cast the SQL writes is planned with: the declared
+/// field's carrier and type metadata.
 #[derive(Debug, Default)]
-struct CastTypes(Mutex<Vec<SQLDataType>>);
+struct CastTargets(Mutex<Vec<(DataType, HashMap<String, String>)>>);
 
-impl ExprPlanner for CastTypes {
+impl ExprPlanner for CastTargets {
     fn plan_cast(
         &self,
         expr: RawCastExpr,
@@ -149,7 +150,7 @@ impl ExprPlanner for CastTypes {
         self.0
             .lock()
             .expect("cast recorder")
-            .push(expr.sql_data_type.clone());
+            .push((expr.field.data_type().clone(), expr.field.metadata().clone()));
         Ok(PlannerResult::Original(expr))
     }
 }
@@ -258,7 +259,7 @@ fn call(expr: &Expr) -> &ScalarFunction {
 }
 
 // ----------------------------------------------------------------------------
-// Binary float constants (FACTS F-13 S2, S4, K1-K3; astrm/ora/W0C/02 R7)
+// Binary float constants
 // ----------------------------------------------------------------------------
 
 #[test]
@@ -280,7 +281,7 @@ fn oracle_binary_float_constants_are_float_literals() {
 
 #[test]
 fn unqualified_binary_constant_beats_a_column_and_a_qualified_one_is_the_column() {
-    // K1 / S4: the unqualified word is the constant even where a column of
+    // The unqualified word is the constant even where a column of
     // that name is in scope.
     let sql = "SELECT binary_double_nan FROM (SELECT 1 binary_double_nan FROM person) t";
     let list = select_list(&planned(oracle(sql), sql));
@@ -289,14 +290,14 @@ fn unqualified_binary_constant_beats_a_column_and_a_qualified_one_is_the_column(
         "{sql}: {}",
         list[0]
     );
-    // K2 / S2: a qualified name is the column.
+    // A qualified name is the column.
     let sql = "SELECT t.binary_double_nan FROM (SELECT 1 binary_double_nan FROM person) t";
     let list = select_list(&planned(oracle(sql), sql));
     assert_eq!(list[0], col("t.binary_double_nan"), "{sql}");
 }
 
 // ----------------------------------------------------------------------------
-// Functions written without parentheses (FACTS F-13 S1a, S3; W0C/02 R1-R17)
+// Functions written without parentheses
 // ----------------------------------------------------------------------------
 
 fn niladic(names: &[&'static str]) -> MockSessionState {
@@ -345,7 +346,7 @@ fn niladic_builtins_are_calls_and_the_quoted_name_is_the_column() {
 }
 
 // ----------------------------------------------------------------------------
-// Vector distance operators and keyword arguments (FACTS F-21; W0C/03)
+// Vector distance operators and keyword arguments
 // ----------------------------------------------------------------------------
 
 fn assert_distance(expr: &Expr, metric: &str, context: &str) {
@@ -407,7 +408,7 @@ fn every_metric_keyword_reaches_the_binding_typed() {
     assert_eq!(call(&list[0]).args.len(), 2, "{sql}: no metric, no third argument");
 }
 
-/// K14: a metric keyword is the keyword even where a column of its name is
+/// A metric keyword is the keyword even where a column of its name is
 /// in scope; the operator form plans the same through a CTE and a derived
 /// table.
 #[test]
@@ -446,7 +447,7 @@ fn distance_operator_needs_the_distance_function() {
     assert!(plan_in(sql, &OracleDialect {}, MockSessionState::default()).is_err());
 }
 
-/// K1, K4, K15: TO_VECTOR's element format and storage keywords reach the
+/// TO_VECTOR's element format and storage keywords reach the
 /// binding as typed keyword arguments, columns of their names
 /// notwithstanding.
 #[test]
@@ -482,7 +483,7 @@ fn to_vector_keyword_arguments_are_typed() {
     );
 }
 
-/// K2, K10: TO_VECTOR's `*` reaches the binding as the keyword of the
+/// TO_VECTOR's `*` reaches the binding as the keyword of the
 /// position it is written in, never as the wildcard of `COUNT(*)`.
 #[test]
 fn to_vector_star_is_typed_by_position() {
@@ -530,7 +531,7 @@ fn to_vector_star_is_typed_by_position() {
 }
 
 // ----------------------------------------------------------------------------
-// FETCH APPROX (G-14): the row limit says it may be approximate
+// FETCH APPROX: the row limit says it may be approximate
 // ----------------------------------------------------------------------------
 
 #[test]
@@ -567,8 +568,7 @@ fn fetch_approx_marks_the_limit_over_the_distance_ordering() {
 }
 
 // ----------------------------------------------------------------------------
-// Quantified comparison with an expression list (FACTS F-42 QL1, QL2;
-// astrm/ora/W0C/02 L1-L8, astrm/ora/W1F/03 and 04)
+// Quantified comparison with an expression list
 // ----------------------------------------------------------------------------
 
 /// Records the operand types of every comparison the expression planners
@@ -706,7 +706,7 @@ fn quantified_list_evaluates_its_left_operand_once_whatever_it_is() {
     assert_eq!(occurrences(&predicate, operand), 1, "{sql}: {predicate}");
 }
 
-/// QL1, QL2 and W1F/03-04: a one-element list is a list, NULL and bind
+/// A one-element list is a list, NULL and bind
 /// elements are elements, a scalar subquery element is one subquery, and
 /// the comparison's NOT keeps the quantified form.
 #[test]
@@ -734,7 +734,7 @@ fn quantified_list_elements_of_every_kind() {
 /// Each element is compared with the operand by the comparison's own
 /// typing: the expression planners see `operand op element` for every
 /// element, with the operand's type on the left, exactly the pair the same
-/// comparison written alone gives them (W1F/04 R6, W1F/05 E11, E12).
+/// comparison written alone gives them.
 #[test]
 fn quantified_list_elements_are_typed_as_written_comparisons() {
     let pairs = |sql: &str| {
@@ -895,7 +895,7 @@ fn quantified_list_in_every_clause() {
     assert_eq!(comparisons.len(), 2);
 }
 
-/// Q9 (astrm/ora/W1F/03): a row operand compares with `=` and `<>` only.
+/// A row operand compares with `=` and `<>` only.
 #[test]
 fn row_operand_takes_no_ordering_quantified_comparison() {
     for sql in [
@@ -908,8 +908,7 @@ fn row_operand_takes_no_ordering_quantified_comparison() {
 }
 
 // ----------------------------------------------------------------------------
-// Hierarchical operators outside a hierarchical query (astrm/ora/W0C/01
-// M6c, M7b, M8, M8b; astrm/ora/W1F/02 H1-H10)
+// Hierarchical operators outside a hierarchical query
 // ----------------------------------------------------------------------------
 
 #[test]
@@ -933,7 +932,7 @@ fn hierarchical_operators_need_a_connect_by_clause() {
             "{sql}"
         );
     }
-    // A quoted or qualified spelling is a column (W0C/01 M8f, W0C/02 Q1, Q3).
+    // A quoted or qualified spelling is a column.
     for sql in [
         "SELECT \"LEVEL\" FROM (SELECT 7 \"LEVEL\" FROM person) t",
         "SELECT t.connect_by_isleaf FROM (SELECT 7 connect_by_isleaf FROM person) t",
@@ -949,7 +948,7 @@ fn a_hierarchical_query_block_is_not_planned_without_its_hierarchy() {
 }
 
 // ----------------------------------------------------------------------------
-// MINUS and Oracle's set-operator associativity (FACTS F-03 T1-T8)
+// MINUS and Oracle's set-operator associativity
 // ----------------------------------------------------------------------------
 
 #[test]
@@ -974,9 +973,9 @@ fn minus_is_except() {
     }
 }
 
-/// T1, T3, T8: Oracle evaluates every set operator left to right with equal
+/// Oracle evaluates every set operator left to right with equal
 /// precedence, so `a UNION b INTERSECT c` is `(a UNION b) INTERSECT c`;
-/// parentheses override (T2b, T3b, T6).
+/// parentheses override.
 #[test]
 fn oracle_set_operators_associate_left_to_right() {
     for (written, grouped) in [
@@ -1028,33 +1027,32 @@ fn parenthesized_set_operand_keeps_its_row_limit() {
 
 // ----------------------------------------------------------------------------
 // INTERVAL(p) 'v' is a literal of the type INTERVAL(p)
-// (astrm/ora/W1F/01_pg_interval_typmod I1-I9)
 // ----------------------------------------------------------------------------
 
 #[test]
 fn prefix_interval_precision_reaches_the_cast_as_cast_writes_it() {
-    let types = |sql: &str| {
-        let recorder = Arc::new(CastTypes::default());
+    let targets = |sql: &str| {
+        let recorder = Arc::new(CastTargets::default());
         let state = MockSessionState::default()
             .with_expr_planner(Arc::clone(&recorder) as Arc<dyn ExprPlanner>);
         planned(plan_in(sql, &PostgreSqlDialect {}, state), sql);
         recorder.0.lock().expect("cast recorder").clone()
     };
-    let interval = |precision| SQLDataType::Interval {
-        fields: None,
-        precision: Some(precision),
-    };
     for precision in [0_u64, 2, 6, 7] {
         let literal = format!("SELECT INTERVAL({precision}) '1.23456789 seconds'");
         let cast = format!("SELECT CAST('1.23456789 seconds' AS INTERVAL({precision}))");
-        assert_eq!(types(&literal), vec![interval(precision)], "{literal}");
-        assert_eq!(types(&literal), types(&cast), "{literal}");
+        let literal_targets = targets(&literal);
+        assert_eq!(literal_targets.len(), 1, "{literal}");
+        assert!(
+            matches!(literal_targets[0].0, DataType::Interval(_)),
+            "{literal}"
+        );
+        assert_eq!(literal_targets, targets(&cast), "{literal}");
     }
 }
 
 // ----------------------------------------------------------------------------
 // Qualified column references name only the FROM items they may
-// (astrm/ora/W0D/02 Q1-Q6, J3; astrm/ora/W0D/04 R1-R7, A1-A7; FACTS F-38)
 // ----------------------------------------------------------------------------
 
 fn assert_invalid_reference(sql: &str, table: &str, hint: Option<&str>, detail: Option<&str>) {
@@ -1084,7 +1082,7 @@ fn assert_invalid_reference(sql: &str, table: &str, hint: Option<&str>, detail: 
 
 #[test]
 fn an_alias_hides_its_relations_name_from_a_qualified_reference() {
-    // R1, R5, Q1: the relation is in the FROM clause under an alias.
+    // The relation is in the FROM clause under an alias.
     for sql in [
         "SELECT public.person.id FROM public.person e",
         "SELECT e.id FROM public.person e WHERE public.person.id = 7",
@@ -1092,7 +1090,7 @@ fn an_alias_hides_its_relations_name_from_a_qualified_reference() {
     ] {
         assert_invalid_reference(sql, "person", Some("e"), None);
     }
-    // R3, R4, R6, Q3, Q6: an entry of the name the reference cannot reach.
+    // An entry of the name the reference cannot reach.
     for sql in [
         "SELECT other.person.id FROM public.person",
         "SELECT public.person.order_id FROM orders AS person",
@@ -1103,7 +1101,7 @@ fn an_alias_hides_its_relations_name_from_a_qualified_reference() {
     ] {
         assert_invalid_reference(sql, "person", None, Some("person"));
     }
-    // R7, Q4: a bare name behind an alias names no entry: a missing one.
+    // A bare name behind an alias names no entry: a missing one.
     let sql = "SELECT person.id FROM public.person e";
     let error = postgres(sql).expect_err(sql);
     assert!(
@@ -1146,11 +1144,11 @@ fn a_refused_qualified_reference_carries_the_reference() {
 }
 
 /// A select-list wildcard whose qualifier no FROM item answers to is
-/// PostgreSQL's "missing FROM-clause entry" (astrm/ora/FORK2/02 M2, M5, M6),
+/// PostgreSQL's "missing FROM-clause entry",
 /// carried as the reference with no column, as the refusal of a hidden entry
-/// is (M1, M4): a client names the condition by it (Oracle, FORK2/03: a
-/// schema-qualified wildcard is ORA-00964 O1, O6, a bare one ORA-00904 O2,
-/// O4, O5), whatever the item is wrapped in.
+/// is: a client names the condition by it (Oracle: a
+/// schema-qualified wildcard is ORA-00964, a bare one ORA-00904),
+/// whatever the item is wrapped in.
 #[test]
 fn a_wildcard_whose_qualifier_names_no_entry_carries_the_reference() {
     for (sql, qualifier, message) in [
@@ -1204,7 +1202,6 @@ fn a_wildcard_whose_qualifier_names_no_entry_carries_the_reference() {
 
 #[test]
 fn an_unaliased_relation_answers_to_its_qualified_name() {
-    // A1-A7.
     for sql in [
         "SELECT public.person.id FROM public.person",
         "SELECT person.id FROM public.person",
@@ -1220,8 +1217,8 @@ fn an_unaliased_relation_answers_to_its_qualified_name() {
     }
 }
 
-/// J3: an earlier item of a comma list is not in scope of a later JOIN's ON
-/// clause; J1: the WHERE clause sees it.
+/// An earlier item of a comma list is not in scope of a later JOIN's ON
+/// clause; the WHERE clause sees it.
 #[test]
 fn comma_item_is_not_in_scope_of_a_later_join_condition() {
     for sql in [

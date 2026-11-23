@@ -794,7 +794,10 @@ impl Unparser<'_> {
         let index = self.expr_to_sql(&args[1])?;
         Ok(ast::Expr::CompoundFieldAccess {
             root: SQLBox::new(array),
-            access_chain: vec![ast::AccessExpr::Subscript(Subscript::Index { index })],
+            access_chain: vec![ast::AccessExpr::Subscript(Subscript::Index {
+                index,
+                delimiter: ast::SubscriptDelimiter::Brackets,
+            })],
         })
     }
 
