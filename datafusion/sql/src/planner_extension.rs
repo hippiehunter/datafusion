@@ -1729,6 +1729,12 @@ pub trait ExprPlanner: Debug + Send + Sync {
         Ok(PlannerResult::Original(expr))
     }
 
+    /// Preserve the provenance of a written cast already lowered by the
+    /// SQL planner itself, rather than claimed through [`Self::plan_cast`].
+    fn mark_planned_cast(&self, planned: Expr) -> Expr {
+        planned
+    }
+
     /// Plan an `INTERVAL` literal or expression, such as
     /// `INTERVAL '1 2:03' DAY TO SECOND(2)`; returns the original
     /// expression if not possible.

@@ -2500,10 +2500,11 @@ impl SqlToRel<'_> {
             internal_datafusion_err!("Unable to find expected '{name}' function")
         })?;
 
-        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
-            fun,
-            vec![arg],
-        )))
+        let mut cast = Expr::ScalarFunction(ScalarFunction::new_udf(fun, vec![arg]));
+        for planner in self.context_provider.get_expr_planners() {
+            cast = planner.mark_planned_cast(cast);
+        }
+        Ok(cast)
     }
 
     /// Whether `value` is a `text` or `character varying` value, which
