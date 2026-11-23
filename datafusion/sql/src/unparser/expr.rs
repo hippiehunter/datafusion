@@ -962,13 +962,13 @@ impl Unparser<'_> {
             with_fill: None,
             // An operator name holds no `.`: one the query qualified prints
             // as `OPERATOR(schema.op)`.
-            using: using.as_deref().map(|operator| {
-                if operator.contains('.') {
+            using: using.as_ref().map(|operator| {
+                if operator.name.contains('.') {
                     BinaryOperator::PGCustomBinaryOperator(
-                        operator.split('.').map(str::to_string).collect(),
+                        operator.name.split('.').map(str::to_string).collect(),
                     )
                 } else {
-                    BinaryOperator::Custom(operator.to_string())
+                    BinaryOperator::Custom(operator.name.clone())
                 }
             }),
         })

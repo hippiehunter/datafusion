@@ -889,7 +889,7 @@ pub enum SortComparison {
     /// The execution engine's native comparator for the sort key.
     Native,
     /// The family's bound pair comparator. Its signed result gives the order.
-    Prepared(Arc<ScalarUDF>),
+    Prepared(Arc<crate::ScalarUDF>),
     /// The operator is valid for a definition but has no execution comparator.
     Unavailable,
 }

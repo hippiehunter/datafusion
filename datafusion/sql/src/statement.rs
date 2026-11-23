@@ -2840,7 +2840,7 @@ impl SqlToRel<'_> {
                         let parent = self.object_name_to_table_reference(parent.clone())?;
                         let source = self.context_provider.get_table_source(parent)?;
                         for field in source.schema().fields() {
-                            if !datafusion_expr::utils::is_system_column(field)
+                            if !is_system_column(field)
                                 && !fields.iter().any(|present| present.name() == field.name())
                             {
                                 fields.push(Arc::clone(field));

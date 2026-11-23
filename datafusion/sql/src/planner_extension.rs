@@ -2062,7 +2062,7 @@ pub enum TrimSide {
 /// custom expressions.
 #[derive(Debug, Clone)]
 pub struct RawBinaryExpr {
-    pub op: sqlparser::ast::BinaryOperator,
+    pub op: BinaryOperator,
     pub left: Expr,
     pub right: Expr,
 }

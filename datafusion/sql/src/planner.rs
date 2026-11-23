@@ -1154,7 +1154,7 @@ impl<'a> SqlToRel<'a> {
         if idents.is_empty() {
             Ok(plan)
         } else if idents.len() > visible_fields {
-            Err(datafusion_common::sqlstate_datafusion_err(
+            Err(sqlstate_datafusion_err(
                 "42P10",
                 format!(
                     "Source table contains {} columns but {} names given as column alias",
@@ -1237,7 +1237,7 @@ impl<'a> SqlToRel<'a> {
         let schema = Arc::clone(plan.schema());
         let num_fields = schema.fields().len();
         if declared.len() > num_fields {
-            return Err(datafusion_common::sqlstate_datafusion_err(
+            return Err(sqlstate_datafusion_err(
                 "42P10",
                 format!(
                     "Source table contains {num_fields} columns but {} names given as column alias",
@@ -1273,7 +1273,7 @@ impl<'a> SqlToRel<'a> {
             .collect::<Vec<_>>();
         let mut seen = HashSet::with_capacity(num_fields);
         if let Some(duplicate) = names.iter().find(|name| !seen.insert(name.as_str())) {
-            return Err(datafusion_common::sqlstate_datafusion_err(
+            return Err(sqlstate_datafusion_err(
                 "42701",
                 format!("column \"{duplicate}\" specified more than once"),
             ));
