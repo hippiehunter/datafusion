@@ -238,7 +238,16 @@ impl Unparser<'_> {
                 })
             }
             Expr::Cast(Cast { expr, field }) => self.cast_to_sql(expr, field.data_type()),
-            Expr::Literal(value, _) => self.scalar_to_sql(value),
+            Expr::Literal(value, metadata) => {
+                match self.dialect.literal_to_sql_overrides(
+                    self,
+                    value,
+                    metadata.as_ref(),
+                )? {
+                    Some(spelled) => Ok(spelled),
+                    None => self.scalar_to_sql(value),
+                }
+            }
             Expr::Alias(Alias { expr, .. }) => self.expr_to_sql_inner(expr),
             Expr::WindowFunction(window_fun) => {
                 let WindowFunction {
@@ -583,7 +592,12 @@ impl Unparser<'_> {
                 }
             },
             Expr::Placeholder(p) => {
-                Ok(ast::Expr::value(ast::Value::Placeholder(p.id.to_string())))
+                match self.dialect.placeholder_to_sql_overrides(self, p)? {
+                    Some(spelled) => Ok(spelled),
+                    None => {
+                        Ok(ast::Expr::value(ast::Value::Placeholder(p.id.to_string())))
+                    }
+                }
             }
             Expr::OuterReferenceColumn(_, col) => self.col_to_sql(col),
             Expr::QuantifiedOperand(_) => {
@@ -2077,8 +2091,9 @@ mod tests {
     use arrow::datatypes::{DataType::Int8, Field, Int32Type, Schema, TimeUnit};
     use ast::ObjectName;
     use datafusion_common::datatype::DataTypeExt;
+    use datafusion_common::metadata::FieldMetadata;
     use datafusion_common::{Spans, TableReference};
-    use datafusion_expr::expr::WildcardOptions;
+    use datafusion_expr::expr::{Placeholder, WildcardOptions};
     use datafusion_expr::{
         ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
         Volatility, WindowFrame, WindowFunctionDefinition, case, cast, col, cube, exists,
@@ -3338,6 +3353,59 @@ mod tests {
             let actual = format!("{}", unparser.expr_to_sql(&expr)?);
             assert_eq!(actual, expected);
         }
+        Ok(())
+    }
+
+    /// A dialect that writes every string constant in the escape form and
+    /// every parameter as `$1` cast to text, to show both hooks reach every
+    /// constant and parameter wherever it sits.
+    struct HookedDialect;
+
+    impl Dialect for HookedDialect {
+        fn identifier_quote_style(&self, _: &str) -> Option<char> {
+            Some('"')
+        }
+
+        fn literal_to_sql_overrides(
+            &self,
+            _unparser: &Unparser,
+            value: &ScalarValue,
+            metadata: Option<&FieldMetadata>,
+        ) -> Result<Option<ast::Expr>> {
+            Ok(match value {
+                ScalarValue::Utf8(Some(text)) if metadata.is_none() => Some(
+                    ast::Expr::value(ast::Value::EscapedStringLiteral(text.clone())),
+                ),
+                _ => None,
+            })
+        }
+
+        fn placeholder_to_sql_overrides(
+            &self,
+            _unparser: &Unparser,
+            _placeholder: &Placeholder,
+        ) -> Result<Option<ast::Expr>> {
+            Ok(Some(ast::Expr::Cast {
+                kind: ast::CastKind::Cast,
+                expr: SQLBox::new(ast::Expr::value(ast::Value::Placeholder(
+                    "$1".to_string(),
+                ))),
+                data_type: ast::DataType::Text,
+                format: None,
+            }))
+        }
+    }
+
+    #[test]
+    fn dialect_hooks_spell_constants_and_parameters() -> Result<()> {
+        let unparser = Unparser::new(&HookedDialect);
+        let expr = col("a")
+            .eq(lit("x\\y"))
+            .and(col("b").in_list(vec![placeholder("$7"), lit(3_i32)], false));
+        assert_eq!(
+            unparser.expr_to_sql(&expr)?.to_string(),
+            "((\"a\" = E'x\\\\y') AND \"b\" IN (CAST($1 AS TEXT), 3))"
+        );
         Ok(())
     }
 }

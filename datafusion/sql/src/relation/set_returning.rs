@@ -22,7 +22,9 @@
 //! A function in FROM reads the FROM items written before it without an
 //! explicit `LATERAL`, so its arguments are planned with those items in
 //! scope, and a call that read one of them becomes a correlated subquery for
-//! the join to resolve.
+//! the join to resolve. XMLTABLE is such an item too: its row expression,
+//! PASSING items, namespace URIs, paths and defaults read the items before
+//! it the same way ([`SqlToRel::plan_xml_table`]).
 //!
 //! A function the provider expands as lists (`SetReturningColumns`) plans
 //! as `Project → Unnest → Project`. The functions of one `ROWS FROM` share
@@ -40,17 +42,23 @@ use crate::planner::{PlannerContext, SetReturningColumns, SqlToRel};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Column, DFSchema, Result, Spans, TableReference, UnnestOptions, not_impl_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, Result, Spans, TableReference, UnnestOptions,
+    not_impl_err, plan_err, sqlstate_datafusion_err,
 };
-use datafusion_expr::expr::WindowFunction;
+use datafusion_expr::expr::{Case, WindowFunction};
+use datafusion_expr::logical_plan::xml_table::{
+    XmlTable, XmlTableColumn, XmlTableColumnKind, XmlTableNamespace, XmlTablePassing,
+    XmlTableRelation,
+};
 use datafusion_expr::{
     Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Subquery,
     WindowFunctionDefinition,
 };
 use sqlparser::ast::{
-    DataType as SQLDataType, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
+    CastKind, DataType as SQLDataType, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
     FunctionArguments, Ident, ObjectName, TableAlias, TableFunctionColumnDef,
+    XmlNamespaceDefinition, XmlPassingArgument, XmlPassingMechanism,
+    XmlTableColumn as SQLXmlTableColumn, XmlTableColumnOption,
 };
 
 /// One function call of a FROM item, as written.
@@ -144,14 +152,6 @@ impl SqlToRel<'_> {
         alias: Option<TableAlias>,
         planner_context: &mut PlannerContext,
     ) -> Result<(LogicalPlan, Option<TableAlias>)> {
-        // The FROM items before this one are in scope for the arguments,
-        // nearer than any enclosing query.
-        let siblings = planner_context.outer_from_schema();
-        let empty_argument_schema = DFSchema::empty();
-        let argument_schema = siblings.as_deref().unwrap_or(&empty_argument_schema);
-        let pushed = siblings
-            .as_ref()
-            .map(|schema| planner_context.push_outer_query_schema(Arc::clone(schema)));
         let single_call = calls.len() == 1;
         // A column definition list, on a call or as a typed alias column
         // list, declares the row type of a function returning `record`.
@@ -162,16 +162,16 @@ impl SqlToRel<'_> {
                     .iter()
                     .any(|column| column.data_type.is_some())
             });
-        let planned = self.plan_function_relations_in_scope(
-            calls,
-            with_ordinality,
-            alias,
-            argument_schema,
-            planner_context,
-        );
-        if let Some(depth) = pushed {
-            planner_context.pop_outer_query_schema(depth);
-        }
+        let (planned, siblings) =
+            with_sibling_scope(planner_context, |argument_schema, planner_context| {
+                self.plan_function_relations_in_scope(
+                    calls,
+                    with_ordinality,
+                    alias,
+                    argument_schema,
+                    planner_context,
+                )
+            });
         let (plan, alias) = planned?;
         // One function that returns a scalar, without ordinality, is read
         // whole as that scalar: `x` over `f() AS x` or `f() AS x(y)` is the
@@ -201,26 +201,7 @@ impl SqlToRel<'_> {
                 planner_context.set_scalar_function_relation(relation, column);
             }
         }
-        let Some(siblings) = siblings else {
-            return Ok((plan, alias));
-        };
-        // A call that read a sibling item is evaluated once per row of that
-        // item: the join it sits in resolves the correlation.
-        let outer_ref_columns = plan.all_out_ref_exprs();
-        let reads_sibling = outer_ref_columns.iter().any(|expr| {
-            matches!(expr, Expr::OuterReferenceColumn(_, column) if siblings.has_column(column))
-        });
-        if !reads_sibling {
-            return Ok((plan, alias));
-        }
-        Ok((
-            LogicalPlan::Subquery(Subquery {
-                subquery: Arc::new(plan),
-                outer_ref_columns,
-                spans: Spans::new(),
-            }),
-            alias,
-        ))
+        Ok((correlated_with_siblings(plan, siblings.as_deref()), alias))
     }
 
     fn plan_function_relations_in_scope(
@@ -460,13 +441,7 @@ impl SqlToRel<'_> {
         if let Some(table_alias) = alias.as_mut()
             && !table_alias.columns.is_empty()
         {
-            if table_alias.columns.len() > output.len() {
-                return plan_err!(
-                    "Source table contains {} columns but {} names given as column alias",
-                    output.len(),
-                    table_alias.columns.len()
-                );
-            }
+            self.check_alias_column_count(table_alias, output.len())?;
             for (expr, column) in output.iter_mut().zip(table_alias.columns.drain(..)) {
                 let name = self.ident_normalizer.normalize(column.name);
                 *expr = expr.clone().unalias().alias(name);
@@ -544,10 +519,29 @@ impl SqlToRel<'_> {
             output[0] = output[0].clone().alias(alias_name);
             plan = LogicalPlanBuilder::from(plan).project(output)?.build()?;
         }
+        if let Some(table_alias) = &alias {
+            self.check_alias_column_count(table_alias, plan.schema().fields().len())?;
+        }
         if let Some(call) = definition_call {
             plan = FunctionRelation::new(plan, vec![call], with_ordinality).into_plan();
         }
         self.qualify_function_relation(plan, alias, name)
+    }
+
+    /// A column alias list names at most the columns the function relation
+    /// has, its ordinality column included: `unnest(a) AS x(y, z)` is 42P10.
+    fn check_alias_column_count(&self, alias: &TableAlias, available: usize) -> Result<()> {
+        let specified = alias.columns.len();
+        if specified <= available {
+            return Ok(());
+        }
+        Err(sqlstate_datafusion_err(
+            "42P10",
+            format!(
+                "table \"{}\" has {available} columns available but {specified} columns specified",
+                self.ident_normalizer.normalize(alias.name.clone())
+            ),
+        ))
     }
 
     /// A FROM item is addressed by its alias, or by the function's name when
@@ -633,4 +627,255 @@ impl SqlToRel<'_> {
         );
         LogicalPlanBuilder::from(numbered).project(output)?.build()
     }
+
+    /// Plan an XMLTABLE item. Its expressions read the FROM items before it,
+    /// as a function's arguments do. Each column read by a path converts the
+    /// path's result to its declared type through the cast a CAST to that
+    /// type plans, and its DEFAULT the same way; the embedding plans the row
+    /// source (`ContextProvider::plan_xml_table`), as it owns the language
+    /// the paths are written in. Unaliased, the item is named `xmltable`.
+    pub(super) fn plan_xml_table(
+        &self,
+        clause: XmlTableClause<'_>,
+        alias: Option<TableAlias>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<(LogicalPlan, Option<TableAlias>)> {
+        if let Some(table_alias) = &alias
+            && table_alias.columns.len() > clause.columns.len()
+        {
+            return Err(sqlstate_datafusion_err(
+                "42P10",
+                format!(
+                    "XMLTABLE function has {} columns available but {} columns specified",
+                    clause.columns.len(),
+                    table_alias.columns.len()
+                ),
+            ));
+        }
+        let (planned, siblings) =
+            with_sibling_scope(planner_context, |schema, planner_context| {
+                let table = self.bind_xml_table(&clause, planner_context)?;
+                if self.context_provider.plans_definitions_as_written() {
+                    let source = self.context_provider.plan_xml_table(table.clone(), schema)?;
+                    return Ok(XmlTableRelation::new(source, table).into_plan());
+                }
+                self.context_provider.plan_xml_table(table, schema)
+            });
+        let plan = match correlated_with_siblings(planned?, siblings.as_deref()) {
+            // A definition planned to be printed keeps the LATERAL the query
+            // wrote over an item that reads nothing before it, as
+            // `create_relation_subquery_ref` keeps it over a derived table.
+            plan if clause.lateral
+                && !matches!(plan, LogicalPlan::Subquery(_))
+                && self.context_provider.plans_definitions_as_written() =>
+            {
+                LogicalPlan::Subquery(Subquery {
+                    subquery: Arc::new(plan),
+                    outer_ref_columns: Vec::new(),
+                    spans: Spans::new(),
+                })
+            }
+            plan => plan,
+        };
+        self.qualify_function_relation(plan, alias, XML_TABLE_RELATION)
+    }
+
+    /// Bind an XMLTABLE clause with the FROM items before it on the
+    /// outer-query stack: its expressions read those items as outer
+    /// references and no columns of their own.
+    fn bind_xml_table(
+        &self,
+        clause: &XmlTableClause<'_>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<XmlTable> {
+        let local = DFSchema::empty();
+        // OraDB's RETURNING SEQUENCE BY REF and an XMLTABLE without a
+        // COLUMNS clause (one COLUMN_VALUE column) are not planned.
+        if clause.returning_sequence_by_ref {
+            return Err(sqlstate_datafusion_err(
+                "0A000",
+                "XMLTABLE RETURNING SEQUENCE BY REF is not supported",
+            ));
+        }
+        if clause.columns.is_empty() {
+            return Err(sqlstate_datafusion_err(
+                "0A000",
+                "XMLTABLE without a COLUMNS clause is not supported",
+            ));
+        }
+        let row_expression =
+            self.sql_expr_to_logical_expr(clause.row_expression, &local, planner_context)?;
+        let mut namespaces = Vec::with_capacity(clause.namespaces.len());
+        for namespace in clause.namespaces {
+            // PostgreSQL refuses a default namespace (FACTS_BATCH2_PG F-23 3).
+            let Some(name) = &namespace.name else {
+                return Err(sqlstate_datafusion_err(
+                    "0A000",
+                    "DEFAULT namespace is not supported",
+                ));
+            };
+            namespaces.push(XmlTableNamespace {
+                name: self.ident_normalizer.normalize(name.clone()),
+                uri: self.sql_expr_to_logical_expr(&namespace.uri, &local, planner_context)?,
+            });
+        }
+        let mut passing = Vec::with_capacity(clause.passing.len());
+        for item in clause.passing {
+            passing.push(XmlTablePassing {
+                name: item
+                    .alias
+                    .clone()
+                    .map(|alias| self.ident_normalizer.normalize(alias)),
+                value: self.sql_expr_to_logical_expr(&item.expr, &local, planner_context)?,
+                by_value: [&item.mechanism, &item.trailing_mechanism]
+                    .into_iter()
+                    .any(|mechanism| mechanism == &Some(XmlPassingMechanism::ByValue)),
+            });
+        }
+        let positions = clause
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| {
+                matches!(column.option, XmlTableColumnOption::NamedInfo { .. })
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let raw_schema = XmlTable::raw_schema(&positions)?;
+        let mut columns = Vec::with_capacity(clause.columns.len());
+        for (index, column) in clause.columns.iter().enumerate() {
+            let name = self.ident_normalizer.normalize(column.name.clone());
+            let kind = match &column.option {
+                XmlTableColumnOption::ForOrdinality => XmlTableColumnKind::Ordinality,
+                XmlTableColumnOption::NamedInfo {
+                    r#type,
+                    path,
+                    default,
+                    default_on_empty,
+                    on_error,
+                    nullable,
+                } => {
+                    // Neither PostgreSQL nor OraDB writes ON EMPTY or ON
+                    // ERROR in an XMLTABLE column.
+                    if default_on_empty.is_some() || on_error.is_some() {
+                        return Err(sqlstate_datafusion_err(
+                            "42601",
+                            "syntax error at or near \"ON\"",
+                        ));
+                    }
+                    let declared = self.convert_data_type_to_field(r#type)?;
+                    let path = path
+                        .as_ref()
+                        .map(|path| self.sql_expr_to_logical_expr(path, &local, planner_context))
+                        .transpose()?;
+                    let default = default
+                        .as_ref()
+                        .map(|default| {
+                            self.sql_expr_to_logical_expr(default, &local, planner_context)
+                        })
+                        .transpose()?;
+                    let raw = Expr::Column(Column::from_name(XmlTable::raw_column(index)));
+                    let converted = self.finish_cast_expr(
+                        raw.clone(),
+                        r#type,
+                        CastKind::Cast,
+                        None,
+                        &raw_schema,
+                    )?;
+                    // The DEFAULT stands for an empty path result only: an
+                    // empty element is a value (01_pg P12).
+                    let value = match &default {
+                        None => converted,
+                        Some(default) => Expr::Case(Case::new(
+                            None,
+                            vec![(
+                                Box::new(raw.is_null()),
+                                Box::new(self.finish_cast_expr(
+                                    default.clone(),
+                                    r#type,
+                                    CastKind::Cast,
+                                    None,
+                                    &raw_schema,
+                                )?),
+                            )],
+                            Some(Box::new(converted)),
+                        )),
+                    };
+                    XmlTableColumnKind::Value {
+                        declared,
+                        path,
+                        default,
+                        not_null: !*nullable,
+                        value,
+                    }
+                }
+            };
+            columns.push(XmlTableColumn { name, kind });
+        }
+        Ok(XmlTable {
+            namespaces,
+            row_expression,
+            passing,
+            columns,
+        })
+    }
+}
+
+/// The parts of an XMLTABLE FROM item, as written.
+pub(super) struct XmlTableClause<'a> {
+    /// Written `LATERAL`.
+    pub lateral: bool,
+    pub namespaces: &'a [XmlNamespaceDefinition],
+    pub row_expression: &'a SQLExpr,
+    pub passing: &'a [XmlPassingArgument],
+    /// Written OraDB `RETURNING SEQUENCE BY REF`.
+    pub returning_sequence_by_ref: bool,
+    /// Empty when an OraDB XMLTABLE wrote no COLUMNS clause.
+    pub columns: &'a [SQLXmlTableColumn],
+}
+
+/// The name of an XMLTABLE item that has no alias: PostgreSQL names its
+/// range-table entry `xmltable` (astrm/ora/LANE_R/F23 01_pg P20).
+const XML_TABLE_RELATION: &str = "xmltable";
+
+/// Run `plan` with the FROM items written before the one being planned on
+/// the outer-query stack, nearer than any enclosing query, as the
+/// expressions of a function or XMLTABLE item read them. `plan` gets those
+/// items' schema (empty for the first item), and they are returned beside
+/// its result.
+fn with_sibling_scope<T>(
+    planner_context: &mut PlannerContext,
+    plan: impl FnOnce(&DFSchema, &mut PlannerContext) -> Result<T>,
+) -> (Result<T>, Option<DFSchemaRef>) {
+    let siblings = planner_context.outer_from_schema();
+    let empty = DFSchema::empty();
+    let pushed = siblings
+        .as_ref()
+        .map(|schema| planner_context.push_outer_query_schema(Arc::clone(schema)));
+    let planned = plan(siblings.as_deref().unwrap_or(&empty), planner_context);
+    if let Some(depth) = pushed {
+        planner_context.pop_outer_query_schema(depth);
+    }
+    (planned, siblings)
+}
+
+/// `plan` as the FROM item it is: an item that read a sibling item is
+/// evaluated once per row of that item, a correlated subquery the join it
+/// sits in resolves.
+fn correlated_with_siblings(plan: LogicalPlan, siblings: Option<&DFSchema>) -> LogicalPlan {
+    let Some(siblings) = siblings else {
+        return plan;
+    };
+    let outer_ref_columns = plan.all_out_ref_exprs();
+    let reads_sibling = outer_ref_columns.iter().any(|expr| {
+        matches!(expr, Expr::OuterReferenceColumn(_, column) if siblings.has_column(column))
+    });
+    if !reads_sibling {
+        return plan;
+    }
+    LogicalPlan::Subquery(Subquery {
+        subquery: Arc::new(plan),
+        outer_ref_columns,
+        spans: Spans::new(),
+    })
 }

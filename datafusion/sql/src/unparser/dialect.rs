@@ -24,8 +24,10 @@ use super::{
 use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use chrono::DateTime;
-use datafusion_common::{Result, not_impl_err};
+use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::{Result, ScalarValue, not_impl_err};
 use datafusion_expr::Expr;
+use datafusion_expr::expr::Placeholder;
 use regex::Regex;
 use sqlparser::tokenizer::Span;
 use sqlparser::{
@@ -218,6 +220,31 @@ pub trait Dialect: Send + Sync {
     /// Allows the dialect to override logic of formatting datetime with tz into string.
     fn timestamp_with_tz_to_string(&self, dt: DateTime<Tz>, _unit: TimeUnit) -> String {
         dt.to_string()
+    }
+
+    /// Allows the dialect to spell the constant `value`, whose field carries
+    /// `metadata`, its own way: the type a constant is written as, or the
+    /// string literal form, is the dialect's to choose. Returns `None` to use
+    /// the default spelling.
+    fn literal_to_sql_overrides(
+        &self,
+        _unparser: &Unparser,
+        _value: &ScalarValue,
+        _metadata: Option<&FieldMetadata>,
+    ) -> Result<Option<ast::Expr>> {
+        Ok(None)
+    }
+
+    /// Allows the dialect to spell the statement parameter `placeholder` its
+    /// own way, such as renumbered for the statement it is written into or
+    /// cast to the type it is sent as. Returns `None` to use the default
+    /// spelling, the placeholder's own id.
+    fn placeholder_to_sql_overrides(
+        &self,
+        _unparser: &Unparser,
+        _placeholder: &Placeholder,
+    ) -> Result<Option<ast::Expr>> {
+        Ok(None)
     }
 }
 

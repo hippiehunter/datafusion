@@ -1781,6 +1781,12 @@ fn views_are_not_updatable_for_the_reason_postgresql_reports() {
             "CREATE VIEW v AS SELECT * FROM (SELECT * FROM j1 ORDER BY j1_id) s",
             CreateViewNotUpdatable::NotARelation,
         ),
+        // astrm/ora/LANE_A/16: a derived table's `OFFSET 0` is no clause of
+        // the view's, and the view still reads no relation directly.
+        (
+            "CREATE VIEW v AS SELECT * FROM (SELECT * FROM j1 ORDER BY j1_id OFFSET 0) s",
+            CreateViewNotUpdatable::NotARelation,
+        ),
         (
             "CREATE VIEW v AS SELECT s.a, s.b FROM (SELECT j1_id, j1_string FROM j1) AS s(a, b)",
             CreateViewNotUpdatable::NotARelation,
@@ -1951,38 +1957,6 @@ fn a_view_over_one_relation_writes_its_base_columns_by_their_names() {
     );
 }
 
-/// The Limit a sorted query plans with is a written clause or the engine's
-/// order-keeping barrier only as the query's clauses say: the same planned
-/// body is updatable when the query wrote no LIMIT or OFFSET and is not when
-/// it did, whatever the Limit's values.
-#[test]
-fn a_planned_limit_is_a_clause_only_when_the_query_wrote_one() {
-    let body = logical_plan("SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0").unwrap();
-    let barrier = QueryClauses::default();
-    assert!(matches!(
-        view_updatability(&body, barrier, ViewUpdateRules::PostgreSql).unwrap(),
-        CreateViewUpdatability::Updatable { .. }
-    ));
-    assert!(matches!(
-        view_updatability(&body, barrier, ViewUpdateRules::Oracle).unwrap(),
-        CreateViewUpdatability::Updatable { .. }
-    ));
-    let written = QueryClauses {
-        limit_or_offset: true,
-        ..barrier
-    };
-    assert_eq!(
-        view_updatability(&body, written, ViewUpdateRules::PostgreSql).unwrap(),
-        CreateViewUpdatability::NotUpdatable(CreateViewNotUpdatable::LimitOffset)
-    );
-    assert_eq!(
-        view_updatability(&body, written, ViewUpdateRules::Oracle).unwrap(),
-        CreateViewUpdatability::NotUpdatable(
-            CreateViewNotUpdatable::UnmergeableRowSource
-        )
-    );
-}
-
 /// `query` decided under Oracle's rules, on its planned body and the clauses
 /// it wrote.
 fn oracle_view_updatability(query: &str) -> CreateViewUpdatability {
@@ -2045,18 +2019,12 @@ fn oracle_views_over_one_table_write_its_columns() {
             &[("k", Some("j1_id")), ("s", Some("j1_string"))][..],
         ),
         (
-            "SELECT k, nxt FROM (SELECT j1_id AS k, j1_id + 1 AS nxt FROM j1 ORDER BY j1_id) d",
+            "SELECT k, nxt FROM (SELECT j1_id AS k, j1_id + 1 AS nxt FROM j1 WHERE j1_id > 0) d",
             &[("k", Some("j1_id")), ("nxt", None)][..],
         ),
         (
             "SELECT * FROM j1 x",
             &[("j1_id", Some("j1_id")), ("j1_string", Some("j1_string"))][..],
-        ),
-        // The zero offset the engine plans beneath a sorted derived table to
-        // keep its order is no clause of the derived table's.
-        (
-            "SELECT j1_id FROM (SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0) d",
-            &[("j1_id", Some("j1_id"))][..],
         ),
     ] {
         let CreateViewUpdatability::Updatable {
@@ -2099,7 +2067,7 @@ fn oracle_views_over_one_table_write_its_columns() {
 /// binds as, UNION ALL and DISTINCT (a key in the select list or not, at
 /// the top or in a derived table) carry none (ORA-01732). An OFFSET, and a
 /// derived table with a row limit (the bound form of ROWNUM inside a derived
-/// table) or an offset of its own, leave no column of the table
+/// table), an offset or an ORDER BY of its own, leave no column of the table
 /// (ORA-01733, ORA-01752). A join is outside the single-table rules.
 #[test]
 fn oracle_views_carry_no_write_for_the_reason_oracle_reports() {
@@ -2146,6 +2114,20 @@ fn oracle_views_carry_no_write_for_the_reason_oracle_reports() {
         ),
         (
             "SELECT j1_id FROM (SELECT j1_id FROM j1 OFFSET 1 ROWS) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        // An ordered derived table, with or without `OFFSET 0 ROWS`
+        // (astrm/ora/LANE_A/15: ORA-01733).
+        (
+            "SELECT k, nxt FROM (SELECT j1_id AS k, j1_id + 1 AS nxt FROM j1 ORDER BY j1_id) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 ORDER BY j1_id OFFSET 0 ROWS) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 OFFSET 0 ROWS) d",
             CreateViewNotUpdatable::UnmergeableRowSource,
         ),
         (
@@ -2453,14 +2435,17 @@ fn plan_oracle_qualify_and_unparse() {
     assert!(select.qualify.is_some());
 }
 
+/// The variables or binds `RETURNING ... INTO` stores the returned row in are
+/// the procedural unit's; the statement plans the list alone.
 #[test]
-fn reject_oracle_returning_into_during_planning() {
+fn oracle_returning_into_plans_the_returning_list() {
     let sql = "UPDATE person SET age = age + 1 RETURNING age INTO :new_age";
-    let error = logical_plan_with_dialect(sql, &OracleDialect {}).unwrap_err();
-    assert_contains!(
-        error.strip_backtrace(),
-        "Oracle RETURNING INTO is not supported"
-    );
+    let LogicalPlan::Dml(dml) = logical_plan_with_dialect(sql, &OracleDialect {}).unwrap()
+    else {
+        panic!("expected DML plan");
+    };
+    assert_eq!(dml.returning_columns.as_deref().map(<[String]>::len), Some(1));
+    assert_eq!(dml.output_schema.field(0).data_type(), &DataType::Int32);
 }
 
 #[test]
@@ -3907,7 +3892,7 @@ fn select_simple_aggregate_with_groupby_position_out_of_range() {
     assert_snapshot!(
         err.strip_backtrace(),
         @r#"
-        Error during planning: Cannot find column with position 0 in SELECT clause. Valid columns: 1 to 2
+        External error: GROUP BY position 0 is not in select list
         "#
     );
 
@@ -3917,7 +3902,7 @@ fn select_simple_aggregate_with_groupby_position_out_of_range() {
     assert_snapshot!(
         err2.strip_backtrace(),
         @r#"
-        Error during planning: Cannot find column with position 5 in SELECT clause. Valid columns: 1 to 2
+        External error: GROUP BY position 5 is not in select list
         "#
     );
 }
@@ -4264,7 +4249,7 @@ fn select_order_by_index_of_0() {
     assert_snapshot!(
         err,
         @r#"
-        Error during planning: Order by index starts at 1 for column indexes
+        External error: ORDER BY position 0 is not in select list
         "#
     );
 }
@@ -4279,7 +4264,7 @@ fn select_order_by_index_oob() {
     assert_snapshot!(
         err,
         @r#"
-        Error during planning: Order by column out of bounds, specified: 2, max: 1
+        External error: ORDER BY position 2 is not in select list
         "#
     );
 }
@@ -5989,8 +5974,9 @@ mod postgres_planning_semantics {
     use crate::common::{MockContextProvider, MockSessionState};
 
     /// Shows that each planner hook ran: a condition written as the text
-    /// `'true'` becomes the boolean `true`, the arguments of `sqrt` become the
-    /// constant 4, and an array slice plans as its lower bound.
+    /// `'true'` becomes the boolean `true`, one written as `'construct'` is
+    /// refused naming the position it stands in, the arguments of `sqrt`
+    /// become the constant 4, and an array slice plans as its lower bound.
     #[derive(Debug)]
     struct HookProbePlanner;
 
@@ -5998,14 +5984,18 @@ mod postgres_planning_semantics {
         fn plan_condition(
             &self,
             expr: Expr,
+            construct: &str,
             _schema: &DFSchema,
         ) -> Result<PlannerResult<Expr>> {
-            Ok(PlannerResult::Original(match expr {
+            match expr {
                 Expr::Literal(ScalarValue::Utf8(Some(text)), _) if text == "true" => {
-                    lit(true)
+                    Ok(PlannerResult::Original(lit(true)))
                 }
-                other => other,
-            }))
+                Expr::Literal(ScalarValue::Utf8(Some(text)), _) if text == "construct" => {
+                    Err(DataFusionError::Plan(format!("condition of {construct}")))
+                }
+                other => Ok(PlannerResult::Original(other)),
+            }
         }
 
         fn plan_function_arguments(
@@ -6142,6 +6132,53 @@ mod postgres_planning_semantics {
             plan_with_hook_probe("SELECT id FROM person JOIN orders ON 'true'").unwrap();
         assert!(plan_has(&plan, |node| {
             matches!(node, LogicalPlan::Join(join) if join.filter == Some(lit(true)))
+        }));
+    }
+
+    /// Every position that requires a boolean runs its expression through
+    /// `plan_condition`, named as PostgreSQL names it in its diagnostics.
+    #[test]
+    fn boolean_positions_name_their_construct_to_plan_condition() {
+        for (sql, construct) in [
+            ("SELECT id FROM person WHERE 'construct'", "WHERE"),
+            (
+                "SELECT state FROM person GROUP BY state HAVING 'construct'",
+                "HAVING",
+            ),
+            ("SELECT id FROM person JOIN orders ON 'construct'", "JOIN/ON"),
+            (
+                "SELECT count(*) FILTER (WHERE 'construct') FROM person",
+                "FILTER",
+            ),
+            (
+                "SELECT count(*) FILTER (WHERE 'construct') OVER () FROM person",
+                "FILTER",
+            ),
+            ("SELECT 'construct' IS TRUE FROM person", "IS TRUE"),
+            ("SELECT 'construct' IS NOT TRUE FROM person", "IS NOT TRUE"),
+            ("SELECT 'construct' IS FALSE FROM person", "IS FALSE"),
+            ("SELECT 'construct' IS NOT FALSE FROM person", "IS NOT FALSE"),
+            ("SELECT 'construct' IS UNKNOWN FROM person", "IS UNKNOWN"),
+            ("SELECT 'construct' IS NOT UNKNOWN FROM person", "IS NOT UNKNOWN"),
+            (
+                "SELECT id FROM (SELECT id FROM person WHERE ('construct')) AS s",
+                "WHERE",
+            ),
+        ] {
+            let err = plan_with_hook_probe(sql).unwrap_err();
+            datafusion_common::assert_contains!(
+                err.to_string(),
+                format!("condition of {construct}")
+            );
+        }
+        // The planned condition is what the boolean test reads.
+        let plan = plan_with_hook_probe("SELECT 'true' IS NOT TRUE FROM person").unwrap();
+        assert!(plan_has(&plan, |node| {
+            matches!(node, LogicalPlan::Projection(projection)
+                if projection.expr.iter().any(|expr| matches!(
+                    expr.clone().unalias(),
+                    Expr::IsNotTrue(argument) if *argument == lit(true)
+                )))
         }));
     }
 
@@ -7442,12 +7479,12 @@ fn test_fetch_percent_is_not_postgresql() {
 
 #[test]
 fn test_fetch_with_ties_requires_order_by() {
-    // FETCH WITH TIES requires ORDER BY
+    // PostgreSQL: WITH TIES without ORDER BY is 42601.
     let sql = "SELECT id FROM person FETCH FIRST 5 ROWS WITH TIES";
     let err = logical_plan(sql).unwrap_err();
     assert_contains!(
         err.to_string(),
-        "FETCH WITH TIES requires an ORDER BY clause"
+        "WITH TIES cannot be specified without ORDER BY clause"
     );
 }
 

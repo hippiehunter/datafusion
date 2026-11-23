@@ -392,6 +392,12 @@ pub struct DmlStatement {
     /// PostgreSQL's EvalPlanQual re-runs the plan with every other relation
     /// fixed at the row it joined. Empty for any other statement.
     pub carried: Vec<CarriedJunkColumns>,
+    /// The write is row movement the engine makes as storage maintenance
+    /// (rows moved between partitions, a table rewritten), not a statement
+    /// a user wrote against the target: it fires no trigger, row or
+    /// statement, and no rule rewrites it, as neither PostgreSQL's partition
+    /// maintenance and table rewrites nor Oracle's partition maintenance do.
+    pub storage_maintenance: bool,
 }
 
 /// One carried relation of a DML input: its junk columns in the input and its
@@ -482,6 +488,7 @@ impl Hash for DmlStatement {
         self.target_select_rights.hash(state);
         self.target_read_columns.hash(state);
         self.carried.hash(state);
+        self.storage_maintenance.hash(state);
     }
 }
 
@@ -501,6 +508,7 @@ impl PartialEq for DmlStatement {
             && self.target_select_rights == other.target_select_rights
             && self.target_read_columns == other.target_read_columns
             && self.carried == other.carried
+            && self.storage_maintenance == other.storage_maintenance
     }
 }
 
@@ -521,6 +529,7 @@ impl Debug for DmlStatement {
             .field("target_select_rights", &self.target_select_rights)
             .field("target_read_columns", &self.target_read_columns)
             .field("carried", &self.carried)
+            .field("storage_maintenance", &self.storage_maintenance)
             .finish()
     }
 }
@@ -549,7 +558,15 @@ impl DmlStatement {
             target_select_rights,
             target_read_columns: None,
             carried: Vec::new(),
+            storage_maintenance: false,
         }
+    }
+
+    /// Mark the write as the engine's storage maintenance (see
+    /// [`Self::storage_maintenance`]).
+    pub fn with_storage_maintenance(mut self) -> Self {
+        self.storage_maintenance = true;
+        self
     }
 
     /// Record the carried relations of an UPDATE's or DELETE's input (see

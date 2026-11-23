@@ -167,7 +167,6 @@ impl Unparser<'_> {
             | LogicalPlan::CopyFrom(_)
             | LogicalPlan::DescribeTable(_)
             | LogicalPlan::Unnest(_)
-            | LogicalPlan::MatchRecognize(_)
             | LogicalPlan::JsonTable(_)
             | LogicalPlan::GraphTable(_) => not_impl_err!("Unsupported plan: {plan:?}"),
         }

@@ -1048,14 +1048,8 @@ impl SqlToRel<'_> {
                 jsonb,
             )
         };
-        let filter = function
-            .filter
-            .as_ref()
-            .map(|filter| {
-                self.sql_expr_to_logical_expr(filter.as_ref(), schema, planner_context)
-            })
-            .transpose()?
-            .map(Box::new);
+        let filter =
+            self.plan_filter_clause(function.filter.as_ref(), schema, planner_context)?;
         if let Some(over) = &function.over {
             let (window, window_reference) =
                 self.resolve_window(over, planner_context.window_clause())?;

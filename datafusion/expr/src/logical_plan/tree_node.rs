@@ -40,8 +40,8 @@
 use crate::{
     Aggregate, Analyze, CreateMemoryTable, CreateView, DdlStatement, Distinct,
     DistinctOn, DmlStatement, Explain, Expr, Extension, Filter, Join, Limit, LogicalPlan,
-    MatchRecognize, Merge, MergeAction, MergeInsertKind, Partitioning, Projection,
-    RecursiveQuery, Repartition, Sort, Subquery, SubqueryAlias, TableScan, Union, Unnest,
+    Merge, MergeAction, MergeInsertKind, Partitioning, Projection, RecursiveQuery,
+    Repartition, Sort, Subquery, SubqueryAlias, TableScan, Union, Unnest,
     UserDefinedLogicalNode, Values, Window,
     dml::{CopyFrom, CopyTo},
     logical_plan::plan::{GraphTable, JsonTable},
@@ -260,6 +260,7 @@ impl TreeNode for LogicalPlan {
                 target_select_rights,
                 target_read_columns,
                 carried,
+                storage_maintenance,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::Dml(DmlStatement {
                     table_name,
@@ -276,6 +277,7 @@ impl TreeNode for LogicalPlan {
                     target_select_rights,
                     target_read_columns,
                     carried,
+                    storage_maintenance,
                 })
             }),
             LogicalPlan::Merge(Merge {
@@ -394,31 +396,6 @@ impl TreeNode for LogicalPlan {
                     })
                 },
             ),
-            LogicalPlan::MatchRecognize(MatchRecognize {
-                input,
-                partition_by,
-                order_by,
-                measures,
-                rows_per_match,
-                after_match_skip,
-                pattern,
-                subsets,
-                symbols,
-                schema,
-            }) => input.map_elements(f)?.update_data(|input| {
-                LogicalPlan::MatchRecognize(MatchRecognize {
-                    input,
-                    partition_by,
-                    order_by,
-                    measures,
-                    rows_per_match,
-                    after_match_skip,
-                    pattern,
-                    subsets,
-                    symbols,
-                    schema,
-                })
-            }),
             // plans without inputs
             LogicalPlan::TableScan { .. }
             | LogicalPlan::EmptyRelation { .. }
@@ -636,29 +613,6 @@ impl LogicalPlan {
                 spec,
                 ..
             })) => spec.expressions().apply_ref_elements(f),
-            LogicalPlan::MatchRecognize(MatchRecognize {
-                partition_by,
-                order_by,
-                measures,
-                symbols,
-                ..
-            }) => {
-                // Apply to partition by expressions
-                partition_by.apply_elements(&mut f)?;
-                // Apply to order by expressions (which are Sort expressions)
-                for sort_expr in order_by {
-                    f(&sort_expr.expr)?;
-                }
-                // Apply to measure expressions
-                for measure in measures {
-                    f(&measure.expr)?;
-                }
-                // Apply to symbol definitions
-                for symbol in symbols {
-                    f(&symbol.definition)?;
-                }
-                Ok(TreeNodeRecursion::Continue)
-            }
             LogicalPlan::JsonTable(JsonTable {
                 json_expr, passing, ..
             }) => {
@@ -887,14 +841,6 @@ impl LogicalPlan {
                     dml.check_option = Some(check_option);
                     LogicalPlan::Dml(dml)
                 })
-            }
-            LogicalPlan::MatchRecognize(mr) => {
-                let exprs = LogicalPlan::MatchRecognize(mr.clone()).expressions();
-                let exprs = exprs.map_elements(f)?;
-                let inputs = vec![Arc::unwrap_or_clone(Arc::clone(&mr.input))];
-                let plan =
-                    LogicalPlan::MatchRecognize(mr).with_new_exprs(exprs.data, inputs)?;
-                Transformed::new(plan, exprs.transformed, exprs.tnr)
             }
             LogicalPlan::JsonTable(jt) => {
                 let exprs = LogicalPlan::JsonTable(jt.clone()).expressions();

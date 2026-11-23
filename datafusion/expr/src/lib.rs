@@ -64,7 +64,9 @@ pub mod interval_arithmetic {
     pub use datafusion_expr_common::interval_arithmetic::*;
 }
 pub mod logical_plan;
+pub mod model;
 pub mod registry;
+pub mod row_pattern;
 pub mod session;
 pub mod simplify;
 pub mod sort_properties {

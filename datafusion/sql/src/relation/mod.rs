@@ -15,10 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion_expr::{
-    AfterMatchSkipOption, EmptyMatchesMode, MatchRecognize, MeasureExpr, Pattern,
-    PatternSymbol, RowsPerMatchOption, SubsetDef, SymbolDef,
-};
 use sqlparser::ast::EdgeDirection as SqlED;
 use sqlparser::ast::GraphPatternElement as SqlGraphPatternElement;
 use sqlparser::ast::GraphPatternExpr as SqlGraphPatternExpr;
@@ -27,11 +23,6 @@ use sqlparser::ast::PathFinding as SqlPF;
 use sqlparser::ast::PathMode as SqlPM;
 use sqlparser::ast::RepetitionQuantifier as SqlRQ;
 use sqlparser::ast::RowLimiting as SqlRL;
-use sqlparser::ast::{
-    AfterMatchSkip, EmptyMatchesMode as SqlEmptyMatchesMode, MatchRecognizePattern,
-    MatchRecognizeSymbol, Measure, RepetitionQuantifier as SqlRepetitionQuantifier,
-    RowsPerMatch, SubsetDefinition, SymbolDefinition,
-};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -66,9 +57,14 @@ use sqlparser::ast::{
 };
 
 mod join;
+mod match_recognize;
+pub(crate) mod model;
+mod pivot;
 mod set_returning;
 
-use set_returning::SetReturningCall;
+use match_recognize::MatchRecognizeClause;
+use pivot::{PivotClause, UnpivotClause};
+use set_returning::{SetReturningCall, XmlTableClause};
 
 fn normalized_json_table_ident(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
@@ -164,77 +160,6 @@ impl RelationPlannerContext for SqlToRelRelationContext<'_, '_> {
     }
 }
 
-/// Extracts all named pattern variable symbols from a MATCH_RECOGNIZE pattern.
-///
-/// This function recursively traverses the pattern AST and collects all Named symbols
-/// (excluding Start and End anchors). The symbols are normalized and deduplicated
-/// to prevent case-sensitivity issues (e.g., 'A' and 'a' are treated as the same).
-fn extract_pattern_symbols(
-    pattern: &MatchRecognizePattern,
-    normalizer: &impl Fn(Ident) -> String,
-) -> Vec<String> {
-    let mut symbols = Vec::new();
-    extract_pattern_symbols_recursive(pattern, &mut symbols, normalizer);
-    symbols
-}
-
-/// Recursive helper to extract pattern symbols from nested pattern structures.
-///
-/// Normalizes identifiers during extraction to ensure deduplication works correctly
-/// with case-insensitive identifiers (e.g., PATTERN (A B a) should only have [a, b]).
-fn extract_pattern_symbols_recursive(
-    pattern: &MatchRecognizePattern,
-    symbols: &mut Vec<String>,
-    normalizer: &impl Fn(Ident) -> String,
-) {
-    match pattern {
-        MatchRecognizePattern::Symbol(MatchRecognizeSymbol::Named(ident)) => {
-            let name = normalizer(ident.clone());
-            if !symbols.contains(&name) {
-                symbols.push(name);
-            }
-        }
-        MatchRecognizePattern::Symbol(_) => {
-            // Skip Start and End anchors
-        }
-        MatchRecognizePattern::Exclude(MatchRecognizeSymbol::Named(ident)) => {
-            let name = normalizer(ident.clone());
-            if !symbols.contains(&name) {
-                symbols.push(name);
-            }
-        }
-        MatchRecognizePattern::Exclude(_) => {
-            // Skip Start and End anchors
-        }
-        MatchRecognizePattern::Permute(syms) => {
-            for sym in syms {
-                if let MatchRecognizeSymbol::Named(ident) = sym {
-                    let name = normalizer(ident.clone());
-                    if !symbols.contains(&name) {
-                        symbols.push(name);
-                    }
-                }
-            }
-        }
-        MatchRecognizePattern::Concat(patterns) => {
-            for pat in patterns {
-                extract_pattern_symbols_recursive(pat, symbols, normalizer);
-            }
-        }
-        MatchRecognizePattern::Group(pat) => {
-            extract_pattern_symbols_recursive(pat, symbols, normalizer);
-        }
-        MatchRecognizePattern::Alternation(patterns) => {
-            for pat in patterns {
-                extract_pattern_symbols_recursive(pat, symbols, normalizer);
-            }
-        }
-        MatchRecognizePattern::Repetition(pat, _quantifier) => {
-            extract_pattern_symbols_recursive(pat, symbols, normalizer);
-        }
-    }
-}
-
 impl SqlToRel<'_> {
     /// Plan the arguments of a table function.
     ///
@@ -300,72 +225,6 @@ impl SqlToRel<'_> {
         }
     }
 
-    /// Creates an augmented schema for MATCH_RECOGNIZE that includes pattern variables
-    /// as valid table qualifiers.
-    ///
-    /// For each pattern variable (e.g., "A", "B"), adds all input columns qualified
-    /// with that pattern variable name. This allows expressions like `A.value` to
-    /// resolve correctly in MEASURES and DEFINE clauses.
-    fn create_match_recognize_schema(
-        &self,
-        input_schema: &Arc<DFSchema>,
-        pattern_var_names: &[String],
-    ) -> Result<Arc<DFSchema>> {
-        let mut qualified_fields: Vec<(Option<TableReference>, Arc<Field>)> = Vec::new();
-
-        // For each pattern variable, add all input columns with that qualifier
-        for pattern_var in pattern_var_names {
-            let pattern_var_ref = TableReference::Bare {
-                table: pattern_var.clone().into(),
-            };
-
-            for field in input_schema.fields() {
-                // Create a qualified field with the pattern variable as the qualifier
-                qualified_fields.push((Some(pattern_var_ref.clone()), Arc::clone(field)));
-            }
-        }
-
-        // Also include the original input schema fields (with their original qualifiers)
-        for (qualifier, field) in input_schema.iter() {
-            qualified_fields.push((qualifier.cloned(), Arc::clone(field)));
-        }
-
-        // Create new schema with all qualified fields
-        DFSchema::new_with_metadata(qualified_fields, input_schema.metadata().clone())
-            .map(Arc::new)
-    }
-
-    /// Strips pattern variable qualifiers from expressions in MATCH_RECOGNIZE.
-    ///
-    /// Converts references like `A.value` to unqualified `value`, making the expression
-    /// compatible with the input schema validation while preserving the semantic meaning
-    /// for later pattern matching execution.
-    fn strip_pattern_var_qualifiers(
-        &self,
-        expr: Expr,
-        pattern_var_names: &[String],
-    ) -> Expr {
-        expr.transform(|e| {
-            if let Expr::Column(col) = &e
-                && let Some(qualifier) = &col.relation
-            {
-                // Check if this qualifier is a pattern variable
-                if pattern_var_names
-                    .iter()
-                    .any(|pv| qualifier.table() == pv.as_str())
-                {
-                    // Strip the pattern variable qualifier, making it unqualified
-                    return Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
-                        &col.name,
-                    ))));
-                }
-            }
-            Ok(Transformed::no(e))
-        })
-        .data()
-        .expect("transform should not fail")
-    }
-
     /// Create a `LogicalPlan` that scans the named relation.
     ///
     /// First tries any registered extension planners. If no extension handles
@@ -392,7 +251,7 @@ impl SqlToRel<'_> {
                 }
             };
 
-        let optimized_plan = optimize_subquery_sort(planned_relation.plan)?.data;
+        let optimized_plan = planned_relation.plan;
         let plan = if let Some(alias) = planned_relation.alias {
             self.apply_relation_alias(optimized_plan, alias)?
         } else {
@@ -453,7 +312,7 @@ impl SqlToRel<'_> {
         );
         let planned_relation =
             self.create_default_relation_ref(relation, planner_context)?;
-        let optimized_plan = optimize_subquery_sort(planned_relation.plan)?.data;
+        let optimized_plan = planned_relation.plan;
         let plan = if let Some(alias) = planned_relation.alias {
             self.apply_relation_alias(optimized_plan, alias)?
         } else {
@@ -502,7 +361,12 @@ impl SqlToRel<'_> {
             } => {
                 let table_ref = self.object_name_to_table_reference(name.clone())?;
                 let table_name = table_ref.to_string();
-                let cte = planner_context.get_cte(&table_name);
+                let cte = planner_context.cte_reference(&table_name).map_err(|error| {
+                    error.with_diagnostic(Diagnostic::new_error(
+                        format!("WITH query \"{table_name}\" is read here"),
+                        crate::utils::convert_parser_span(relation_span),
+                    ))
+                })?;
                 let is_cte = cte.is_some();
                 let resolved_table_ref = if is_cte {
                     table_ref.clone()
@@ -692,6 +556,26 @@ impl SqlToRel<'_> {
                     planner_context,
                 )?
             }
+            TableFactor::XmlTable {
+                lateral,
+                namespaces,
+                row_expression,
+                passing,
+                returning_sequence_by_ref,
+                columns,
+                alias,
+            } => self.plan_xml_table(
+                XmlTableClause {
+                    lateral: *lateral,
+                    namespaces,
+                    row_expression,
+                    passing: &passing.arguments,
+                    returning_sequence_by_ref: *returning_sequence_by_ref,
+                    columns,
+                },
+                alias.clone(),
+                planner_context,
+            )?,
             // Complex relation extensions retain the established owned
             // implementation and only detach this individual factor.
             _ => return self.create_default_relation(relation.clone(), planner_context),
@@ -860,7 +744,12 @@ impl SqlToRel<'_> {
                 // Normalize name and alias
                 let table_ref = self.object_name_to_table_reference(name)?;
                 let table_name = table_ref.to_string();
-                let cte = planner_context.get_cte(&table_name);
+                let cte = planner_context.cte_reference(&table_name).map_err(|error| {
+                    error.with_diagnostic(Diagnostic::new_error(
+                        format!("WITH query \"{table_name}\" is read here"),
+                        crate::utils::convert_parser_span(relation_span),
+                    ))
+                })?;
                 let is_cte = cte.is_some();
                 let resolved_table_ref = if is_cte {
                     table_ref.clone()
@@ -1025,266 +914,65 @@ impl SqlToRel<'_> {
                 subsets,
                 symbols,
                 alias,
-            } => {
-                // Plan the input table
-                let input_plan =
-                    self.create_relation(SQLBox::into_owned(table), planner_context)?;
-                let input_schema = input_plan.schema();
-
-                // Convert partition by expressions
-                let partition_by_exprs: Vec<Expr> = partition_by
-                    .into_iter()
-                    .map(|e| self.sql_to_expr(e, input_schema, planner_context))
-                    .collect::<Result<Vec<_>>>()?;
-
-                // Convert order by expressions
-                let order_by_exprs = self.order_by_to_sort_expr(
-                    order_by,
-                    input_schema,
+            } => (
+                self.plan_match_recognize(
+                    MatchRecognizeClause {
+                        table: SQLBox::into_owned(table),
+                        partition_by,
+                        order_by,
+                        measures,
+                        rows_per_match,
+                        after_match_skip,
+                        pattern,
+                        subsets,
+                        symbols,
+                    },
                     planner_context,
-                    true,
-                    None,
-                )?;
-
-                // Collect all pattern variable names from both PATTERN and DEFINE clauses
-                // for schema augmentation. Pattern variables can appear in PATTERN without
-                // being defined in DEFINE (e.g., PATTERN (STRT DOWN+ UP+) where STRT has no DEFINE).
-                // Normalize during extraction to ensure proper deduplication.
-                let mut pattern_var_names = extract_pattern_symbols(&pattern, &|ident| {
-                    self.ident_normalizer.normalize(ident)
-                });
-
-                // Also add symbols from DEFINE clause
-                for SymbolDefinition { symbol, .. } in &symbols {
-                    let name = self.ident_normalizer.normalize(symbol.clone());
-                    if !pattern_var_names.contains(&name) {
-                        pattern_var_names.push(name);
-                    }
-                }
-
-                // Create an augmented schema that includes pattern variables as qualifiers
-                // This allows expressions like A.value to resolve correctly in MEASURES and DEFINE
-                let augmented_schema =
-                    self.create_match_recognize_schema(input_schema, &pattern_var_names)?;
-
-                // Convert measures using the augmented schema, then strip pattern variable qualifiers
-                let measure_exprs: Vec<MeasureExpr> = measures
-                    .into_iter()
-                    .map(|Measure { expr, alias }| {
-                        let mut converted_expr =
-                            self.sql_to_expr(expr, &augmented_schema, planner_context)?;
-                        // Strip pattern variable qualifiers from the expression
-                        // to make it compatible with input schema validation
-                        converted_expr = self.strip_pattern_var_qualifiers(
-                            converted_expr,
-                            &pattern_var_names,
-                        );
-                        Ok(MeasureExpr {
-                            expr: converted_expr,
-                            alias: self.ident_normalizer.normalize(alias),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                // Convert rows per match
-                let rows_per_match_opt = rows_per_match.map(|rpm| match rpm {
-                    RowsPerMatch::OneRow => RowsPerMatchOption::OneRow,
-                    RowsPerMatch::AllRows(mode) => {
-                        let empty_mode = mode.map(|m| match m {
-                            SqlEmptyMatchesMode::Show => EmptyMatchesMode::Show,
-                            SqlEmptyMatchesMode::Omit => EmptyMatchesMode::Omit,
-                            SqlEmptyMatchesMode::WithUnmatched => {
-                                EmptyMatchesMode::WithUnmatched
-                            }
-                        });
-                        RowsPerMatchOption::AllRows(empty_mode)
-                    }
-                });
-
-                // Convert after match skip
-                let after_match_skip_opt = after_match_skip.map(|ams| match ams {
-                    AfterMatchSkip::PastLastRow => AfterMatchSkipOption::PastLastRow,
-                    AfterMatchSkip::ToNextRow => AfterMatchSkipOption::ToNextRow,
-                    AfterMatchSkip::ToFirst(ident) => AfterMatchSkipOption::ToFirst(
-                        self.ident_normalizer.normalize(ident),
-                    ),
-                    AfterMatchSkip::ToLast(ident) => AfterMatchSkipOption::ToLast(
-                        self.ident_normalizer.normalize(ident),
-                    ),
-                });
-
-                // Helper function to convert pattern symbols
-                let convert_symbol = |sym: MatchRecognizeSymbol| match sym {
-                    MatchRecognizeSymbol::Named(ident) => {
-                        PatternSymbol::Named(self.ident_normalizer.normalize(ident))
-                    }
-                    MatchRecognizeSymbol::Start => PatternSymbol::Start,
-                    MatchRecognizeSymbol::End => PatternSymbol::End,
-                };
-
-                // Helper function to convert repetition quantifiers
-                let convert_quantifier =
-                    |q: SqlRepetitionQuantifier| -> Result<RepetitionQuantifier> {
-                        match q {
-                            SqlRepetitionQuantifier::ZeroOrMore => {
-                                Ok(RepetitionQuantifier::ZeroOrMore)
-                            }
-                            SqlRepetitionQuantifier::OneOrMore => {
-                                Ok(RepetitionQuantifier::OneOrMore)
-                            }
-                            SqlRepetitionQuantifier::AtMostOne => {
-                                Ok(RepetitionQuantifier::AtMostOne)
-                            }
-                            SqlRepetitionQuantifier::Exactly(n) => {
-                                if n == 0 {
-                                    plan_err!(
-                                        "Invalid pattern quantifier: {{0}} can never match"
-                                    )
-                                } else {
-                                    Ok(RepetitionQuantifier::Exactly(n))
-                                }
-                            }
-                            SqlRepetitionQuantifier::AtLeast(n) => {
-                                Ok(RepetitionQuantifier::AtLeast(n))
-                            }
-                            SqlRepetitionQuantifier::AtMost(n) => {
-                                if n == 0 {
-                                    plan_err!(
-                                        "Invalid pattern quantifier: {{,0}} can never match"
-                                    )
-                                } else {
-                                    Ok(RepetitionQuantifier::AtMost(n))
-                                }
-                            }
-                            SqlRepetitionQuantifier::Range(min, max) => {
-                                if min > max {
-                                    plan_err!(
-                                        "Invalid pattern quantifier: minimum {} exceeds maximum {}",
-                                        min,
-                                        max
-                                    )
-                                } else if min == 0 && max == 0 {
-                                    plan_err!(
-                                        "Invalid pattern quantifier: {{0,0}} can never match"
-                                    )
-                                } else {
-                                    Ok(RepetitionQuantifier::Range(min, max))
-                                }
-                            }
-                        }
-                    };
-
-                // Recursive function to convert pattern
-                fn convert_pattern(
-                    pat: MatchRecognizePattern,
-                    convert_symbol: &impl Fn(MatchRecognizeSymbol) -> PatternSymbol,
-                    convert_quantifier: &impl Fn(
-                        SqlRepetitionQuantifier,
-                    )
-                        -> Result<RepetitionQuantifier>,
-                ) -> Result<Pattern> {
-                    match pat {
-                        MatchRecognizePattern::Symbol(sym) => {
-                            Ok(Pattern::Symbol(convert_symbol(sym)))
-                        }
-                        MatchRecognizePattern::Exclude(sym) => {
-                            Ok(Pattern::Exclude(convert_symbol(sym)))
-                        }
-                        MatchRecognizePattern::Permute(syms) => Ok(Pattern::Permute(
-                            syms.into_iter().map(convert_symbol).collect(),
-                        )),
-                        MatchRecognizePattern::Concat(pats) => {
-                            let converted_pats = pats
-                                .into_iter()
-                                .map(|p| {
-                                    convert_pattern(p, convert_symbol, convert_quantifier)
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            Ok(Pattern::Concat(converted_pats))
-                        }
-                        MatchRecognizePattern::Group(pat) => {
-                            let converted_pat = convert_pattern(
-                                SQLBox::into_owned(pat),
-                                convert_symbol,
-                                convert_quantifier,
-                            )?;
-                            Ok(Pattern::Group(Box::new(converted_pat)))
-                        }
-                        MatchRecognizePattern::Alternation(pats) => {
-                            let converted_pats = pats
-                                .into_iter()
-                                .map(|p| {
-                                    convert_pattern(p, convert_symbol, convert_quantifier)
-                                })
-                                .collect::<Result<Vec<_>>>()?;
-                            Ok(Pattern::Alternation(converted_pats))
-                        }
-                        MatchRecognizePattern::Repetition(pat, quant) => {
-                            let converted_pat = convert_pattern(
-                                SQLBox::into_owned(pat),
-                                convert_symbol,
-                                convert_quantifier,
-                            )?;
-                            let converted_quant = convert_quantifier(quant)?;
-                            Ok(Pattern::Repetition(
-                                Box::new(converted_pat),
-                                converted_quant,
-                            ))
-                        }
-                    }
-                }
-
-                let pattern_expr =
-                    convert_pattern(pattern, &convert_symbol, &convert_quantifier)?;
-
-                // Convert subsets
-                let subset_defs: Vec<SubsetDef> = subsets
-                    .into_iter()
-                    .map(|SubsetDefinition { name, symbols }| SubsetDef {
-                        name: self.ident_normalizer.normalize(name),
-                        symbols: symbols
-                            .into_iter()
-                            .map(|s| self.ident_normalizer.normalize(s))
-                            .collect(),
-                    })
-                    .collect();
-
-                // Convert symbol definitions using the augmented schema, then strip pattern var qualifiers
-                let symbol_defs: Vec<SymbolDef> = symbols
-                    .into_iter()
-                    .map(|SymbolDefinition { symbol, definition }| {
-                        let mut converted_expr = self.sql_to_expr(
-                            definition,
-                            &augmented_schema,
-                            planner_context,
-                        )?;
-                        // Strip pattern variable qualifiers from the expression
-                        converted_expr = self.strip_pattern_var_qualifiers(
-                            converted_expr,
-                            &pattern_var_names,
-                        );
-                        Ok(SymbolDef {
-                            symbol: self.ident_normalizer.normalize(symbol),
-                            definition: converted_expr,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-
-                // Create the MatchRecognize plan
-                let match_recognize_plan = MatchRecognize::try_new(
-                    Arc::new(input_plan),
-                    partition_by_exprs,
-                    order_by_exprs,
-                    measure_exprs,
-                    rows_per_match_opt,
-                    after_match_skip_opt,
-                    pattern_expr,
-                    subset_defs,
-                    symbol_defs,
-                )?;
-
-                (LogicalPlan::MatchRecognize(match_recognize_plan), alias)
-            }
+                )?,
+                alias,
+            ),
+            TableFactor::Pivot {
+                table,
+                xml,
+                aggregate_functions,
+                value_column,
+                value_source,
+                default_on_null,
+                alias,
+            } => (
+                self.plan_pivot(
+                    PivotClause {
+                        table: SQLBox::into_owned(table),
+                        xml,
+                        aggregates: aggregate_functions,
+                        for_columns: value_column,
+                        values: value_source,
+                        default_on_null,
+                    },
+                    planner_context,
+                )?,
+                alias,
+            ),
+            TableFactor::Unpivot {
+                table,
+                value,
+                names,
+                columns,
+                null_inclusion,
+                alias,
+            } => (
+                self.plan_unpivot(
+                    UnpivotClause {
+                        table: SQLBox::into_owned(table),
+                        null_inclusion,
+                        measures: value,
+                        labels: names,
+                        entries: columns,
+                    },
+                    planner_context,
+                )?,
+                alias,
+            ),
             TableFactor::JsonTable {
                 json_expr,
                 json_path,
@@ -1328,7 +1016,9 @@ impl SqlToRel<'_> {
     }
 
     /// The FROM items that are function calls, planned by
-    /// [`Self::plan_function_relations`] whichever way the factor is spelled.
+    /// [`Self::plan_function_relations`] whichever way the factor is spelled,
+    /// and XMLTABLE ([`Self::plan_xml_table`]): each reads the FROM items
+    /// written before it.
     fn is_function_relation(
         relation: &TableFactor,
         provider: &dyn ContextProvider,
@@ -1337,7 +1027,8 @@ impl SqlToRel<'_> {
             TableFactor::Table { args: Some(_), .. }
             | TableFactor::Function { .. }
             | TableFactor::TableFunction { .. }
-            | TableFactor::RowsFrom { .. } => true,
+            | TableFactor::RowsFrom { .. }
+            | TableFactor::XmlTable { .. } => true,
             TableFactor::UNNEST {
                 with_offset: false,
                 with_offset_alias: None,
@@ -1457,33 +1148,6 @@ fn project_visible_columns(plan: LogicalPlan) -> Result<LogicalPlan> {
         .map(Expr::Column)
         .collect();
     LogicalPlanBuilder::from(plan).project(exprs)?.build()
-}
-
-fn optimize_subquery_sort(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    // When initializing subqueries, we examine sort options since they might be unnecessary.
-    // They are only important if the subquery result is affected by the ORDER BY statement,
-    // which can happen when we have:
-    // 1. DISTINCT ON / ARRAY_AGG ... => Handled by an `Aggregate` and its requirements.
-    // 2. RANK / ROW_NUMBER ... => Handled by a `WindowAggr` and its requirements.
-    // 3. LIMIT => Handled by a `Sort`, so we need to search for it.
-    let mut has_limit = false;
-
-    plan.transform_down(|c| {
-        if let LogicalPlan::Limit(_) = c {
-            has_limit = true;
-            return Ok(Transformed::no(c));
-        }
-        match c {
-            LogicalPlan::Sort(s) => {
-                if !has_limit {
-                    has_limit = false;
-                    return Ok(Transformed::yes(s.input.as_ref().clone()));
-                }
-                Ok(Transformed::no(LogicalPlan::Sort(s)))
-            }
-            _ => Ok(Transformed::no(c)),
-        }
-    })
 }
 
 impl SqlToRel<'_> {

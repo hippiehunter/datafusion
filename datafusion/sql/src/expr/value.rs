@@ -73,7 +73,7 @@ impl SqlToRel<'_> {
             Value::Null => Ok(Expr::Literal(ScalarValue::Null, None)),
             Value::Boolean(n) => Ok(lit(n)),
             Value::Placeholder(param) => {
-                Self::create_placeholder_expr(param, param_data_types, planner_context)
+                self.create_placeholder_expr(param, param_data_types, planner_context)
             }
             // PostgreSQL `X'1F'` is the same bit string, written four bits per
             // hexadecimal digit.
@@ -124,39 +124,45 @@ impl SqlToRel<'_> {
         }
     }
 
-    /// Parse number in sql string, convert to Expr::Literal. A literal the
-    /// default lowering cannot carry exactly goes to the context provider's
-    /// [`plan_number_literal`](crate::planner::ContextProvider::plan_number_literal).
+    /// A numeric literal with its sign, typed first by the context provider's
+    /// [`plan_number_literal`](crate::planner::ContextProvider::plan_number_literal),
+    /// which types every literal its dialect gives a type of its own (an
+    /// OraDB numeral is a NUMBER, a PostgreSQL literal no native carrier
+    /// holds is `numeric`), and otherwise by the default lowering.
     pub(super) fn parse_sql_number(
         &self,
         unsigned_number: &str,
         negative: bool,
     ) -> Result<Expr> {
-        let default = sql_number_literal(
-            unsigned_number,
-            negative,
-            self.options.parse_float_as_decimal,
-        );
-        // With decimal parsing, Float64 arises only from the fallback for a
-        // literal Decimal256 cannot hold, and an error from one it cannot
-        // parse at all (a radix integer wider than i128, an exponent past
-        // Decimal's scale range).
-        let overflowed = self.options.parse_float_as_decimal
-            && matches!(default, Ok(ScalarValue::Float64(_)) | Err(_));
-        if overflowed
-            && let Some(expr) = self
-                .context_provider
-                .plan_number_literal(unsigned_number, negative)?
+        if let Some(expr) = self
+            .context_provider
+            .plan_number_literal(unsigned_number, negative)?
         {
             return Ok(expr);
         }
-        Ok(Expr::Literal(default?, None))
+        Ok(Expr::Literal(
+            sql_number_literal(
+                unsigned_number,
+                negative,
+                self.options.parse_float_as_decimal,
+            )?,
+            None,
+        ))
     }
 
     /// Create a placeholder expression
     /// Both named (`$foo`) and positional (`$1`, `$2`, ...) placeholder styles are supported.
     /// Anonymous placeholders (`?`) are converted to unique positional placeholders (`$1`, `$2`, etc.)
+    ///
+    /// A named placeholder is first a bind variable of the statement's PL
+    /// unit: the unit's scope is offered the placeholder's whole spelling,
+    /// sigil included, as one unquoted name
+    /// ([`ContextProvider::pl_variable`](crate::planner::ContextProvider::pl_variable)),
+    /// and a variable the unit declares under it (an OraDB trigger's `:NEW`
+    /// and `:OLD`) plans as its typed bind, whose fields a field access
+    /// reads.
     fn create_placeholder_expr(
+        &self,
         param: String,
         param_data_types: &[FieldRef],
         planner_context: &PlannerContext,
@@ -190,6 +196,12 @@ impl SqlToRel<'_> {
             }
             Ok(index) => index - 1,
             Err(_) => {
+                if let Some(variable) = self
+                    .context_provider
+                    .pl_variable(&[sqlparser::ast::Ident::new(param.as_str())])?
+                {
+                    return Ok(variable.value);
+                }
                 return if param_data_types.is_empty() {
                     Ok(Expr::Placeholder(Placeholder::new_with_field(param, None)))
                 } else {
@@ -741,6 +753,32 @@ fn bigint_to_i256(v: &BigInt) -> Option<i256> {
         }
         Ordering::Equal => Some(i256::from_le_bytes(v_bytes.try_into().unwrap())),
         Ordering::Greater => None,
+    }
+}
+
+/// The numeric constant `expr` is once PostgreSQL's grammar has folded every
+/// minus sign written over it into it (`doNegate`): the unsigned numeric
+/// token and whether the folded signs leave it negative. Parentheses leave no
+/// node, so `-(2)`, `- -2` and `-(-2)` are constants; any other operator over
+/// the token (`-(+2)`, `-(2 + 0)`), a cast (`-2::int4`) or a non-numeric
+/// operand leaves an expression and `None`.
+///
+/// Every place that reads a written constant reads it through this: the
+/// constant's type and value (`-2147483648` is `integer`, `-(-2147483648)`
+/// `bigint`) and a select-list position.
+pub(crate) fn folded_number_constant(expr: &SQLExpr) -> Option<(&str, bool)> {
+    match expr {
+        SQLExpr::Nested(inner) => folded_number_constant(inner),
+        SQLExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+            ..
+        } => folded_number_constant(expr).map(|(number, negative)| (number, !negative)),
+        SQLExpr::Value(ValueWithSpan {
+            value: Value::Number(number, _),
+            ..
+        }) => Some((number.as_str(), false)),
+        _ => None,
     }
 }
 

@@ -16,7 +16,18 @@
 // under the License.
 
 mod collection;
+mod data_modifying_with;
 mod diagnostic;
+mod dml_returning;
+mod function_relations;
+mod null_test_planning;
+mod oracle_connect_by;
+mod oracle_dml;
+mod oracle_query_block;
+mod oracle_rownum;
+mod pivot;
+mod pl_variable;
 mod plan_to_sql;
 mod typed_syntax_planning;
 mod unnest_order_by;
+mod xml_table;

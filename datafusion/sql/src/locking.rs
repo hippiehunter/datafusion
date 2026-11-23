@@ -24,7 +24,10 @@
 //! clause locks no row of a common table expression: one without `OF` passes
 //! over CTE references, at its own level and in the derived tables it locks,
 //! and one whose `OF` names a CTE is refused, as PostgreSQL's
-//! `transformLockingClause` treats `RTE_CTE`.
+//! `transformLockingClause` treats `RTE_CTE`. A client whose `OF` list
+//! names columns (Trifox's xfODBC client writes `FOR UPDATE OF column`)
+//! locks every relation of the level with a name that names no FROM item
+//! of it, as the clause without `OF` does.
 
 use std::sync::Arc;
 
@@ -283,10 +286,29 @@ impl SqlToRel<'_> {
         let planner = LockPlanner {
             ident_normalizer: &self.ident_normalizer,
         };
+        let range = match query.body.as_ref() {
+            SetExpr::Select(select) => {
+                Some(planner.lock_range(select, planner_context, &[]))
+            }
+            _ => None,
+        };
+        // A client whose `OF` list names columns
+        // (`ContextProvider::lock_of_names_columns`) locks the whole level
+        // with a name that names no FROM item of it.
+        let column_form = self.context_provider.lock_of_names_columns();
         let locks = query
             .locks
             .iter()
-            .map(|lock| planner.plan_lock(lock))
+            .map(|lock| {
+                if column_form
+                    && planner
+                        .of_names_no_entry(lock, range.as_deref().unwrap_or_default())
+                {
+                    Ok(level_lock(lock))
+                } else {
+                    planner.plan_lock(lock)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
 
         let ctes = match query.body.as_ref() {
@@ -295,15 +317,14 @@ impl SqlToRel<'_> {
             }
             _ => None,
         };
-        let join_aliases = match query.body.as_ref() {
-            SetExpr::Select(select) => {
-                let range = planner.lock_range(select, planner_context, &[]);
+        let join_aliases = match &range {
+            Some(range) => {
                 let targets = locks
                     .iter()
-                    .map(|lock| resolve_target(&range, lock))
+                    .map(|lock| resolve_target(range, lock))
                     .collect::<Result<Vec<_>>>()?;
                 planner.reject_null_extended_locks(
-                    &range,
+                    range,
                     &locks,
                     &targets,
                     planner_context,
@@ -314,7 +335,7 @@ impl SqlToRel<'_> {
                     .filter_map(|entry| entry.name.clone())
                     .collect()
             }
-            _ => Vec::new(),
+            None => Vec::new(),
         };
 
         let mut matched = vec![false; locks.len()];
@@ -360,6 +381,24 @@ impl LockPlanner<'_> {
             strength: lock.lock_type,
             target,
         })
+    }
+
+    /// Whether `lock` writes an `OF` name whose last part names no FROM item
+    /// of `range`, its query level: the column form of a client whose `OF`
+    /// list names columns, qualified (`OF t.c`) or not.
+    fn of_names_no_entry(&self, lock: &LockClause, range: &[RangeEntry<'_>]) -> bool {
+        let Some(last) = lock
+            .of
+            .as_ref()
+            .and_then(|name| name.0.last())
+            .and_then(ObjectNamePart::as_ident)
+        else {
+            return false;
+        };
+        let name = self.ident_normalizer.normalize(last.clone());
+        !range
+            .iter()
+            .any(|entry| entry.name.as_deref() == Some(name.as_str()))
     }
 
     /// The FROM items of one query level, in PostgreSQL's range-table order:
@@ -684,6 +723,16 @@ fn resolve_target(range: &[RangeEntry<'_>], lock: &PlannedLock) -> Result<Option
         FEATURE_NOT_SUPPORTED,
         format!("FOR {} cannot be applied to {refused}", lock.strength),
     ))
+}
+
+/// `lock` without its `OF` list: it locks every relation of its level, as
+/// the clause a client writes `OF` columns in does.
+fn level_lock(lock: &LockClause) -> PlannedLock {
+    PlannedLock {
+        row_lock: table_scan_row_lock(lock),
+        strength: lock.lock_type,
+        target: None,
+    }
 }
 
 fn target_not_found(

@@ -38,7 +38,7 @@ impl SqlToRel<'_> {
             .iter()
             .map(|v| {
                 v.iter()
-                    .map(|e| self.sql_expr_to_logical_expr(e, schema, planner_context))
+                    .map(|e| self.plan_grouping_element(e, schema, planner_context))
                     .collect()
             })
             .collect();
@@ -59,7 +59,7 @@ impl SqlToRel<'_> {
                         "Tuple expressions are not supported for Rollup expressions"
                     )
                 } else {
-                    self.sql_expr_to_logical_expr(&v[0], schema, planner_context)
+                    self.plan_grouping_element(&v[0], schema, planner_context)
                 }
             })
             .collect();
@@ -78,7 +78,7 @@ impl SqlToRel<'_> {
                 if v.len() != 1 {
                     plan_err!("Tuple expressions not are supported for Cube expressions")
                 } else {
-                    self.sql_expr_to_logical_expr(&v[0], schema, planner_context)
+                    self.plan_grouping_element(&v[0], schema, planner_context)
                 }
             })
             .collect();
@@ -116,7 +116,7 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             )?]),
-            SQLExpr::Nested(inner) => Ok(vec![vec![self.sql_expr_to_logical_expr(
+            SQLExpr::Nested(inner) => Ok(vec![vec![self.plan_grouping_element(
                 inner.as_ref(),
                 schema,
                 planner_context,
@@ -144,7 +144,7 @@ impl SqlToRel<'_> {
                 let units = self.plan_grouping_units(units, schema, planner_context)?;
                 Ok(cube_sets(&units))
             }
-            other => Ok(vec![vec![self.sql_expr_to_logical_expr(
+            other => Ok(vec![vec![self.plan_grouping_element(
                 other,
                 schema,
                 planner_context,
@@ -160,7 +160,7 @@ impl SqlToRel<'_> {
     ) -> Result<Vec<Expr>> {
         exprs
             .iter()
-            .map(|expr| self.sql_expr_to_logical_expr(expr, schema, planner_context))
+            .map(|expr| self.plan_grouping_element(expr, schema, planner_context))
             .collect()
     }
 

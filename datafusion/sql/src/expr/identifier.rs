@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow::datatypes::FieldRef;
+use arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Diagnostic,
@@ -23,13 +23,20 @@ use datafusion_common::{
     assert_or_internal_err, exec_datafusion_err, internal_err, not_impl_err,
     plan_datafusion_err, plan_err,
 };
-use datafusion_expr::{Case, Expr, expr::ScalarFunction};
+use datafusion_expr::{
+    Case, Expr,
+    expr::{Placeholder, ScalarFunction},
+};
 use sqlparser::ast::{
     AstBox as SQLBox, CaseWhen, Expr as SQLExpr, Ident, ObjectName, Spanned,
+    WildcardAdditionalOptions,
 };
 use std::sync::Arc;
 
-use crate::planner::{PlannerContext, PlannerResult, RawCaseExpr, SqlToRel};
+use crate::planner::{
+    PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult, RawCaseExpr,
+    SqlToRel,
+};
 use crate::row_presence::row_presence_field;
 use datafusion_expr::UNNAMED_TABLE;
 
@@ -64,88 +71,317 @@ impl SqlToRel<'_> {
                 })?;
             Ok(Expr::ScalarVariable(field, var_names))
         } else {
-            // Don't use `col()` here because it will try to
-            // interpret names with '.' as if they were
-            // compound identifiers, but this is not a compound
-            // identifier. (e.g. it is "foo.bar" not foo.bar)
-            let mut normalize_ident = self.ident_normalizer.normalize(id.clone());
+            // A statement of a PL unit names the unit's variables too. The
+            // unit's precedence says whether a variable is looked for before
+            // the query levels in scope, only where none of them answers, or
+            // as a conflict with any of them.
+            let variable = self
+                .context_provider
+                .pl_variable(std::slice::from_ref(id))?;
+            if let Some(variable) = variable
+                .as_ref()
+                .filter(|variable| variable.precedence == PlVariablePrecedence::Variable)
+            {
+                return Ok(variable.value.clone());
+            }
+            let (resolved, name) = self.identifier_in_scope(id, schema, planner_context)?;
+            // A name several columns of one level answer to is still a
+            // column: the reference is refused as ambiguous where it is
+            // bound, never read as a variable.
+            let resolved = match resolved {
+                Some(resolved) => Some(resolved),
+                None if variable.is_some()
+                    && column_named_in_scope(&name, schema, planner_context) =>
+                {
+                    Some(Expr::Column(Column::new_unqualified(name.clone())))
+                }
+                None => None,
+            };
+            match (resolved, variable) {
+                (Some(_), Some(variable))
+                    if variable.precedence == PlVariablePrecedence::Ambiguous =>
+                {
+                    Err(ambiguous_pl_variable_error(
+                        &self.ident_normalizer.normalize(id.clone()),
+                        crate::utils::convert_parser_span(id_span),
+                    ))
+                }
+                (Some(resolved), _) => Ok(resolved),
+                (None, Some(variable)) => Ok(variable.value),
+                (None, None) => {
+                    // A name no column, relation or variable in scope answers
+                    // to keeps where it is written whether or not spans are
+                    // collected: when nothing resolves it later (a USING
+                    // column, an output alias), binding refuses it there
+                    // (PostgreSQL's `errorMissingColumn`). A name that
+                    // resolves records no place unless spans are collected,
+                    // so only a name unresolved in its own scope pays for its
+                    // span.
+                    let mut column = Column::new_unqualified(name);
+                    if let Some(span) = crate::utils::convert_parser_span(id_span) {
+                        column.spans_mut().add_span(span);
+                    }
+                    Ok(Expr::Column(column))
+                }
+            }
+        }
+    }
 
-            // Check for qualified field with unqualified name
+    /// The column, outer reference or whole-row value the bare name `id`
+    /// denotes in the query levels in scope, from the innermost outward, and
+    /// the name a reference nothing answers to keeps.
+    fn identifier_in_scope(
+        &self,
+        id: &Ident,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<(Option<Expr>, String)> {
+        let id_span = id.span;
+        // Don't use `col()` here because it will try to
+        // interpret names with '.' as if they were
+        // compound identifiers, but this is not a compound
+        // identifier. (e.g. it is "foo.bar" not foo.bar)
+        let mut normalize_ident = self.ident_normalizer.normalize(id.clone());
+
+        // Check for qualified field with unqualified name
+        if let Ok((qualifier, _)) =
+            schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
+        {
+            let mut column = Column::new(
+                qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
+                normalize_ident.clone(),
+            );
+            if self.options.collect_spans
+                && let Some(span) = crate::utils::convert_parser_span(id_span)
+            {
+                column.spans_mut().add_span(span);
+            }
+            return Ok((Some(Expr::Column(column)), normalize_ident));
+        }
+
+        if let Some(provider_name) = self
+            .context_provider
+            .resolve_unquoted_column_name(id, schema)
+        {
+            normalize_ident = provider_name;
             if let Ok((qualifier, _)) =
                 schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
                 let mut column = Column::new(
                     qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
-                    normalize_ident,
+                    normalize_ident.clone(),
                 );
                 if self.options.collect_spans
                     && let Some(span) = crate::utils::convert_parser_span(id_span)
                 {
                     column.spans_mut().add_span(span);
                 }
-                return Ok(Expr::Column(column));
+                return Ok((Some(Expr::Column(column)), normalize_ident));
             }
+        }
 
-            if let Some(provider_name) = self
-                .context_provider
-                .resolve_unquoted_column_name(id, schema)
+        // Check the outer query schema stack (supports multi-level correlation)
+        // Search from innermost to outermost ancestor
+        for outer in planner_context.outer_query_schema_stack().iter().rev() {
+            if let Ok((qualifier, field)) =
+                outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
-                normalize_ident = provider_name;
-                if let Ok((qualifier, _)) =
-                    schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
-                {
-                    let mut column = Column::new(
-                        qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
-                        normalize_ident,
-                    );
-                    if self.options.collect_spans
-                        && let Some(span) = crate::utils::convert_parser_span(id_span)
-                    {
-                        column.spans_mut().add_span(span);
-                    }
-                    return Ok(Expr::Column(column));
-                }
-            }
-
-            // Check the outer query schema stack (supports multi-level correlation)
-            // Search from innermost to outermost ancestor
-            for outer in planner_context.outer_query_schema_stack().iter().rev() {
-                if let Ok((qualifier, field)) =
-                    outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
-                {
-                    // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
-                    return Ok(Expr::OuterReferenceColumn(
+                // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
+                return Ok((
+                    Some(Expr::OuterReferenceColumn(
                         Arc::clone(field),
                         Column::from((qualifier, field)),
+                    )),
+                    normalize_ident,
+                ));
+            }
+        }
+
+        // Postgres whole-row reference: a bare identifier that names a
+        // relation in scope (rather than a column) resolves to a record of
+        // that relation's columns, e.g. `row_to_json(t)` over a subquery
+        // aliased `t`. A relation of an enclosing query is in scope the
+        // same way, from the innermost outwards.
+        let relation = TableReference::bare(normalize_ident.clone());
+        let record = self.relation_whole_row(&relation, schema, planner_context)?;
+        Ok((record, normalize_ident))
+    }
+
+    /// The whole-row value `relation.*` denotes where a value is written (a
+    /// function argument, an operand): the record of the relation in scope
+    /// of that name ([`Self::relation_whole_row`]), or a record variable of
+    /// the statement's PL unit of that name, which ranks against the
+    /// relation by the unit's precedence, as a qualified name does
+    /// (FACTS F-15 records P3, P4). `None` when neither answers.
+    pub(super) fn try_plan_whole_row_reference(
+        &self,
+        relation: &TableReference,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Expr>> {
+        let record = self.pl_record(relation)?;
+        if let Some((variable, _)) = &record
+            && variable.precedence == PlVariablePrecedence::Variable
+        {
+            return Ok(Some(variable.value.clone()));
+        }
+        let whole_row = self.relation_whole_row(relation, schema, planner_context)?;
+        match (whole_row, record) {
+            (Some(_), Some((variable, _)))
+                if variable.precedence == PlVariablePrecedence::Ambiguous =>
+            {
+                Err(ambiguous_pl_variable_error(
+                    &format!("{}.*", relation.table()),
+                    None,
+                ))
+            }
+            (Some(whole_row), _) => Ok(Some(whole_row)),
+            (None, record) => Ok(record.map(|(variable, _)| variable.value)),
+        }
+    }
+
+    /// The record variable of the statement's PL unit that the bare name
+    /// `relation` names: the variable, whose value is the bind of the
+    /// record's composite type, and the record's fields. `None` for a
+    /// qualified name and for a name no record variable answers to.
+    fn pl_record(&self, relation: &TableReference) -> Result<Option<(PlVariable, Fields)>> {
+        let TableReference::Bare { table } = relation else {
+            return Ok(None);
+        };
+        // The name is already normalized: it is passed on as written.
+        let name = Ident::with_quote('"', table.as_ref());
+        let Some(variable) = self
+            .context_provider
+            .pl_variable(std::slice::from_ref(&name))?
+        else {
+            return Ok(None);
+        };
+        let members = match &variable.value {
+            Expr::Placeholder(Placeholder {
+                field: Some(field), ..
+            }) => match field.data_type() {
+                DataType::Struct(members) => members.clone(),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some((variable, members)))
+    }
+
+    /// The fields of the record variable `relation` names, each with its
+    /// name and the value a statement reads it as, in the record's order:
+    /// what `rec.*` expands to where it expands in place (a select list, a
+    /// VALUES row, a ROW constructor). Each field is the variable `rec.f`
+    /// names, so a field the unit declares is its own bind. `None` when no
+    /// record variable has the name.
+    pub(crate) fn pl_record_columns(
+        &self,
+        relation: &TableReference,
+    ) -> Result<Option<Vec<(String, Expr)>>> {
+        let Some((_, members)) = self.pl_record(relation)? else {
+            return Ok(None);
+        };
+        let record = Ident::with_quote('"', relation.table());
+        members
+            .iter()
+            .map(|member| {
+                let path = [record.clone(), Ident::with_quote('"', member.name())];
+                let field = self.context_provider.pl_variable(&path)?.ok_or_else(|| {
+                    plan_datafusion_err!(
+                        "record variable \"{}\" does not read its field \"{}\"",
+                        relation.table(),
+                        member.name()
+                    )
+                })?;
+                Ok((member.name().clone(), field.value))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    /// The columns the select-list wildcard `name.*` (written with
+    /// `options`, or as `(name.*)` with none) expands to when a record
+    /// variable of the statement's PL unit answers to `name`: each field of
+    /// the record under its name, in the record's order, as `(name).*`
+    /// expands, as PostgreSQL expands `SELECT r.* INTO s` and
+    /// `INSERT INTO t SELECT r.*` (FACTS F-15 records P3). A FROM item of
+    /// this query level (`schema`) of the name ranks against the record by
+    /// the unit's precedence. `None` when no record has the name, when that
+    /// FROM item outranks it, and for a wildcard with options, which select
+    /// among a relation's columns.
+    pub(crate) fn pl_record_wildcard_columns(
+        &self,
+        name: &ObjectName,
+        options: Option<&WildcardAdditionalOptions>,
+        schema: &DFSchema,
+    ) -> Result<Option<Vec<Expr>>> {
+        if options.is_some_and(|options| {
+            options.opt_except.is_some()
+                || options.opt_replace.is_some()
+                || options.opt_ilike.is_some()
+                || options.opt_rename.is_some()
+        }) {
+            return Ok(None);
+        }
+        let relation = self.object_name_to_table_reference(name.clone())?;
+        let Some((variable, _)) = self.pl_record(&relation)? else {
+            return Ok(None);
+        };
+        if !schema.fields_indices_with_qualified(&relation).is_empty() {
+            match variable.precedence {
+                PlVariablePrecedence::Column => return Ok(None),
+                PlVariablePrecedence::Ambiguous => {
+                    return Err(ambiguous_pl_variable_error(
+                        &format!("{}.*", relation.table()),
+                        None,
                     ));
                 }
+                PlVariablePrecedence::Variable => {}
             }
-
-            // Postgres whole-row reference: a bare identifier that names a
-            // relation in scope (rather than a column) resolves to a record of
-            // that relation's columns, e.g. `row_to_json(t)` over a subquery
-            // aliased `t`. A relation of an enclosing query is in scope the
-            // same way, from the innermost outwards.
-            let relation = TableReference::bare(normalize_ident.clone());
-            if let Some(record) =
-                self.try_plan_whole_row_reference(&relation, schema, planner_context)?
-            {
-                return Ok(record);
-            }
-
-            // A name no column or relation in scope answers to keeps where it
-            // is written whether or not spans are collected: when nothing
-            // resolves it later (a USING column, an output alias), binding
-            // refuses it there (PostgreSQL's `errorMissingColumn`). A name
-            // that resolves above records no place unless spans are
-            // collected, so only a name unresolved in its own scope pays for
-            // its span.
-            let mut column = Column::new_unqualified(normalize_ident);
-            if let Some(span) = crate::utils::convert_parser_span(id_span) {
-                column.spans_mut().add_span(span);
-            }
-            Ok(Expr::Column(column))
         }
+        Ok(self.pl_record_columns(&relation)?.map(|columns| {
+            columns
+                .into_iter()
+                .map(|(field, value)| value.alias(field))
+                .collect()
+        }))
+    }
+
+    /// The record variable a two-part name's qualifier names when the record
+    /// has no field of the second part's name: the record's name, the
+    /// field's, and how the unit reads the name. `None` for any other name.
+    fn pl_record_without_field(
+        &self,
+        ids: &[Ident],
+    ) -> Result<Option<(String, String, PlVariablePrecedence)>> {
+        let [record, field] = ids else {
+            return Ok(None);
+        };
+        let Some(variable) = self
+            .context_provider
+            .pl_variable(std::slice::from_ref(record))?
+        else {
+            return Ok(None);
+        };
+        let Expr::Placeholder(Placeholder {
+            field: Some(declared),
+            ..
+        }) = &variable.value
+        else {
+            return Ok(None);
+        };
+        let DataType::Struct(members) = declared.data_type() else {
+            return Ok(None);
+        };
+        let field = self.ident_normalizer.normalize(field.clone());
+        if members.iter().any(|member| *member.name() == field) {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.ident_normalizer.normalize(record.clone()),
+            field,
+            variable.precedence,
+        )))
     }
 
     /// Expand a bare relation name used in value position into a record of all
@@ -162,7 +398,7 @@ impl SqlToRel<'_> {
     /// A function relation that returns a scalar is read whole as that
     /// scalar, the value of its one column, as PostgreSQL reads `x` over
     /// `f() AS x`.
-    pub(super) fn try_plan_whole_row_reference(
+    fn relation_whole_row(
         &self,
         relation: &TableReference,
         schema: &DFSchema,
@@ -222,18 +458,40 @@ impl SqlToRel<'_> {
     /// a VALUES row or a ROW constructor: each column of the FROM item
     /// `relation` names in this query's `schema` or, failing one, in an
     /// enclosing query's, innermost first, whose columns are outer
-    /// references. `None` when no FROM item in scope has the name.
+    /// references; or each field of the record variable of the statement's
+    /// PL unit of that name ([`Self::pl_record_columns`]), which ranks
+    /// against the FROM item by the unit's precedence (FACTS F-15 records
+    /// P3). `None` when neither answers.
     pub(crate) fn relation_columns(
         &self,
         relation: &TableReference,
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<Option<Vec<Expr>>> {
+        let record = self.pl_record(relation)?;
+        let record_columns = |columns: Option<Vec<(String, Expr)>>| -> Option<Vec<Expr>> {
+            columns.map(|columns| columns.into_iter().map(|(_, column)| column).collect())
+        };
+        if record
+            .as_ref()
+            .is_some_and(|(variable, _)| variable.precedence == PlVariablePrecedence::Variable)
+        {
+            return self.pl_record_columns(relation).map(record_columns);
+        }
         let Some((_, outer, (_, members))) =
             Self::relation_in_scope(relation, schema, planner_context)?
         else {
-            return Ok(None);
+            return self.pl_record_columns(relation).map(record_columns);
         };
+        if record
+            .as_ref()
+            .is_some_and(|(variable, _)| variable.precedence == PlVariablePrecedence::Ambiguous)
+        {
+            return Err(ambiguous_pl_variable_error(
+                &format!("{}.*", relation.table()),
+                None,
+            ));
+        }
         Ok(Some(
             members
                 .into_iter()
@@ -489,130 +747,167 @@ impl SqlToRel<'_> {
                 })?;
             Ok(Expr::ScalarVariable(field, var_names))
         } else {
-            let provider_column_name = ids.last().and_then(|identifier| {
-                self.context_provider
-                    .resolve_unquoted_column_name(identifier, schema)
-            });
-            let mut ids = ids
-                .iter()
-                .cloned()
-                .map(|id| self.ident_normalizer.normalize(id))
-                .collect::<Vec<_>>();
-
-            let needs_provider_name =
-                search_dfschema(&ids, schema, planner_context).is_none();
-            if needs_provider_name
-                && let Some(last) = ids.last_mut()
-                && let Some(provider_name) = provider_column_name
+            // A qualified name in a statement of a PL unit can name a
+            // variable of a labeled block, a parameter qualified by the
+            // routine's name or a field of a record variable, read against
+            // the columns in scope by the unit's precedence.
+            let variable = self.context_provider.pl_variable(ids)?;
+            if let Some(variable) = variable
+                .as_ref()
+                .filter(|variable| variable.precedence == PlVariablePrecedence::Variable)
             {
-                *last = provider_name;
+                return Ok(variable.value.clone());
             }
-            let search_result = search_dfschema(&ids, schema, planner_context);
-            match search_result {
-                // Found matching field with spare identifier(s) for nested field(s) in structure
-                Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
-                    // A name written `relation.column` is that relation's
-                    // column when an enclosing query ranges over a relation of
-                    // that name, even though this query has a column of the
-                    // same name as the relation: a relation ranks above a
-                    // column's field.
-                    if ids.len() - nested_names.len() == 1
-                        && let Some(reference) =
-                            outer_relation_reference(&ids, planner_context)
-                    {
-                        return Ok(reference);
-                    }
-                    // Found matching field with spare identifier(s) for nested field(s) in structure
-                    // A planner that recognizes the value but not the field
-                    // names the missing field; only a planner that declines
-                    // the value at all leaves the path open to the next one.
-                    for planner in self.context_provider.get_expr_planners() {
-                        match planner.plan_compound_identifier(
-                            field,
-                            qualifier,
-                            nested_names,
-                        )? {
-                            PlannerResult::Planned(expr) => {
-                                return Ok(expr);
-                            }
-                            PlannerResult::Original(_args) => {}
-                        }
-                    }
-                    plan_err!("could not parse compound identifier from {ids:?}")
+            // PL/pgSQL reads `rec.f` as the record's field before it looks
+            // for a column unless the unit reads columns first, and refuses a
+            // field the record does not have even where a column of a FROM
+            // item named like the record answers (FACTS F-15 records P2b,
+            // P6, P6b). A unit that reads columns first falls back to the
+            // record and refuses the name as no column (records R13, R13b).
+            if variable.is_none()
+                && let Some((record, field, precedence)) = self.pl_record_without_field(ids)?
+                && precedence != PlVariablePrecedence::Column
+            {
+                return Err(missing_record_field_error(&record, &field, ids_span));
+            }
+            let (resolved, ids) =
+                self.compound_identifier_in_scope(ids, ids_span, schema, planner_context)?;
+            match (resolved, variable) {
+                (Some(_), Some(variable))
+                    if variable.precedence == PlVariablePrecedence::Ambiguous =>
+                {
+                    Err(ambiguous_pl_variable_error(&ids.join("."), ids_span))
                 }
-                // Found matching field with no spare identifier(s)
-                Some((field, qualifier, _nested_names)) => {
-                    let mut column = Column::from((qualifier, field));
-                    if self.options.collect_spans
-                        && let Some(span) = ids_span
-                    {
+                (Some(resolved), _) => Ok(resolved),
+                (None, Some(variable)) => Ok(variable.value),
+                (None, None) => {
+                    // No match found in any outer schema, return as a regular column
+                    let (relation, column_name) = form_identifier(&ids)?;
+                    if let Some(relation) = &relation {
+                        self.check_from_entry_reference(
+                            relation,
+                            Some(column_name.as_str()),
+                            reference_span,
+                            schema,
+                            planner_context,
+                        )?;
+                    }
+                    // The column keeps where it is written whether or
+                    // not spans are collected: when no FROM item answers
+                    // to its qualifier, binding refuses it there
+                    // (PostgreSQL's `errorMissingRTE`).
+                    let mut column = Column::new(relation, column_name.clone());
+                    if let Some(span) = ids_span {
                         column.spans_mut().add_span(span);
                     }
                     Ok(Expr::Column(column))
                 }
-                None => {
-                    // Return default where use all identifiers to not have a nested field
-                    // this len check is because at 5 identifiers will have to have a nested field
-                    if ids.len() == 5 {
-                        not_impl_err!("compound identifier: {ids:?}")
-                    } else {
-                        // Check the outer query schema stack (supports multi-level correlation)
-                        // Search from innermost to outermost ancestor
-                        for outer in
-                            planner_context.outer_query_schema_stack().iter().rev()
-                        {
-                            let search_result =
-                                search_dfschema(&ids, outer, planner_context);
-                            match search_result {
-                                // Found matching field with spare identifier(s) for nested field(s) in structure
-                                Some((field, qualifier, nested_names))
-                                    if !nested_names.is_empty() =>
-                                {
-                                    // Nested outer-reference fields are rejected by the current expression carrier.
-                                    return not_impl_err!(
-                                        "Nested identifiers are not yet supported for OuterReferenceColumn {}",
-                                        Column::from((qualifier, field))
-                                            .quoted_flat_name()
-                                    );
-                                }
-                                // Found matching field with no spare identifier(s)
-                                Some((field, qualifier, _nested_names)) => {
-                                    // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
-                                    return Ok(Expr::OuterReferenceColumn(
-                                        Arc::clone(field),
-                                        Column::from((qualifier, field)),
-                                    ));
-                                }
-                                // Found no matching field in this level, continue to next ancestor
-                                None => continue,
-                            }
-                        }
-                        // No match found in any outer schema, return as a regular column
-                        let s = &ids[0..ids.len()];
-                        // Safe unwrap as s can never be empty or exceed the bounds
-                        let (relation, column_name) = form_identifier(s).unwrap();
-                        if let Some(relation) = &relation {
-                            self.check_from_entry_reference(
-                                relation,
-                                Some(column_name.as_str()),
-                                reference_span,
-                                schema,
-                                planner_context,
-                            )?;
-                        }
-                        // The column keeps where it is written whether or
-                        // not spans are collected: when no FROM item answers
-                        // to its qualifier, binding refuses it there
-                        // (PostgreSQL's `errorMissingRTE`).
-                        let mut column = Column::new(relation, column_name);
-                        if let Some(span) = ids_span {
-                            column.spans_mut().add_span(span);
-                        }
-                        Ok(Expr::Column(column))
-                    }
-                }
             }
         }
+    }
+
+    /// The column, field of a column or outer reference the qualified name
+    /// `ids` denotes in the query levels in scope, from the innermost
+    /// outward, and the name's normalized parts. `None` when no query level
+    /// answers to it.
+    fn compound_identifier_in_scope(
+        &self,
+        ids: &[Ident],
+        ids_span: Option<Span>,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<(Option<Expr>, Vec<String>)> {
+        let provider_column_name = ids.last().and_then(|identifier| {
+            self.context_provider
+                .resolve_unquoted_column_name(identifier, schema)
+        });
+        let mut ids = ids
+            .iter()
+            .cloned()
+            .map(|id| self.ident_normalizer.normalize(id))
+            .collect::<Vec<_>>();
+
+        let needs_provider_name = search_dfschema(&ids, schema, planner_context).is_none();
+        if needs_provider_name
+            && let Some(last) = ids.last_mut()
+            && let Some(provider_name) = provider_column_name
+        {
+            *last = provider_name;
+        }
+        let search_result = search_dfschema(&ids, schema, planner_context);
+        let resolved = match search_result {
+            // Found matching field with spare identifier(s) for nested field(s) in structure
+            Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
+                // A name written `relation.column` is that relation's
+                // column when an enclosing query ranges over a relation of
+                // that name, even though this query has a column of the
+                // same name as the relation: a relation ranks above a
+                // column's field.
+                if ids.len() - nested_names.len() == 1
+                    && let Some(reference) = outer_relation_reference(&ids, planner_context)
+                {
+                    return Ok((Some(reference), ids));
+                }
+                // Found matching field with spare identifier(s) for nested field(s) in structure
+                // A planner that recognizes the value but not the field
+                // names the missing field; only a planner that declines
+                // the value at all leaves the path open to the next one.
+                for planner in self.context_provider.get_expr_planners() {
+                    match planner.plan_compound_identifier(field, qualifier, nested_names)? {
+                        PlannerResult::Planned(expr) => {
+                            return Ok((Some(expr), ids));
+                        }
+                        PlannerResult::Original(_args) => {}
+                    }
+                }
+                return plan_err!("could not parse compound identifier from {ids:?}");
+            }
+            // Found matching field with no spare identifier(s)
+            Some((field, qualifier, _nested_names)) => {
+                let mut column = Column::from((qualifier, field));
+                if self.options.collect_spans
+                    && let Some(span) = ids_span
+                {
+                    column.spans_mut().add_span(span);
+                }
+                Some(Expr::Column(column))
+            }
+            // Return default where use all identifiers to not have a nested field
+            // this len check is because at 5 identifiers will have to have a nested field
+            None if ids.len() == 5 => {
+                return not_impl_err!("compound identifier: {ids:?}");
+            }
+            None => {
+                // Check the outer query schema stack (supports multi-level correlation)
+                // Search from innermost to outermost ancestor
+                let mut outer_reference = None;
+                for outer in planner_context.outer_query_schema_stack().iter().rev() {
+                    match search_dfschema(&ids, outer, planner_context) {
+                        // Found matching field with spare identifier(s) for nested field(s) in structure
+                        Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
+                            // Nested outer-reference fields are rejected by the current expression carrier.
+                            return not_impl_err!(
+                                "Nested identifiers are not yet supported for OuterReferenceColumn {}",
+                                Column::from((qualifier, field)).quoted_flat_name()
+                            );
+                        }
+                        // Found matching field with no spare identifier(s)
+                        Some((field, qualifier, _nested_names)) => {
+                            // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
+                            outer_reference = Some(Expr::OuterReferenceColumn(
+                                Arc::clone(field),
+                                Column::from((qualifier, field)),
+                            ));
+                            break;
+                        }
+                        // Found no matching field in this level, continue to next ancestor
+                        None => continue,
+                    }
+                }
+                outer_reference
+            }
+        };
+        Ok((resolved, ids))
     }
 
     pub(super) fn sql_case_identifier_to_expr(
@@ -706,6 +1001,56 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
         )),
         _ => internal_err!("Incorrect number of identifiers: {}", idents.len()),
     }
+}
+
+/// Whether a column of some query level in scope has the unqualified name
+/// `name`, even where several columns of one level have it.
+fn column_named_in_scope(
+    name: &str,
+    schema: &DFSchema,
+    planner_context: &PlannerContext,
+) -> bool {
+    schema.has_column_with_unqualified_name(name)
+        || planner_context
+            .outer_query_schema_stack()
+            .iter()
+            .any(|outer| outer.has_column_with_unqualified_name(name))
+}
+
+/// PL/pgSQL's refusal under `variable_conflict = error` of a name that both
+/// a column in scope and a variable of the unit answer to (42702), reported
+/// where the name is written.
+fn ambiguous_pl_variable_error(name: &str, span: Option<Span>) -> DataFusionError {
+    let message = format!("column reference \"{name}\" is ambiguous");
+    let diagnostic = Diagnostic::new_error(message.clone(), span);
+    DataFusionError::External(Box::new(DataFusionSqlStateError {
+        sqlstate: "42702".to_string(),
+        message,
+        detail: Some(
+            "It could refer to either a PL/pgSQL variable or a table column.".to_string(),
+        ),
+        hint: None,
+        missing_from_entry: None,
+        function_call: None,
+    }))
+    .with_diagnostic(diagnostic)
+}
+
+/// PL/pgSQL's refusal of `record.field` naming a field the record variable
+/// does not have (42703 `record "r" has no field "zz"`, FACTS F-15 records
+/// P6), reported where the name is written.
+fn missing_record_field_error(record: &str, field: &str, span: Option<Span>) -> DataFusionError {
+    let message = format!("record \"{record}\" has no field \"{field}\"");
+    let diagnostic = Diagnostic::new_error(message.clone(), span);
+    DataFusionError::External(Box::new(DataFusionSqlStateError {
+        sqlstate: "42703".to_string(),
+        message,
+        detail: None,
+        hint: None,
+        missing_from_entry: None,
+        function_call: None,
+    }))
+    .with_diagnostic(diagnostic)
 }
 
 /// The outer reference `ids` names when an enclosing query's schema holds the

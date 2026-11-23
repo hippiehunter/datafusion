@@ -23,6 +23,7 @@ use crate::planner::{
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::graph_functions::GraphFunction;
+use datafusion_expr::row_pattern::RowPatternFunction;
 use datafusion_expr::{Distinct, DistinctOn, LogicalPlan, Projection};
 
 use arrow::datatypes::{DataType, FieldRef};
@@ -569,6 +570,20 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
+        // Oracle reads a built-in it calls without parentheses (`USER`,
+        // `SYSDATE`) as the variable of that name when the PL unit whose
+        // statement this is declares one (astrm LANE_C F15 B1, B2).
+        // PostgreSQL's SQL value functions are keywords no variable shadows
+        // (astrm LANE_B/18 U1, U2).
+        if matches!(function.args, FunctionArguments::None)
+            && self.context_provider.niladic_functions_yield_to_pl_variables()
+            && let [part] = function.name.0.as_slice()
+            && let Some(name) = part.as_ident()
+            && let Some(variable) =
+                self.context_provider.pl_variable(std::slice::from_ref(name))?
+        {
+            return Ok(variable.value);
+        }
         if let Some(rewritten) = self.context_provider.rewrite_function_call(
             function,
             None,
@@ -795,6 +810,16 @@ impl SqlToRel<'_> {
                 function.udf(),
                 args,
             )));
+        }
+
+        // Inside a MATCH_RECOGNIZE clause's DEFINE and MEASURES the row
+        // pattern operations name no catalog function; the clause's planner
+        // brings each call into the form its node holds.
+        if planner_context.in_row_pattern()
+            && let Some(function) = RowPatternFunction::from_name(&name)
+        {
+            let args = self.function_args_to_expr(args, schema, planner_context)?;
+            return Ok(function.call(args));
         }
 
         // A set-returning function multiplies the row it is written in: each
@@ -1102,13 +1127,7 @@ impl SqlToRel<'_> {
                     args
                 };
 
-                // Plan FILTER clause if present
-                let filter = filter
-                    .map(|e| {
-                        self.sql_expr_to_logical_expr(e.as_ref(), schema, planner_context)
-                    })
-                    .transpose()?
-                    .map(Box::new);
+                let filter = self.plan_filter_clause(filter, schema, planner_context)?;
 
                 let planned = self.plan_window_call(
                     RawWindowExpr {
@@ -1216,12 +1235,7 @@ impl SqlToRel<'_> {
                     )?
                 };
 
-                let filter: Option<Box<Expr>> = filter
-                    .map(|e| {
-                        self.sql_expr_to_logical_expr(e.as_ref(), schema, planner_context)
-                    })
-                    .transpose()?
-                    .map(Box::new);
+                let filter = self.plan_filter_clause(filter, schema, planner_context)?;
 
                 // Special handling for JSON_OBJECTAGG: convert named args (key: value) to positional args
                 let (args, arg_names) =
@@ -1518,12 +1532,16 @@ impl SqlToRel<'_> {
                 // relation of this query or of an enclosing one. This is what
                 // lets calls such as `row_to_json(t.*)` preserve the
                 // relation's field names. A bare `*` remains the special
-                // aggregate wildcard used by count(*).
-                if let Some(record) = self.try_plan_whole_row_reference(
-                    &qualifier,
-                    schema,
-                    planner_context,
-                )? {
+                // aggregate wildcard used by count(*). Inside MATCH_RECOGNIZE
+                // `v.*` names the rows of a pattern variable, as `COUNT(v.*)`
+                // counts them, and stays a qualified wildcard.
+                if !planner_context.in_row_pattern()
+                    && let Some(record) = self.try_plan_whole_row_reference(
+                        &qualifier,
+                        schema,
+                        planner_context,
+                    )?
+                {
                     return Ok((record, None));
                 }
                 // Sanity check on qualifier with schema
@@ -1821,6 +1839,23 @@ impl SqlToRel<'_> {
             WindowFrame::new((!order_by.is_empty()).then_some(false))
         };
         Ok((partition_by, order_by, window_frame))
+    }
+
+    /// An aggregate's or a window call's `FILTER (WHERE ...)` clause, a
+    /// position that requires a boolean.
+    pub(super) fn plan_filter_clause(
+        &self,
+        filter: Option<&SQLBox<SQLExpr>>,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Option<Box<Expr>>> {
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        let filter =
+            self.sql_expr_to_logical_expr(filter.as_ref(), schema, planner_context)?;
+        let filter = self.plan_condition_expr(filter, "FILTER", schema)?;
+        Ok(Some(Box::new(filter)))
     }
 
     /// A window call, as the first expression planner that plans it does, or

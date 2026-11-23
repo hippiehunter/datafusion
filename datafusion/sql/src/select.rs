@@ -20,14 +20,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::definition_plan::{EmptyGrouping, WindowClause, WindowDefinition};
+use crate::expr::PositionClause;
 use crate::expr::grouping_set::is_empty_grouping_element;
 use crate::outer_aggregates::hoist_outer_level_aggregates;
 use crate::planner::{PlannerContext, SqlToRel, WindowClauseEntry};
 use crate::query::{to_order_by_exprs_with_select, without_repeated_sort_keys};
 use crate::utils::{
-    check_columns_satisfy_exprs, extract_aliases, literal_position, rebase_expr,
-    resolve_aliases_to_exprs, resolve_columns, resolve_positions_to_exprs,
-    rewrite_recursive_unnests_bottom_up,
+    check_columns_satisfy_exprs, extract_aliases, rebase_expr, resolve_aliases_to_exprs,
+    resolve_columns, rewrite_recursive_unnests_bottom_up,
 };
 
 use arrow::datatypes::DataType;
@@ -64,11 +64,15 @@ use sqlparser::ast::{
     AstBox as SQLBox, AttachedToken, Distinct, Expr as SQLExpr, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, GroupBySetQuantifier, Ident, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, OrderBy, OrderByExpr,
-    OrderByOptions, Query as SQLQuery, SelectFlavor, SelectItemQualifiedWildcardKind,
+    OrderByKind, OrderByOptions, Query as SQLQuery, SelectFlavor, SelectItemQualifiedWildcardKind,
     SetExpr, TableAlias, TableFactor, Value, ValueWithSpan, WildcardAdditionalOptions,
     WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
+
+pub(crate) mod connect_by;
+mod outer_join_marker;
+mod row_counter;
 
 /// A select list prepared for planning: the entries it plans and, for each,
 /// the select item it is written as. A row wildcard `(expr).*` plans one
@@ -207,18 +211,16 @@ fn group_output_position(expr: &Expr) -> Option<usize> {
     alias.name.strip_prefix(GROUP_OUTPUT_PREFIX)?.parse().ok()
 }
 
-/// A grouping element that names an output column, by position or by a name
-/// in `named_outputs` (the aliases no input column hides, each with its
-/// select-list position), as that column's expression standing for it.
+/// A grouping element that names an output column by a name in
+/// `named_outputs` (the aliases no input column hides, each with its
+/// select-list position), as that column's expression standing for it. An
+/// element naming one by position already stands for it
+/// ([`SqlToRel::plan_group_by_item`]).
 fn output_column_element(
     element: Expr,
     named_outputs: &[(String, usize)],
     select_exprs: &[Expr],
 ) -> Result<Expr> {
-    if let Some(position) = literal_position(&element) {
-        let expr = resolve_positions_to_exprs(element, select_exprs)?;
-        return Ok(group_output(expr, (position - 1) as usize));
-    }
     if let Expr::Column(Column {
         relation: None,
         name,
@@ -429,10 +431,27 @@ impl SqlToRel<'_> {
         let windows = self.window_clause(&select.named_window)?;
         let enclosing = planner_context.set_window_clause(windows.into());
         let enclosing_relations = planner_context.enter_select_scope();
+        // A `(+)` of an enclosing WHERE conjunct marks nothing at this level:
+        // this level's own WHERE clause collects its marks.
+        let enclosing_marks = planner_context.replace_outer_join_marks(None);
+        // The hierarchical operators of a query level bind to its own
+        // CONNECT BY, never to an enclosing level's.
+        let enclosing_hierarchy = planner_context.hierarchy.take();
         let plan = self.select_level_to_plan(select, query_order_by, planner_context);
+        planner_context.hierarchy = enclosing_hierarchy;
+        planner_context.replace_outer_join_marks(enclosing_marks);
         planner_context.leave_select_scope(enclosing_relations);
         planner_context.set_window_clause(enclosing);
         plan
+    }
+
+    /// Whether a variable of the PL unit being planned answers the bare name
+    /// `name`.
+    fn names_pl_variable(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .context_provider
+            .pl_variable(std::slice::from_ref(&Ident::new(name)))?
+            .is_some())
     }
 
     fn select_level_to_plan(
@@ -446,32 +465,84 @@ impl SqlToRel<'_> {
         if select.top.is_some() {
             return not_impl_err!("TOP");
         }
-        // A hierarchical query block has no operator here: planned without
-        // its CONNECT BY it would return the rows of an ordinary query.
-        if select.connect_by.is_some() {
-            return not_impl_err!("Oracle hierarchical query (CONNECT BY)");
-        }
-
         // A relation read as a whole row under an outer join that can
         // null-extend it is planned with its row-presence column.
         planner_context.read_null_extended_whole_rows(
             self.null_extended_whole_row_relations(select, query_order_by),
         );
 
-        // Process `from` clause
-        let plan = self.plan_from_tables_ref(&select.from, planner_context)?;
-        let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
-
-        // Process `where` clause
-        let base_plan =
-            self.plan_selection_ref(select.selection.as_deref(), plan, planner_context)?;
+        // Process the `from` and `where` clauses. Oracle's `(+)` in the
+        // WHERE clause states outer joins among the FROM items. Oracle's
+        // ROWNUM numbers the rows as they pass the WHERE clause, and every
+        // later clause reads the number. A hierarchical block connects its
+        // rows before the WHERE clause filters them, ordering siblings by its
+        // ORDER SIBLINGS BY, which orders nothing else. A PL variable named
+        // ROWNUM hides the pseudocolumn (astrm/ora/LANE_C/F15_scalar_binds
+        // B3).
+        let counter = match self.query_block_counter(select, query_order_by) {
+            Some(counter) if self.names_pl_variable(counter.name())? => None,
+            counter => counter,
+        };
+        let siblings = match query_order_by.map(|order_by| &order_by.kind) {
+            Some(OrderByKind::Siblings(keys)) => Some(keys.as_slice()),
+            _ => None,
+        };
+        let query_order_by = query_order_by.filter(|_| siblings.is_none());
+        let (base_plan, empty_from) = match (&select.connect_by, select.selection.as_deref()) {
+            (Some(connect_by), _) => {
+                let plan = self.plan_hierarchy(
+                    select,
+                    connect_by,
+                    siblings,
+                    query_order_by,
+                    counter.as_ref(),
+                    planner_context,
+                )?;
+                (plan, false)
+            }
+            (None, _) if siblings.is_some() => {
+                return Err(sqlstate_datafusion_err(
+                    "42601",
+                    "ORA-30929: ORDER SIBLINGS BY clause not allowed here",
+                ));
+            }
+            (None, Some(selection))
+                if !select.from.is_empty()
+                    && outer_join_marker::writes_outer_join_marker(selection) =>
+            {
+                let plan = self.plan_marked_outer_joins(
+                    &select.from,
+                    selection,
+                    counter.as_ref(),
+                    planner_context,
+                )?;
+                (plan, false)
+            }
+            (None, selection) => {
+                let plan = self.plan_from_tables_ref(&select.from, planner_context)?;
+                let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
+                let plan = match &counter {
+                    Some(counter) if Self::numbers_rows_of(counter, &plan) => {
+                        let mut written = Vec::new();
+                        if let Some(selection) = selection {
+                            outer_join_marker::conjuncts(selection, &mut written);
+                        }
+                        self.plan_counted_rows(plan, &written, counter, planner_context)?
+                    }
+                    _ => self.plan_selection_ref(selection, plan, planner_context)?,
+                };
+                (plan, empty_from)
+            }
+        };
 
         let projection = select.projection.as_slice();
 
         // Process the SELECT expressions
-        let select_exprs = self
-            .prepare_select_exprs_ref(&base_plan, projection, empty_from, planner_context)?
-            .exprs;
+        let prepared =
+            self.prepare_select_exprs_ref(&base_plan, projection, empty_from, planner_context)?;
+        let select_exprs =
+            self.hierarchy_select_list(planner_context, &prepared.items, prepared.exprs);
+        let select_exprs = row_counter::counter_out_of_wildcards(&base_plan, select_exprs);
         let select_exprs = select_exprs
             .into_iter()
             .map(|select_expr| match select_expr {
@@ -496,7 +567,11 @@ impl SqlToRel<'_> {
             &output_names,
             &select_exprs,
         )?;
-        let order_by_positions = output_positions(&order_by);
+        let order_by_positions = self.select_list_positions(
+            &order_by,
+            PositionClause::OrderBy,
+            select_exprs.len(),
+        )?;
 
         // Place the fields of the base plan at the front so that when there are references
         // with the same name, the fields of the base plan will be searched first.
@@ -538,7 +613,11 @@ impl SqlToRel<'_> {
                         &output_names,
                         &select_exprs,
                     )?;
-                    let positions = output_positions(&as_order_by);
+                    let positions = self.select_list_positions(
+                        &as_order_by,
+                        PositionClause::DistinctOn,
+                        select_exprs.len(),
+                    )?;
                     let sorts = self.order_by_to_sort_expr(
                         as_order_by,
                         projected_plan.schema().as_ref(),
@@ -558,18 +637,32 @@ impl SqlToRel<'_> {
         // This alias map is resolved and looked up in both having exprs and group by exprs
         let alias_map = extract_aliases(&select_exprs);
 
-        // Optionally the HAVING expression.
+        // Optionally the HAVING expression. A dialect whose HAVING reads the
+        // select list's output names (Oracle, where a name an output column
+        // and a PL variable share is the column: astrm/ora/LANE_B/22 HA1)
+        // plans it over the FROM clause's and the output's columns;
+        // PostgreSQL reads the FROM clause's columns only, so such a name is
+        // the variable (astrm/ora/LANE_C/F15_scalar_binds_pg H1).
+        let having_reads_output = self.context_provider.having_reads_output_names();
+        let having_schema = if having_reads_output {
+            &combined_schema
+        } else {
+            base_plan.schema().as_ref()
+        };
         let having_expr_opt = select
             .having
             .as_deref()
             .map::<Result<Expr>, _>(|having_expr| {
-                let having_expr = self.sql_expr_to_logical_expr(
-                    having_expr,
-                    &combined_schema,
-                    planner_context,
-                )?;
+                // Oracle reads a `(+)` in HAVING as the column it marks: the
+                // joins are stated by the WHERE clause alone.
+                let enclosing_marks =
+                    planner_context.replace_outer_join_marks(Some(Vec::new()));
                 let having_expr =
-                    self.plan_condition_expr(having_expr, &combined_schema)?;
+                    self.sql_expr_to_logical_expr(having_expr, having_schema, planner_context);
+                planner_context.replace_outer_join_marks(enclosing_marks);
+                let having_expr = having_expr?;
+                let having_expr =
+                    self.plan_condition_expr(having_expr, "HAVING", having_schema)?;
                 let having_expr = hoist_outer_level_aggregates(
                     having_expr,
                     base_plan.schema().as_ref(),
@@ -588,7 +681,11 @@ impl SqlToRel<'_> {
                 //
                 //   SELECT c1, MAX(c2) AS m FROM t GROUP BY c1 HAVING MAX(c2) > 10;
                 //
-                let having_expr = resolve_aliases_to_exprs(having_expr, &alias_map)?;
+                let having_expr = if having_reads_output {
+                    resolve_aliases_to_exprs(having_expr, &alias_map)?
+                } else {
+                    having_expr
+                };
                 normalize_col(having_expr, &projected_plan)
             })
             .transpose()?;
@@ -612,6 +709,13 @@ impl SqlToRel<'_> {
         // The select-list positions that read a grouping column of their own.
         let mut group_output_positions: Vec<usize> = Vec::new();
         let group_by_exprs = if let Some(exprs) = group_by_sql_exprs {
+            // Each select item standing for its own output column, for the
+            // GROUP BY elements that name one by position.
+            let grouping_outputs: Arc<[Expr]> = select_exprs
+                .iter()
+                .enumerate()
+                .map(|(position, expr)| group_output(expr.clone().unalias(), position))
+                .collect();
             let planned = exprs
                 .iter()
                 // `()` names no column, so it adds nothing to the fixed part of
@@ -630,10 +734,11 @@ impl SqlToRel<'_> {
                             select_exprs[position].clone().unalias(),
                             position,
                         ),
-                        None => self.sql_expr_to_logical_expr(
+                        None => self.plan_group_by_item(
                             e,
                             &combined_schema,
                             planner_context,
+                            &grouping_outputs,
                         )?,
                     };
 
@@ -659,8 +764,6 @@ impl SqlToRel<'_> {
                     )?;
                     let group_by_expr =
                         resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
-                    let group_by_expr =
-                        resolve_positions_to_exprs(group_by_expr, &select_exprs)?;
                     let group_by_expr = normalize_col(group_by_expr, &projected_plan)?;
                     if group_by_expr
                         .exists(|expr| Ok(matches!(expr, Expr::WindowFunction(_))))?
@@ -1668,48 +1771,8 @@ impl SqlToRel<'_> {
     ) -> Result<LogicalPlan> {
         match selection {
             Some(predicate_expr) => {
-                let fallback_schemas = plan.fallback_normalize_schemas();
-                let outer_query_schema = planner_context.outer_query_schema().cloned();
-                let outer_query_schema_vec = outer_query_schema
-                    .as_ref()
-                    .map(|schema| vec![schema])
-                    .unwrap_or_else(Vec::new);
-
                 let filter_expr =
-                    self.sql_to_expr_ref(predicate_expr, plan.schema(), planner_context)?;
-                let filter_expr = hoist_outer_level_aggregates(
-                    filter_expr,
-                    plan.schema().as_ref(),
-                    planner_context,
-                )?;
-
-                // An aggregate of this query level — written here, or handed
-                // up by a subquery of this clause because its arguments are
-                // this level's columns — has no aggregation to run in.
-                let level = planner_context.outer_query_schema_stack().len();
-                let aggregate_exprs =
-                    find_aggregate_exprs(std::slice::from_ref(&filter_expr));
-                if !aggregate_exprs.is_empty()
-                    || !planner_context
-                        .take_outer_level_aggregates(level)
-                        .is_empty()
-                {
-                    return Err(sqlstate_datafusion_err(
-                        "42803",
-                        "aggregate functions are not allowed in WHERE",
-                    ));
-                }
-
-                let mut using_columns = HashSet::new();
-                expr_to_columns(&filter_expr, &mut using_columns)?;
-                let filter_expr = normalize_col_with_schemas_and_ambiguity_check(
-                    filter_expr,
-                    &[&[plan.schema()], &fallback_schemas, &outer_query_schema_vec],
-                    &[using_columns.into()],
-                )?;
-
-                let filter_expr = self.plan_condition_expr(filter_expr, plan.schema())?;
-
+                    self.plan_where_condition(predicate_expr, &plan, planner_context)?;
                 Ok(LogicalPlan::Filter(Filter::try_new(
                     filter_expr,
                     Arc::new(plan),
@@ -1717,6 +1780,56 @@ impl SqlToRel<'_> {
             }
             None => Ok(plan),
         }
+    }
+
+    /// A condition of the WHERE clause of a query level whose FROM clause
+    /// is `plan`, planned over `plan`'s rows.
+    fn plan_where_condition(
+        &self,
+        predicate_expr: &SQLExpr,
+        plan: &LogicalPlan,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let fallback_schemas = plan.fallback_normalize_schemas();
+        let outer_query_schema = planner_context.outer_query_schema().cloned();
+        let outer_query_schema_vec = outer_query_schema
+            .as_ref()
+            .map(|schema| vec![schema])
+            .unwrap_or_else(Vec::new);
+
+        let filter_expr =
+            self.sql_to_expr_ref(predicate_expr, plan.schema(), planner_context)?;
+        let filter_expr = hoist_outer_level_aggregates(
+            filter_expr,
+            plan.schema().as_ref(),
+            planner_context,
+        )?;
+
+        // An aggregate of this query level — written here, or handed
+        // up by a subquery of this clause because its arguments are
+        // this level's columns — has no aggregation to run in.
+        let level = planner_context.outer_query_schema_stack().len();
+        let aggregate_exprs = find_aggregate_exprs(std::slice::from_ref(&filter_expr));
+        if !aggregate_exprs.is_empty()
+            || !planner_context
+                .take_outer_level_aggregates(level)
+                .is_empty()
+        {
+            return Err(sqlstate_datafusion_err(
+                "42803",
+                "aggregate functions are not allowed in WHERE",
+            ));
+        }
+
+        let mut using_columns = HashSet::new();
+        expr_to_columns(&filter_expr, &mut using_columns)?;
+        let filter_expr = normalize_col_with_schemas_and_ambiguity_check(
+            filter_expr,
+            &[&[plan.schema()], &fallback_schemas, &outer_query_schema_vec],
+            &[using_columns.into()],
+        )?;
+
+        self.plan_condition_expr(filter_expr, "WHERE", plan.schema())
     }
 
     pub(crate) fn plan_from_tables_ref(
@@ -1783,6 +1896,37 @@ impl SqlToRel<'_> {
                     Err(err) => error_builder.add_error(err),
                 }
                 continue;
+            }
+            // `rec.*` and `(rec.*)` of a record variable of the statement's
+            // PL unit expand in place to the record's fields, as `(rec).*`
+            // does, where the FROM item the wildcard's qualifier check reads
+            // does not outrank the record.
+            let record_wildcard = match expr {
+                SelectItem::QualifiedWildcard(
+                    SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) => Some((name, Some(options))),
+                SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. } => {
+                    parenthesized_relation_wildcard(item).map(|name| (name, None))
+                }
+                SelectItem::QualifiedWildcard(..) | SelectItem::Wildcard(_) => None,
+            };
+            if let Some((name, options)) = record_wildcard {
+                match self.pl_record_wildcard_columns(name, options, plan.schema()) {
+                    Ok(Some(columns)) => {
+                        items.extend(columns.iter().map(|_| expr));
+                        let width = columns.len();
+                        prepared_select_exprs.extend(columns.into_iter().map(|member| {
+                            SelectExpr::Expression(row_wildcard_member(member, width))
+                        }));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        error_builder.add_error(err);
+                        continue;
+                    }
+                }
             }
             match self.sql_select_to_rex_ref(expr, plan, empty_from, planner_context) {
                 Ok(prepared) => {
@@ -2314,6 +2458,60 @@ impl SqlToRel<'_> {
             .iter()
             .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
             .collect::<Result<Vec<Expr>>>()?;
+
+        // A client may read a select item of a grouped query that is neither
+        // grouped nor aggregated through an aggregate an expression planner
+        // supplies (`ExprPlanner::plan_ungrouped_select_item`), decided on the
+        // item as bound; the aggregation is then planned again with each such
+        // item read through its aggregate.
+        if !group_by_exprs.is_empty() {
+            let mut items = select_exprs.to_vec();
+            let mut aggregates = aggr_exprs.to_vec();
+            let mut read_through = false;
+            for (item, rebased) in items.iter_mut().zip(&select_exprs_post_aggr) {
+                let written = std::slice::from_ref(&*item);
+                if check_columns_satisfy_exprs(
+                    &column_exprs_post_aggr,
+                    std::slice::from_ref(rebased),
+                )
+                .is_ok()
+                    || !find_aggregate_exprs(written).is_empty()
+                    || !find_window_exprs(written).is_empty()
+                {
+                    continue;
+                }
+                let mut bound = item.clone().unalias();
+                for planner in self.context_provider.get_expr_planners() {
+                    match planner.plan_ungrouped_select_item(bound, input.schema())? {
+                        crate::planner::PlannerResult::Planned(aggregate) => {
+                            let (qualifier, name) = item.qualified_name();
+                            if !aggregates.contains(&aggregate) {
+                                aggregates.push(aggregate.clone());
+                            }
+                            *item = aggregate.alias_qualified(qualifier, name);
+                            read_through = true;
+                            break;
+                        }
+                        crate::planner::PlannerResult::Original(original) => {
+                            bound = original;
+                        }
+                    }
+                }
+            }
+            if read_through {
+                return self.aggregate(
+                    input,
+                    &items,
+                    having_expr_opt,
+                    qualify_expr_opt,
+                    order_by_exprs,
+                    distinct_on_exprs,
+                    window_clause_exprs,
+                    group_by_exprs,
+                    &aggregates,
+                );
+            }
+        }
 
         // finally, we have some validation that the re-written projection can be resolved
         // from the aggregate output columns
@@ -2868,22 +3066,6 @@ fn without_naming_aliases(expr: Expr) -> Expr {
         }
         other => other,
     }
-}
-
-/// The output column each ORDER BY or DISTINCT ON item names by position,
-/// as [`SqlToRel::output_column_positions`] leaves a bare output name and as
-/// a written number is: 0-based, `None` for an item that is an expression.
-fn output_positions(items: &[OrderByExpr]) -> Vec<Option<usize>> {
-    items
-        .iter()
-        .map(|item| match &item.expr {
-            SQLExpr::Value(ValueWithSpan {
-                value: Value::Number(number, _),
-                ..
-            }) => number.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Bind an ORDER BY expression copied from a select-list SRF to the ordinary

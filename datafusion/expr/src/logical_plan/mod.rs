@@ -16,18 +16,23 @@
 // under the License.
 
 pub mod builder;
+pub mod connect_by;
+pub mod data_modifying_with;
 mod ddl;
 pub mod display;
 pub mod dml;
 mod extension;
 pub(crate) mod invariants;
 mod merge;
+pub mod multitable_insert;
 pub use invariants::{InvariantLevel, assert_expected_schema, check_subquery_expr};
 mod plan;
 pub(crate) use plan::unnested_list_metadata;
+pub mod row_counter;
 mod set_operation;
 pub use set_operation::{SetOperation, SetOperationKind};
 pub mod tree_node;
+pub mod xml_table;
 
 pub use builder::{
     LogicalPlanBuilder, LogicalPlanBuilderOptions, LogicalTableSource, UNNAMED_TABLE,
@@ -53,16 +58,15 @@ pub use merge::{
     MergeUpdateExpr,
 };
 pub use plan::{
-    AfterMatchSkipOption, Aggregate, Analyze, ColumnUnnestList, DescribeTable, Distinct,
-    DistinctOn, EdgeDirection, EdgePattern, EmptyMatchesMode, EmptyRelation, Explain,
-    ExplainOption, Extension, FetchType, Filter, GraphColumn, GraphPattern,
-    GraphPatternElement, GraphPatternExpr, GraphTable, Join, JoinConstraint, JoinType,
-    JsonTable, JsonTableColumnDef, JsonTableErrorHandling, JsonTableQuotes,
-    LabelExpression, Limit, SQL_JSON_RETURNING_METADATA_PREFIX,
-    LogicalPlan, MatchRecognize, MeasureExpr, NodePattern, Partitioning, PathFinding,
-    PathMode, Pattern, PatternSymbol, PlanType, Projection, RecursiveQuery, Repartition,
-    RepetitionQuantifier, RowLimiting, RowsPerMatchOption, SkipType, Sort,
-    StringifiedPlan, Subquery, SubqueryAlias, SubsetDef, SymbolDef, TableScan,
+    Aggregate, Analyze, ColumnUnnestList, DescribeTable, Distinct, DistinctOn,
+    EdgeDirection, EdgePattern, EmptyRelation, Explain, ExplainOption, Extension,
+    FetchType, Filter, GraphColumn, GraphPattern, GraphPatternElement, GraphPatternExpr,
+    GraphTable, Join, JoinConstraint, JoinType, JsonTable, JsonTableColumnDef,
+    JsonTableErrorHandling, JsonTableQuotes, LabelExpression, Limit,
+    SQL_JSON_RETURNING_METADATA_PREFIX, LogicalPlan, NodePattern, Partitioning,
+    PathFinding, PathMode, PlanType, Projection, RecursiveQuery, Repartition,
+    RepetitionQuantifier, RowLimiting, SkipType, Sort, StringifiedPlan, Subquery,
+    SubqueryAlias, TableScan,
     TableScanRowLock, TableScanRowLockMode, TableScanRowLockWaitPolicy,
     ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,
     values_rows_are_payload,

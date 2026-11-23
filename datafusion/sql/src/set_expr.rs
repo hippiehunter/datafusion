@@ -104,6 +104,10 @@ impl SqlToRel<'_> {
                     planner_context,
                 )
             }
+            // A MERGE under a WITH list, the statement's own write.
+            SetExpr::Merge(stmt) => {
+                self.sql_statement_to_plan_with_context_ref(stmt.as_ref(), planner_context)
+            }
             // PostgreSQL's grammar reads `TABLE relation_expr` as
             // `SELECT * FROM relation_expr`, keeping the name's quoting and
             // its ONLY marker.
@@ -153,7 +157,9 @@ impl SqlToRel<'_> {
             SetExpr::RecordValues(_) => plan_err!(
                 "PL/SQL record DML outside a PL/SQL unit: INSERT ... VALUES record reached SQL planning unlowered"
             ),
-            _ => not_impl_err!("Query {set_expr} not implemented yet"),
+            SetExpr::OracleModel { select, model } => {
+                self.oracle_model_to_plan(select, model, planner_context)
+            }
         }
     }
 

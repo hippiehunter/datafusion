@@ -847,7 +847,7 @@ fn advanced_10_oracle_fetch_first_percent_is_one_windowed_pass() {
         assert_eq!(text.matches("TableScan").count(), 1, "{text}");
         assert_eq!(text.matches("WindowAggr").count(), 1, "{text}");
         assert!(text.contains("Filter:"), "{text}");
-        assert_eq!(text.contains("__fetch_percent_rank"), ranked, "{text}");
+        assert_eq!(text.contains("__row_limit_rank"), ranked, "{text}");
         assert!(!text.contains("Subquery") && !text.contains("Limit:"), "{text}");
     }
 }

@@ -21,9 +21,11 @@ use std::sync::Arc;
 
 use crate::cte::under_with_list;
 use crate::locking::plan_locking_level;
-use crate::planner::{PlannerContext, SqlToRel};
+use crate::planner::{PlannerContext, RowLimitingBound, RowLimitingTies, SqlToRel};
 
+use crate::expr::PositionClause;
 use crate::stack::StackGuard;
+use datafusion_common::error::sqlstate_datafusion_err_with_detail;
 use datafusion_common::{
     Constraints, DFSchema, Result, ScalarValue, not_impl_err, plan_err,
     sqlstate_datafusion_err,
@@ -75,6 +77,15 @@ struct LimitInfo<'a> {
     implicit_single_row: bool,
 }
 
+/// What an analytic row limit keeps after its offset, as a value computed
+/// once per execution.
+enum AnalyticBound {
+    /// `FETCH FIRST p PERCENT`: the percentage `p` of every row.
+    Percent(Expr),
+    /// `FETCH FIRST c ROWS WITH TIES` read as Oracle reads it: the count `c`.
+    Rows(Expr),
+}
+
 /// The sort expressions of the Sort that orders `plan`'s rows, with how many
 /// projections lie above it (a sort key the select list does not output is
 /// projected away above the sort). `None` when no Sort orders them.
@@ -101,6 +112,9 @@ impl SqlToRel<'_> {
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
         let planner_context = &mut query_plan_context;
+        // A `(+)` of an enclosing WHERE conjunct marks nothing in a query
+        // nested in it.
+        planner_context.replace_outer_join_marks(None);
 
         // Combine FETCH clause with LIMIT/OFFSET handling
         let limit_info = self.combine_limit_and_fetch(
@@ -142,6 +156,7 @@ impl SqlToRel<'_> {
                     self.set_expr_to_plan_ref(other, planner_context)
                 }?;
                 let oby_exprs = to_order_by_exprs(query.order_by.as_ref())?;
+                self.check_set_operation_order_by(&oby_exprs, plan.schema().fields().len())?;
                 let order_by_rex = self.order_by_to_sort_expr(
                     oby_exprs,
                     plan.schema(),
@@ -164,6 +179,39 @@ impl SqlToRel<'_> {
         // query through the context this query was planned from.
         outer_planner_context.adopt_outer_level_aggregates(&mut query_plan_context);
         Ok(under_with_list(query.with.as_deref(), with_items, plan?))
+    }
+
+    /// Refuse an ORDER BY item of a set operation that is neither a
+    /// select-list position nor a name: the operation's rows have only its
+    /// output columns, so an expression over them is Oracle's ORA-01785
+    /// (astrm/ora/LANE_B/01 R34-R36) and PostgreSQL's 0A000
+    /// (FACTS_BATCH2_PG F-05 6).
+    fn check_set_operation_order_by(&self, items: &[OrderByExpr], width: usize) -> Result<()> {
+        let positions = self.select_list_positions(items, PositionClause::OrderBy, width)?;
+        for (item, position) in items.iter().zip(positions) {
+            let mut expr = &item.expr;
+            while let SQLExpr::Nested(inner) = expr {
+                expr = inner;
+            }
+            if position.is_some()
+                || matches!(expr, SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_))
+            {
+                continue;
+            }
+            return Err(if self.context_provider.oracle_select_list_positions() {
+                sqlstate_datafusion_err(
+                    "42P10",
+                    "ORA-01785: ORDER BY item must be the number of a SELECT-list expression",
+                )
+            } else {
+                sqlstate_datafusion_err_with_detail(
+                    "0A000",
+                    "invalid UNION/INTERSECT/EXCEPT ORDER BY clause",
+                    "Only result column names can be used, not expressions or functions.",
+                )
+            });
+        }
+        Ok(())
     }
 
     /// Check a query level that carries a locking clause, as PostgreSQL's
@@ -323,9 +371,17 @@ impl SqlToRel<'_> {
             implicit_single_row,
         } = limit_info;
 
-        if with_ties && !ordered {
-            return plan_err!("FETCH WITH TIES requires an ORDER BY clause");
+        // Without an ORDER BY no rows tie: Oracle keeps the count of rows
+        // the clause names, PostgreSQL refuses the clause.
+        let ties = self.context_provider.row_limiting_ties();
+        if with_ties && !ordered && ties == RowLimitingTies::LastKeptRow {
+            return Err(sqlstate_datafusion_err(
+                "42601",
+                "WITH TIES cannot be specified without ORDER BY clause",
+            ));
         }
+        let with_ties = with_ties && ordered;
+        let ranked_ties = with_ties && ties == RowLimitingTies::RankWithinBound;
 
         if limit.is_none()
             && !implicit_single_row
@@ -337,13 +393,30 @@ impl SqlToRel<'_> {
 
         let empty_schema = DFSchema::empty();
 
+        // Each count as the dialect reads it; a percentage is not a count.
         let skip = offset
-            .map(|o| self.sql_to_expr_ref(o, &empty_schema, planner_context))
+            .map(|o| {
+                let count = self.sql_to_expr_ref(o, &empty_schema, planner_context)?;
+                self.context_provider
+                    .plan_row_limiting_count(count, RowLimitingBound::Offset)
+            })
             .transpose()?;
 
         let fetch = match limit {
             Some(RowCount::Expr(expr)) => {
-                Some(self.sql_to_expr_ref(expr, &empty_schema, planner_context)?)
+                let count = self.sql_to_expr_ref(expr, &empty_schema, planner_context)?;
+                Some(if is_percent {
+                    count
+                } else {
+                    self.context_provider.plan_row_limiting_count(
+                        count,
+                        if ranked_ties {
+                            RowLimitingBound::TiedRows
+                        } else {
+                            RowLimitingBound::Rows
+                        },
+                    )?
+                })
             }
             // `LIMIT ALL` is a LIMIT clause that bounds nothing; PostgreSQL
             // plans it as `LIMIT NULL`.
@@ -368,7 +441,18 @@ impl SqlToRel<'_> {
             let Some(percent) = fetch else {
                 return plan_err!("FETCH FIRST ... PERCENT names no percentage");
             };
-            return self.percent_limit(input, skip, percent, with_ties);
+            return self.analytic_row_limit(
+                input,
+                skip,
+                AnalyticBound::Percent(percent),
+                with_ties,
+            );
+        }
+        if ranked_ties {
+            let Some(count) = fetch else {
+                return plan_err!("FETCH FIRST ... WITH TIES names no row count");
+            };
+            return self.analytic_row_limit(input, skip, AnalyticBound::Rows(count), true);
         }
 
         let limit_by_exprs = limit_by
@@ -389,36 +473,42 @@ impl SqlToRel<'_> {
             .build()
     }
 
-    /// `[OFFSET o ROWS] FETCH FIRST p PERCENT ROWS { ONLY | WITH TIES }`, as
-    /// Oracle defines its row-limiting clause, over analytic functions of the
-    /// ordered result: a row is kept when its `ROW_NUMBER()` exceeds `o` and
-    /// its `ROW_NUMBER()` (its `RANK()` with ties) is at most
-    /// `o + CEIL(p * COUNT(*) / 100)`. The percentage is of every row, before
-    /// the offset; a negative or NULL percentage keeps no row. Written without
-    /// `CEIL`: `n <= o + CEIL(x)` holds for a whole `n` exactly when
-    /// `(n - o - 1) * 100 < p * COUNT(*)`.
+    /// Oracle's row-limiting clause as Oracle defines it, over analytic
+    /// functions of the ordered result: a row is kept when its `ROW_NUMBER()`
+    /// exceeds the offset `o` and its `ROW_NUMBER()` (its `RANK()` with ties)
+    /// is at most `o` plus what the clause keeps. For
+    /// `FETCH FIRST p PERCENT` that is `CEIL(p * COUNT(*) / 100)`, a share of
+    /// every row before the offset, so a negative or NULL percentage keeps no
+    /// row; written without `CEIL`, `n <= o + CEIL(x)` holds for a whole `n`
+    /// exactly when `(n - o - 1) * 100 < p * COUNT(*)`. For
+    /// `FETCH FIRST c ROWS WITH TIES` it is the count `c` as the dialect reads
+    /// it ([`RowLimitingBound::TiedRows`]): the rest of a tie group the offset
+    /// splits is kept for a count of zero (astrm/ora/LANE_A/04).
     ///
-    /// One pass over `input`: a Window over the sorted rows computes the three
-    /// analytic values, a Filter keeps the rows, and a Sort on the row number
-    /// restores the order before the projections above the sort, which drop
-    /// the analytic columns.
-    fn percent_limit(
+    /// One pass over `input`: a Window over the sorted rows computes the
+    /// analytic values, a one-row input beside it computes the offset and
+    /// what is kept once per execution, a Filter keeps the rows, and a Sort on
+    /// the row number restores the order before the projections above the
+    /// sort, which drop the analytic columns.
+    fn analytic_row_limit(
         &self,
         input: LogicalPlan,
         skip: Option<Expr>,
-        percent: Expr,
+        kept: AnalyticBound,
         with_ties: bool,
     ) -> Result<LogicalPlan> {
-        const COUNT: &str = "__fetch_percent_count";
-        const ROW_NUMBER: &str = "__fetch_percent_row_number";
-        const RANK: &str = "__fetch_percent_rank";
+        const COUNT: &str = "__row_limit_count";
+        const ROW_NUMBER: &str = "__row_limit_row_number";
+        const RANK: &str = "__row_limit_rank";
+        const OFFSET: &str = "__row_limit_offset";
+        const KEPT: &str = "__row_limit_kept";
 
         let (depth, order_by) = sorted_beneath_projections(&input).unwrap_or((0, Vec::new()));
         let mut projections = Vec::with_capacity(depth);
         let mut sorted = input;
         for _ in 0..depth {
             let LogicalPlan::Projection(projection) = sorted else {
-                return plan_err!("FETCH PERCENT lost the projection above its sort");
+                return plan_err!("a row limit lost the projection above its sort");
             };
             sorted = Arc::unwrap_or_clone(Arc::clone(&projection.input));
             projections.push(projection);
@@ -436,7 +526,7 @@ impl SqlToRel<'_> {
                 .map(WindowFunctionDefinition::WindowUDF)
                 .ok_or_else(|| {
                     datafusion_common::plan_datafusion_err!(
-                        "FETCH PERCENT needs the window function {name}"
+                        "a row limit needs the window function {name}"
                     )
                 })
         };
@@ -456,16 +546,29 @@ impl SqlToRel<'_> {
             }))
             .alias(name)
         };
+        let (percent, kept) = match kept {
+            AnalyticBound::Percent(value) => (true, value),
+            AnalyticBound::Rows(value) => (false, value),
+        };
         let ranking_frame = || WindowFrame::new((!order_by.is_empty()).then_some(false));
-        let count = self
-            .context_provider
-            .get_aggregate_meta("count")
-            .map(WindowFunctionDefinition::AggregateUDF)
-            .ok_or_else(|| {
-                datafusion_common::plan_datafusion_err!("FETCH PERCENT needs COUNT")
-            })?;
-        let mut analytics = vec![
-            analytic(
+        let mut analytics = vec![analytic(
+            window_function("row_number")?,
+            Vec::new(),
+            ranking_frame(),
+            ROW_NUMBER,
+        )];
+        if with_ties {
+            analytics.push(analytic(window_function("rank")?, Vec::new(), ranking_frame(), RANK));
+        }
+        if percent {
+            let count = self
+                .context_provider
+                .get_aggregate_meta("count")
+                .map(WindowFunctionDefinition::AggregateUDF)
+                .ok_or_else(|| {
+                    datafusion_common::plan_datafusion_err!("FETCH PERCENT needs COUNT")
+                })?;
+            analytics.push(analytic(
                 count,
                 vec![lit(1_i64)],
                 WindowFrame::new_bounds(
@@ -474,24 +577,30 @@ impl SqlToRel<'_> {
                     WindowFrameBound::Following(ScalarValue::UInt64(None)),
                 ),
                 COUNT,
-            ),
-            analytic(window_function("row_number")?, Vec::new(), ranking_frame(), ROW_NUMBER),
-        ];
-        if with_ties {
-            analytics.push(analytic(window_function("rank")?, Vec::new(), ranking_frame(), RANK));
+            ));
         }
 
         let float = |expr: Expr| cast(expr, DataType::Float64);
         let column = |name: &str| Expr::Column(datafusion_common::Column::from_name(name));
-        let offset = skip.map_or_else(|| lit(0_f64), float);
-        let bound = if with_ties { RANK } else { ROW_NUMBER };
-        let after_offset = float(column(ROW_NUMBER)).gt(offset.clone());
-        let within_percent = ((float(column(bound)) - offset - lit(1_f64)) * lit(100_f64))
-            .lt(float(column(COUNT)) * float(percent));
+        let bounds = LogicalPlanBuilder::empty(true)
+            .project(vec![
+                skip.map_or_else(|| lit(0_f64), float).alias(OFFSET),
+                float(kept).alias(KEPT),
+            ])?
+            .build()?;
+        let bound = float(column(if with_ties { RANK } else { ROW_NUMBER }));
+        let after_offset = float(column(ROW_NUMBER)).gt(column(OFFSET));
+        let within = if percent {
+            ((bound - column(OFFSET) - lit(1_f64)) * lit(100_f64))
+                .lt(float(column(COUNT)) * column(KEPT))
+        } else {
+            bound.lt_eq(column(OFFSET) + column(KEPT))
+        };
 
         let mut plan = LogicalPlanBuilder::from(sorted)
             .window(analytics)?
-            .filter(after_offset.and(within_percent))?
+            .cross_join(bounds)?
+            .filter(after_offset.and(within))?
             .sort(vec![column(ROW_NUMBER).sort(true, false)])?
             .build()?;
         if projections.is_empty() {
@@ -621,8 +730,12 @@ pub(crate) fn to_order_by_exprs_with_select<'a>(
             Ok(Cow::Owned(order_by_exprs))
         }
         OrderByKind::Expressions(order_by_exprs) => Ok(Cow::Borrowed(order_by_exprs)),
-        OrderByKind::Siblings(order_by_exprs) => {
-            not_impl_err!("Oracle ORDER SIBLINGS BY is not supported: {order_by_exprs:?}")
-        }
+        // A hierarchical query block orders its siblings itself; every
+        // other ORDER SIBLINGS BY is Oracle's error (astrm
+        // FACTS_BATCH2_ORA_ARB F-02 38).
+        OrderByKind::Siblings(_) => Err(sqlstate_datafusion_err(
+            "42601",
+            "ORA-30929: ORDER SIBLINGS BY clause not allowed here",
+        )),
     }
 }

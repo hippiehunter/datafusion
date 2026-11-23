@@ -22,6 +22,7 @@ use std::sync::Arc;
 use crate::ast_walk::Walk;
 use crate::definition_plan::{CteCycle, CteItem, CteReference, CteSearch, WithQuery};
 use crate::planner::{IdentNormalizer, PlannerContext, SqlToRel};
+use crate::rule_action::WriteUnderWith;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion_common::{
@@ -30,18 +31,21 @@ use datafusion_common::{
     tree_node::{TreeNode, TreeNodeRecursion},
 };
 use datafusion_expr::expr::{Alias, Case, Cast};
+use datafusion_expr::logical_plan::data_modifying_with::{
+    DmlCteProducerNode, StatementCompletionNode,
+};
 use datafusion_expr::type_coercion::other::get_coerce_type_for_case_expression;
 use datafusion_expr::utils::SYSTEM_COLUMN_METADATA_KEY;
 use datafusion_expr::{
     Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection,
-    recursive_term_type_settles,
+    UserDefinedLogicalNodeCore, recursive_term_type_settles,
 };
 use sqlparser::ast::{
     AccessExpr, Array, AstBox as SQLBox, AttachedToken, BinaryOperator, CastKind, Cte,
     CteAsMaterialized, CycleClause, DataType as SQLDataType, Expr as SQLExpr, Function,
     FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
     ObjectName, Query, SearchClause, SearchOrder, Select, SelectItem, SetExpr,
-    SetOperator, TableFactor, TableWithJoins, Value, Visitor, With,
+    SetOperator, Statement, TableFactor, TableWithJoins, Value, Visitor, With,
 };
 
 /// A WITH item's plan. Planned as written, an item with a SEARCH or CYCLE
@@ -61,13 +65,34 @@ impl PlannedCte {
     }
 }
 
-/// `plan` under the WITH list its query wrote, when the list was planned as
-/// written.
+/// What planning a WITH list leaves for the query that carries it.
+pub(crate) enum WithEntry {
+    /// An item as PostgreSQL keeps it with a query planned as written.
+    Written(CteItem, LogicalPlan),
+    /// A data-modifying item ([`DmlCteProducerNode`]) under its name, which
+    /// the statement completes whether or not anything reads its rows.
+    Write(LogicalPlan),
+}
+
+/// `plan` under the WITH list its query wrote: the statement holding the
+/// list's data-modifying items, or the list kept as written.
 pub(crate) fn under_with_list(
     with: Option<&With>,
-    items: Vec<(CteItem, LogicalPlan)>,
+    entries: Vec<WithEntry>,
     plan: LogicalPlan,
 ) -> LogicalPlan {
+    let mut items = Vec::new();
+    let mut writes = Vec::new();
+    for entry in entries {
+        match entry {
+            WithEntry::Written(item, item_plan) => items.push((item, item_plan)),
+            WithEntry::Write(write) => writes.push(write),
+        }
+    }
+    let mut writes = writes.into_iter();
+    if let Some(first) = writes.next() {
+        return StatementCompletionNode::new(plan, first, writes.collect()).into_plan();
+    }
     match with {
         Some(with) if !items.is_empty() => {
             WithQuery::new(with.recursive, items, plan).into_plan()
@@ -76,19 +101,130 @@ pub(crate) fn under_with_list(
     }
 }
 
+/// The WITH list a statement carries itself. As PostgreSQL's parser allows
+/// them only at a statement's top level, it alone may hold data-modifying
+/// statements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatementWith {
+    /// The list's address: a list is the statement's own exactly when it is
+    /// the one at this address.
+    address: usize,
+    /// Whether the list holds a data-modifying statement.
+    holds_writes: bool,
+    /// Whether the statement's own body is a write not planned yet: the
+    /// next write planned as a statement under the list is that body.
+    body: bool,
+}
+
+impl StatementWith {
+    /// The WITH list `query`, a statement of its own, carries.
+    pub(crate) fn of(query: &Query) -> Option<Self> {
+        let with = query.with.as_deref()?;
+        Some(Self {
+            address: with_address(with),
+            holds_writes: with
+                .cte_tables
+                .iter()
+                .any(|cte| written_statement(&cte.query).is_some()),
+            body: written_statement(query).is_some(),
+        })
+    }
+}
+
+fn with_address(with: &With) -> usize {
+    std::ptr::from_ref(with) as usize
+}
+
+/// The statement a query consisting of an `INSERT`, `UPDATE`, `DELETE` or
+/// `MERGE` writes.
+pub(crate) fn written_statement(query: &Query) -> Option<&Statement> {
+    match query.body.as_ref() {
+        SetExpr::Insert(statement)
+        | SetExpr::Update(statement)
+        | SetExpr::Delete(statement)
+        | SetExpr::Merge(statement) => Some(statement.as_ref()),
+        _ => None,
+    }
+}
+
+impl PlannerContext {
+    /// The plan a reference to the WITH item `cte_name` reads, or `None`
+    /// when no item of that name is in scope. A data-modifying item without
+    /// a `RETURNING` list returns no rows a reference could read.
+    pub fn cte_reference(&self, cte_name: &str) -> Result<Option<&LogicalPlan>> {
+        let Some(plan) = self.get_cte(cte_name) else {
+            return Ok(None);
+        };
+        if data_modifying_item(plan).is_some_and(|item| !item.has_returning()) {
+            return Err(sqlstate_datafusion_err(
+                "0A000",
+                format!("WITH query \"{cte_name}\" does not have a RETURNING clause"),
+            ));
+        }
+        Ok(Some(plan))
+    }
+
+    /// The statement's own write under its WITH list, when the write about
+    /// to be planned as a statement is that body: whether the list holds a
+    /// data-modifying statement. Every write planned inside it is another.
+    pub(crate) fn take_statement_body(&mut self) -> Option<bool> {
+        let with = self.statement_with().filter(|with| with.body)?;
+        self.replace_statement_with(Some(StatementWith {
+            body: false,
+            ..with
+        }));
+        Some(with.holds_writes)
+    }
+}
+
+/// The data-modifying item a WITH item's plan is, under the name and column
+/// names its declaration gives it.
+fn data_modifying_item(plan: &LogicalPlan) -> Option<&DmlCteProducerNode> {
+    match plan {
+        LogicalPlan::SubqueryAlias(alias) => data_modifying_item(&alias.input),
+        LogicalPlan::Projection(projection) => data_modifying_item(&projection.input),
+        LogicalPlan::Extension(extension) => {
+            extension.node.as_any().downcast_ref::<DmlCteProducerNode>()
+        }
+        _ => None,
+    }
+}
+
 impl SqlToRel<'_> {
     /// Plan a WITH list's items into `planner_context`. Planning a query as
     /// written ([`ContextProvider::plans_definitions_as_written`]) makes each
     /// reference to an item a [`CteReference`] and returns the items with
     /// their queries, in the order PostgreSQL keeps them; otherwise a
-    /// reference is the item's plan and nothing is returned.
+    /// reference is the item's plan. A data-modifying item is planned once,
+    /// as its write ([`Self::plan_data_modifying_item`]), and returned for
+    /// the statement to complete.
     ///
     /// [`ContextProvider::plans_definitions_as_written`]: crate::planner::ContextProvider::plans_definitions_as_written
     pub(super) fn plan_with_clause_ref(
         &self,
         with: &With,
         planner_context: &mut PlannerContext,
-    ) -> Result<Vec<(CteItem, LogicalPlan)>> {
+    ) -> Result<Vec<WithEntry>> {
+        // No write planned while the list is planned is the statement's own
+        // body.
+        let statement_with = planner_context.statement_with();
+        planner_context.replace_statement_with(
+            statement_with.map(|carried| StatementWith {
+                body: false,
+                ..carried
+            }),
+        );
+        let entries = self.plan_with_items(with, statement_with, planner_context);
+        planner_context.replace_statement_with(statement_with);
+        entries
+    }
+
+    fn plan_with_items(
+        &self,
+        with: &With,
+        statement_with: Option<StatementWith>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<WithEntry>> {
         if !with.oracle_declarations.is_empty() {
             return not_impl_err!("Oracle PL/SQL declarations in WITH are not supported");
         }
@@ -121,10 +257,46 @@ impl SqlToRel<'_> {
             (0..with.cte_tables.len()).collect()
         };
         let as_written = self.context_provider.plans_definitions_as_written();
+        let statement_list =
+            statement_with.is_some_and(|carried| carried.address == with_address(with));
         let mut items = Vec::new();
         for idx in order {
             let cte = &with.cte_tables[idx];
             let cte_name = cte_names[idx].clone();
+
+            if let Some(statement) = written_statement(&cte.query) {
+                if is_recursive
+                    && references_item(cte, idx, &cte_names, &self.ident_normalizer)
+                {
+                    return Err(sqlstate_datafusion_err(
+                        "42P19",
+                        format!(
+                            "recursive query \"{cte_name}\" must not contain data-modifying statements"
+                        ),
+                    ));
+                }
+                if !statement_list {
+                    return Err(sqlstate_datafusion_err(
+                        "0A000",
+                        "WITH clause containing a data-modifying statement must be at the top level",
+                    ));
+                }
+                if as_written {
+                    return not_impl_err!(
+                        "a definition planned as written holding a data-modifying WITH item"
+                    );
+                }
+                let write = self.plan_data_modifying_item(
+                    cte,
+                    &cte_name,
+                    idx,
+                    statement,
+                    planner_context,
+                )?;
+                items.push(WithEntry::Write(write.clone()));
+                planner_context.insert_cte(cte_name, write);
+                continue;
+            }
 
             let planned = if is_recursive {
                 self.recursive_cte_ref(&cte_name, cte, planner_context)?
@@ -153,10 +325,63 @@ impl SqlToRel<'_> {
             let reference =
                 CteReference::new(cte_name.clone(), Arc::clone(read.schema()));
             let item = self.written_cte_item(cte, cte_name.clone(), planner_context)?;
-            items.push((item, planned.plan));
+            items.push(WithEntry::Written(item, planned.plan));
             planner_context.insert_cte(cte_name, reference.into_plan());
         }
         Ok(items)
+    }
+
+    /// A data-modifying WITH item, planned once: its statement's write, with
+    /// the rewrite rules on the relation it writes applied, as the producer
+    /// of the item's `RETURNING` rows under the item's name and column names.
+    /// Every reference to the item reads a copy of this plan, all one write
+    /// by the producer's identity, its position `identity` in the list; the
+    /// statement holding the list completes it whether or not anything reads
+    /// it. The item reads the statement's snapshot, as every other part of
+    /// the statement does, and the items before it in the list.
+    fn plan_data_modifying_item(
+        &self,
+        cte: &Cte,
+        cte_name: &str,
+        identity: usize,
+        statement: &Statement,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        // The item's own WITH list is its scope alone; it can hold no write.
+        let mut item_context = planner_context.clone();
+        let nested = match cte.query.with.as_deref() {
+            Some(with) => self.plan_with_clause_ref(with, &mut item_context)?,
+            None => Vec::new(),
+        };
+        let write = match statement {
+            Statement::Merge { .. } => {
+                self.sql_statement_to_plan_with_context_ref(statement, &mut item_context)?
+            }
+            _ => self.plan_write_under_with(
+                statement,
+                WriteUnderWith::Item,
+                &mut item_context,
+            )?,
+        };
+        let write = under_with_list(cte.query.with.as_deref(), nested, write);
+        let producer = DmlCteProducerNode::try_new(identity, write)?;
+        // A write without a `RETURNING` list returns no columns.
+        let available = if producer.has_returning() {
+            producer.schema().fields().len()
+        } else {
+            0
+        };
+        let producer = producer.into_plan();
+        if cte.alias.columns.len() > available {
+            return Err(sqlstate_datafusion_err(
+                "42P10",
+                format!(
+                    "WITH query \"{cte_name}\" has {available} columns available but {} columns specified",
+                    cte.alias.columns.len()
+                ),
+            ));
+        }
+        self.apply_table_alias(producer, cte.alias.clone())
     }
 
     /// The clauses around a WITH item's query, as PostgreSQL keeps them.
@@ -1319,6 +1544,24 @@ fn with_list_dependency_order(
         }
     }
     Ok(order)
+}
+
+/// Whether the query of the WITH item at `idx` names the item itself, as
+/// PostgreSQL's `makeDependencyGraph` finds a recursive reference.
+fn references_item(
+    cte: &Cte,
+    idx: usize,
+    cte_names: &[String],
+    normalizer: &IdentNormalizer,
+) -> bool {
+    let mut referenced = WithListReferences {
+        names: cte_names,
+        normalizer,
+        shadowed: Vec::new(),
+        referenced: HashSet::new(),
+    };
+    let _ = cte.query.walk(&mut referenced);
+    referenced.referenced.contains(&idx)
 }
 
 /// Collects which items of a WITH list a query references by their bare

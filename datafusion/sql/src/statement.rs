@@ -29,7 +29,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::ast_walk::Walk;
-use crate::dml_carry::carry_dml_input;
+use crate::cte::StatementWith;
+use crate::dml_front::{InsertConflict, InsertSource};
+use crate::dml_carry::{
+    ReturningList, ReturningReads, ReturningScope, ReturningStatement, carry_dml_input,
+    returning_output, returning_passthrough_name,
+};
 use crate::parser::{
     CopyFromStatement, CopyToSource, CopyToStatement, CreateExternalTable, DFParser,
     ExplainStatement, LexOrdering, Statement as DFStatement,
@@ -40,7 +45,7 @@ use crate::planner::{
     RawAssignmentTarget, SqlToRel, ValuesAssembly, ValuesDefault, ViewDmlTarget,
     object_name_to_qualifier,
 };
-use crate::select::PreparedSelectList;
+use crate::rule_action::{DmlRuleMode, DmlRulePlanning, RuleRowValues, WriteUnderWith};
 use crate::utils::{convert_parser_span, normalize_ident};
 use crate::values::is_default_identifier;
 
@@ -68,6 +73,8 @@ use datafusion_expr::expr_rewriter::{
     normalize_col_with_schemas_and_ambiguity_check, unnormalize_col,
 };
 use datafusion_expr::logical_plan::builder::project;
+use datafusion_expr::logical_plan::data_modifying_with::StatementCompletionNode;
+use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::logical_plan::{DdlStatement, TableScan, build_join_schema};
 use datafusion_expr::utils::{
     expand_wildcard, expr_to_columns, exprlist_to_fields, is_system_column,
@@ -108,6 +115,10 @@ use sqlparser::ast::{
 /// Per target column, the INSERT source columns that write it, each with the
 /// subscript or field path below the column it assigns.
 type ColumnValueSources<'a> = Vec<Vec<(usize, &'a [AccessExpr])>>;
+
+/// The name a sequence a MERGE draws once per source row takes as a column
+/// of its source, followed by its position among the statement's draws.
+const MERGE_SEQUENCE_DRAW_PREFIX: &str = "__merge_sequence_draw_";
 
 /// The parser takes `SET ROW = record` only in an UPDATE a PL/SQL unit
 /// embeds, whose lowering plans it as one assignment per field of the
@@ -207,6 +218,16 @@ fn lower_create_view_check_option(view: &ast::CreateView) -> CreateViewCheckOpti
                 CreateViewCheckOption::Cascaded
             }
         };
+    }
+    // Oracle's `WITH CHECK OPTION` has no LOCAL spelling: it constrains the
+    // view and every view it is defined over.
+    if matches!(
+        view.oracle
+            .as_ref()
+            .and_then(|oracle| oracle.constraint.as_ref()),
+        Some(ast::OracleViewConstraint::CheckOption { .. })
+    ) {
+        return CreateViewCheckOption::Cascaded;
     }
 
     let CreateTableOptions::With(options) = &view.options else {
@@ -482,16 +503,23 @@ fn schema_prefix(schema: &DFSchema, width: usize) -> Result<DFSchema> {
     )
 }
 
-fn view_public_schema(scope: &LogicalPlan, target: &ViewDmlTarget) -> Result<DFSchema> {
-    DFSchema::new_with_metadata(
-        scope
-            .schema()
-            .iter()
-            .take(target.read_expressions.len())
-            .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
-            .collect(),
-        scope.schema().metadata().clone(),
-    )
+/// Each view column's read over the base row, the first `target_width`
+/// columns of `base_schema`, by the view column's name: what a RETURNING
+/// list that names the view's columns reads in the base row images.
+fn view_row_reads(
+    target: &ViewDmlTarget,
+    base_schema: &DFSchema,
+    target_width: usize,
+) -> Result<HashMap<String, Expr>> {
+    let target_schema = schema_prefix(base_schema, target_width)?;
+    target
+        .read_expressions
+        .iter()
+        .map(|(name, expression)| {
+            normalize_bound_view_expression(expression.expression().clone(), &target_schema)
+                .map(|expression| (name.clone(), expression))
+        })
+        .collect()
 }
 
 fn normalize_bound_view_expression(expression: Expr, schema: &DFSchema) -> Result<Expr> {
@@ -644,59 +672,29 @@ fn object_name_to_string(object_name: &ObjectName) -> String {
         .join(".")
 }
 
-fn select_items_to_column_names(
-    items: &[SelectItem],
-    ident_normalizer: &IdentNormalizer,
-) -> Vec<String> {
-    let names: Vec<String> = items
-        .iter()
-        .map(|item| match item {
-            SelectItem::UnnamedExpr(expr) => match expr {
-                SQLExpr::Identifier(ident) => ident_normalizer.normalize(ident.clone()),
-                SQLExpr::CompoundIdentifier(idents) => idents
-                    .last()
-                    .map(|ident| ident_normalizer.normalize(ident.clone()))
-                    .unwrap_or_else(|| "*".to_string()),
-                _ => "*".to_string(),
-            },
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => {
-                "*".to_string()
-            }
-            SelectItem::ExprWithAlias { alias, .. } => {
-                ident_normalizer.normalize(alias.clone())
-            }
-        })
-        .collect();
-    // `*` stands for the whole row, over which every other item is then
-    // computed by name; naming a column beside it would list it twice.
-    if names.iter().any(|name| name == "*") {
-        return vec!["*".to_string()];
-    }
-    names
-}
-
+/// The RETURNING list `returning` writes, with the names its WITH clause
+/// gives the before and after rows. An OraDB `RETURNING ... INTO` stores the
+/// row the list computes in the procedural unit's variables or binds, which
+/// the unit does; the statement plans the list alone.
 fn returning_clause_items(
     returning: Option<&ast::ReturningClause>,
-) -> Result<Option<&[SelectItem]>> {
-    let Some(returning) = returning else {
-        return Ok(None);
-    };
-    if returning.bulk_collect || returning.into.is_some() {
-        return not_impl_err!("Oracle RETURNING INTO is not supported");
-    }
-    Ok(Some(&returning.expressions))
+) -> Option<ReturningList<'_>> {
+    returning.map(|returning| ReturningList {
+        items: &returning.expressions,
+        row_aliases: returning.row_aliases.as_deref().unwrap_or_default(),
+    })
 }
 
-fn returning_clause_into_items(
-    returning: Option<ast::ReturningClause>,
-) -> Result<Option<Vec<SelectItem>>> {
-    let Some(returning) = returning else {
-        return Ok(None);
-    };
-    if returning.bulk_collect || returning.into.is_some() {
-        return not_impl_err!("Oracle RETURNING INTO is not supported");
-    }
-    Ok(Some(returning.expressions))
+/// The RETURNING list of a write retargeted through a view: the list the
+/// retargeting carried, under the WITH clause of the list it was given.
+fn rewritten_returning<'a>(
+    items: Option<&'a [SelectItem]>,
+    written: Option<ReturningList<'a>>,
+) -> Option<ReturningList<'a>> {
+    items.map(|items| ReturningList {
+        items,
+        row_aliases: written.map_or(&[], |written| written.row_aliases),
+    })
 }
 
 /// Internal columns Gantry injects into a DML target's source schema (`_rowid`
@@ -706,7 +704,7 @@ fn returning_clause_into_items(
 /// output schema from the user-visible column-index resolution.
 const GANTRY_HIDDEN_DML_COLUMNS: [&str; 2] = ["_rowid", "ctid"];
 
-fn is_gantry_hidden_dml_column(name: &str) -> bool {
+pub(crate) fn is_gantry_hidden_dml_column(name: &str) -> bool {
     GANTRY_HIDDEN_DML_COLUMNS.contains(&name)
 }
 
@@ -730,44 +728,6 @@ fn rename_column_qualifier(expr: Expr, from: &TableReference, to: &str) -> Resul
         other => Ok(Transformed::no(other)),
     })
     .map(|transformed| transformed.data)
-}
-
-fn returning_columns_to_output_schema(
-    target_schema: &DFSchema,
-    returning_cols: &[String],
-    metadata: &HashMap<String, String>,
-) -> Result<Option<DFSchemaRef>> {
-    if returning_cols.is_empty() {
-        return Ok(None);
-    }
-
-    let mut qualified_fields = Vec::new();
-    for col_name in returning_cols {
-        if col_name == "*" {
-            for idx in 0..target_schema.fields().len() {
-                let (qualifier, field) = target_schema.qualified_field(idx);
-                if is_gantry_hidden_dml_column(field.name()) {
-                    continue;
-                }
-                qualified_fields.push((qualifier.cloned(), Arc::clone(field)));
-            }
-            continue;
-        }
-
-        let Some(index) = target_schema.index_of_column_by_name(None, col_name) else {
-            // Complex RETURNING expression/alias; leave output schema unchanged and let
-            // existing DML RETURNING handling proceed as before.
-            return Ok(None);
-        };
-
-        let (qualifier, field) = target_schema.qualified_field(index);
-        qualified_fields.push((qualifier.cloned(), Arc::clone(field)));
-    }
-
-    Ok(Some(Arc::new(DFSchema::new_with_metadata(
-        qualified_fields,
-        metadata.clone(),
-    )?)))
 }
 
 /// Rewrite RETURNING expressions over the DML source into expressions over the
@@ -829,7 +789,7 @@ fn rewrite_update_returning_exprs(
                 {
                     alias.clone()
                 } else {
-                    let alias = format!("__returning_src_{next_passthrough_idx}");
+                    let alias = returning_passthrough_name(next_passthrough_idx);
                     next_passthrough_idx += 1;
                     passthrough_aliases.insert(resolved_column.clone(), alias.clone());
                     passthrough_exprs
@@ -880,8 +840,7 @@ fn lift_subquery_returning_exprs(
                 (other, name)
             }
         };
-        let passthrough =
-            format!("__returning_src_{}", first_passthrough_idx + lifted.len());
+        let passthrough = returning_passthrough_name(first_passthrough_idx + lifted.len());
         lifted.push(inner.alias(passthrough.clone()));
         rewritten.push(Expr::Column(Column::from_name(passthrough)).alias(output_name));
     }
@@ -938,74 +897,11 @@ fn project_with_lifted_exprs(
     project(source, exprs)
 }
 
-/// Expand the planned RETURNING items into one expression per output
-/// column. `target_schema` is the written row, named unqualified the way
-/// RETURNING reads it, and `target_relation` names it in a qualified
-/// wildcard. `joined_columns` are the columns of the relations an UPDATE's
-/// FROM or a DELETE's USING joins beside it, as `*` lists them. `*` covers
-/// the target's user-visible columns and then every joined relation's, and
-/// `r.*` covers relation `r`'s, as PostgreSQL expands them. An `r.*` naming
-/// neither the target nor a joined relation is PostgreSQL's `errorMissingRTE`
-/// "missing FROM-clause entry", reported where `r` is written.
-fn expand_returning_select_exprs(
-    prepared: PreparedSelectList<'_>,
-    target_schema: &DFSchema,
-    target_relation: &TableReference,
-    joined_columns: &[Column],
-) -> Result<Vec<Expr>> {
-    let target_columns = || {
-        target_schema
-            .fields()
-            .iter()
-            .filter(|field| !is_gantry_hidden_dml_column(field.name()))
-            .map(|field| Expr::Column(Column::from_name(field.name())))
-    };
-    let mut exprs = Vec::with_capacity(prepared.exprs.len());
-    for (select_expr, item) in prepared.exprs.into_iter().zip(prepared.items) {
-        match select_expr {
-            datafusion_expr::select_expr::SelectExpr::Expression(expr) => {
-                exprs.push(expr)
-            }
-            datafusion_expr::select_expr::SelectExpr::Wildcard(_) => {
-                exprs.extend(target_columns());
-                exprs.extend(joined_columns.iter().cloned().map(Expr::Column));
-            }
-            datafusion_expr::select_expr::SelectExpr::QualifiedWildcard(qualifier, _)
-                if qualifier.resolved_eq(target_relation) =>
-            {
-                exprs.extend(target_columns());
-            }
-            datafusion_expr::select_expr::SelectExpr::QualifiedWildcard(qualifier, _) => {
-                let first = exprs.len();
-                exprs.extend(
-                    joined_columns
-                        .iter()
-                        .filter(|column| {
-                            column
-                                .relation
-                                .as_ref()
-                                .is_some_and(|relation| relation.resolved_eq(&qualifier))
-                        })
-                        .cloned()
-                        .map(Expr::Column),
-                );
-                if exprs.len() == first {
-                    return Err(SqlToRel::missing_wildcard_entry_error(
-                        &qualifier,
-                        SqlToRel::wildcard_item_reference_span(item),
-                    ));
-                }
-            }
-        }
-    }
-    Ok(exprs)
-}
-
-/// The columns `*` lists for the relations an UPDATE's FROM or a DELETE's
-/// USING joins beside the target, whose row fills the first `target_width`
-/// columns of `scope`. System columns and the columns a USING join merges
-/// away are not listed.
-fn joined_relation_columns(
+/// The columns `*` lists for the relations an UPDATE's FROM, a DELETE's
+/// USING or a MERGE's source joins beside the target, whose row fills the
+/// first `target_width` columns of `scope`. System columns and the columns
+/// a USING join merges away are not listed.
+pub(crate) fn joined_relation_columns(
     scope: &LogicalPlan,
     target_width: usize,
 ) -> Result<Vec<Column>> {
@@ -1461,9 +1357,20 @@ impl SqlToRel<'_> {
                 "utility statements must bypass relational SQL planning"
             );
         }
+        if matches!(
+            statement,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        ) && let Some(holds_writes) = planner_context.take_statement_body()
+        {
+            return self.plan_write_under_with(
+                statement,
+                WriteUnderWith::Body { holds_writes },
+                planner_context,
+            );
+        }
         match statement {
             Statement::Query(query) => {
-                self.query_to_plan_ref(query.as_ref(), planner_context)
+                self.statement_query_to_plan(query.as_ref(), planner_context)
             }
             Statement::ExplainTable {
                 describe_alias: DescribeAlias::Describe | DescribeAlias::Desc,
@@ -1482,65 +1389,24 @@ impl SqlToRel<'_> {
                     not_impl_err!("Describing statements other than SELECT not supported")
                 }
             },
-            Statement::Insert(insert) => {
-                self.insert_statement_to_plan_ref(insert, planner_context)
-            }
-            Statement::Delete(Delete {
-                tables,
-                using,
-                selection,
-                returning,
-                from,
-                order_by,
-                limit,
-                ..
-            }) => {
-                if !tables.is_empty() {
-                    return plan_err!("DELETE <TABLE> not supported");
-                }
-                if !order_by.is_empty() {
-                    return plan_err!("Delete-order-by clause not yet supported");
-                }
-                if limit.is_some() {
-                    return plan_err!("Delete-limit clause not yet supported");
-                }
-                let table = self.get_delete_target_ref(from)?;
-                self.delete_to_plan_ref(
-                    table,
-                    using.as_deref(),
-                    selection.as_ref(),
-                    returning_clause_items(returning.as_ref())?,
-                    None,
-                    planner_context,
-                )
-            }
-            Statement::Update(update) => {
-                if update.error_logging.is_some() {
-                    return not_impl_err!("Oracle DML error logging is not supported");
-                }
-                let from_clauses = update.from.as_ref().map(|from| match from {
-                    UpdateTableFromKind::AfterSet(from_clauses) => {
-                        from_clauses.as_slice()
-                    }
-                });
-                if from_clauses.is_some_and(|from| from.len() > 1) {
-                    return plan_err!(
-                        "Multiple tables in UPDATE SET FROM not yet supported"
-                    );
-                }
-                if update.limit.is_some() {
-                    return not_impl_err!("Update-limit clause not supported");
-                }
-                self.update_to_plan_ref(
-                    &update.table,
-                    &update.assignments,
-                    from_clauses.and_then(|from| from.first()),
-                    update.selection.as_ref(),
-                    returning_clause_items(update.returning.as_ref())?,
-                    None,
-                    planner_context,
-                )
-            }
+            Statement::Insert(insert) => self.insert_statement_to_plan_ref(
+                insert,
+                DmlRulePlanning::default(),
+                true,
+                planner_context,
+            ),
+            Statement::Delete(delete) => self.delete_statement_to_plan_ref(
+                delete,
+                DmlRulePlanning::default(),
+                true,
+                planner_context,
+            ),
+            Statement::Update(update) => self.update_statement_to_plan_ref(
+                update,
+                DmlRulePlanning::default(),
+                true,
+                planner_context,
+            ),
             // Statement families whose DataFusion logical nodes intentionally
             // retain parser AST payloads detach at this explicit boundary.
             _ => self.sql_statement_to_plan_with_context_impl(
@@ -1548,6 +1414,94 @@ impl SqlToRel<'_> {
                 planner_context,
             ),
         }
+    }
+
+    /// A query that is a statement of its own. Its WITH list is the one list
+    /// whose items may be data-modifying statements, as PostgreSQL's parser
+    /// allows them only at a statement's top level, and a write that is its
+    /// body is planned with the rewrite rules on the relation it writes
+    /// ([`Self::plan_write_under_with`]).
+    fn statement_query_to_plan(
+        &self,
+        query: &Query,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let carried = planner_context.replace_statement_with(StatementWith::of(query));
+        let plan = self.query_to_plan_ref(query, planner_context);
+        planner_context.replace_statement_with(carried);
+        plan
+    }
+
+    /// A DELETE statement, shaped by `rule` when the rule system plans it.
+    /// Its RETURNING list is planned when `plans_returning`.
+    pub(crate) fn delete_statement_to_plan_ref(
+        &self,
+        delete: &Delete,
+        rule: DmlRulePlanning<'_>,
+        plans_returning: bool,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        if !delete.tables.is_empty() {
+            return plan_err!("DELETE <TABLE> not supported");
+        }
+        if !delete.order_by.is_empty() {
+            return plan_err!("Delete-order-by clause not yet supported");
+        }
+        if delete.limit.is_some() {
+            return plan_err!("Delete-limit clause not yet supported");
+        }
+        let table = self.get_delete_target_ref(&delete.from)?;
+        self.delete_to_plan_ref(
+            table,
+            delete.using.as_deref(),
+            delete.selection.as_ref(),
+            returning_clause_items(delete.returning.as_ref()).filter(|_| plans_returning),
+            None,
+            rule,
+            planner_context,
+        )
+    }
+
+    /// An UPDATE statement, shaped by `rule` when the rule system plans it.
+    /// Its RETURNING list is planned when `plans_returning`.
+    pub(crate) fn update_statement_to_plan_ref(
+        &self,
+        update: &ast::Update,
+        rule: DmlRulePlanning<'_>,
+        plans_returning: bool,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        if update.error_logging.is_some() {
+            return not_impl_err!("Oracle DML error logging is not supported");
+        }
+        if let TableFactor::Table { name, alias, .. } = &update.table.relation {
+            crate::dml_front::refuse_dupkey_hint(
+                self.context_provider,
+                &update.hints,
+                &|hinted| {
+                    self.names_dml_target(hinted, name, alias.as_ref().map(|alias| &alias.name))
+                },
+            )?;
+        }
+        let from_clauses = update.from.as_ref().map(|from| match from {
+            UpdateTableFromKind::AfterSet(from_clauses) => from_clauses.as_slice(),
+        });
+        if from_clauses.is_some_and(|from| from.len() > 1) {
+            return plan_err!("Multiple tables in UPDATE SET FROM not yet supported");
+        }
+        if update.limit.is_some() {
+            return not_impl_err!("Update-limit clause not supported");
+        }
+        self.update_to_plan_ref(
+            &update.table,
+            &update.assignments,
+            from_clauses.and_then(|from| from.first()),
+            update.selection.as_ref(),
+            returning_clause_items(update.returning.as_ref()).filter(|_| plans_returning),
+            None,
+            rule,
+            planner_context,
+        )
     }
 
     fn sql_statement_to_plan_with_context_impl(
@@ -1588,7 +1542,7 @@ impl SqlToRel<'_> {
                     DFStatement::Statement(Box::new(SQLBox::into_owned(statement)));
                 self.explain_to_plan(verbose, analyze, format, statement, planner_context)
             }
-            Statement::Query(query) => self.query_to_plan_ref(&query, planner_context),
+            Statement::Query(query) => self.statement_query_to_plan(&query, planner_context),
             Statement::ShowVariable { variable, .. } => {
                 self.show_variable_to_plan(&variable)
             }
@@ -1598,7 +1552,6 @@ impl SqlToRel<'_> {
             Statement::CreateTable(CreateTable {
                 temporary,
                 external,
-                global,
                 volatile,
                 location,
                 query,
@@ -1616,7 +1569,6 @@ impl SqlToRel<'_> {
                 table_options,
                 dynamic,
                 version,
-                unlogged,
                 column_aliases,
                 like_elements,
                 execute,
@@ -1630,9 +1582,10 @@ impl SqlToRel<'_> {
                 if external {
                     return not_impl_err!("External tables not supported")?;
                 }
-                if unlogged {
-                    return not_impl_err!("UNLOGGED tables are not supported");
-                }
+                // The table's persistence (UNLOGGED, GLOBAL TEMPORARY, a
+                // `pg_temp` target), its tablespace and its default collation
+                // are the host's: its create-table request reads them from
+                // this statement and sets `temporary` on the planned header.
                 if !column_aliases.is_empty() && query.is_none() {
                     return plan_err!(
                         "a column name list names the columns of CREATE TABLE ... AS a query"
@@ -1640,9 +1593,6 @@ impl SqlToRel<'_> {
                 }
                 if execute.is_some() {
                     return not_impl_err!("CREATE TABLE ... AS EXECUTE is not supported");
-                }
-                if global.is_some() {
-                    return not_impl_err!("Global tables not supported")?;
                 }
                 if volatile {
                     return not_impl_err!("Volatile tables not supported")?;
@@ -1669,6 +1619,15 @@ impl SqlToRel<'_> {
                     CreateTableOptions::None => BTreeMap::new(),
                     CreateTableOptions::With(options) => {
                         self.parse_storage_parameters(options)?
+                    }
+                    // Oracle's `DEFAULT COLLATION` is the collation of the
+                    // columns that declare none, which the host settles.
+                    CreateTableOptions::Plain(options)
+                        if options
+                            .iter()
+                            .all(|option| matches!(option, SqlOption::DefaultCollation(_))) =>
+                    {
+                        BTreeMap::new()
                     }
                     other => {
                         return not_impl_err!(
@@ -1713,6 +1672,18 @@ impl SqlToRel<'_> {
                     .collect::<Vec<_>>();
                 let mut all_constraints =
                     inline_constraints(declared_options.iter().copied());
+                // A table-level NOT NULL makes the column it names NOT NULL,
+                // a column of a LIKE source included. A column an inherited
+                // parent supplies is merged, and constrained, by the host.
+                let not_null_columns = constraints
+                    .iter()
+                    .filter_map(|constraint| match constraint {
+                        TableConstraint::NotNull(not_null) => {
+                            Some(self.ident_normalizer.normalize(not_null.column.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<HashSet<_>>();
                 all_constraints.extend(constraints);
                 let mut column_defaults = self.build_column_defaults(
                     declared_options.iter().copied(),
@@ -1767,6 +1738,11 @@ impl SqlToRel<'_> {
                     inserted = inserted.saturating_add(source_len);
                 }
 
+                for field in &mut fields {
+                    if field.is_nullable() && not_null_columns.contains(field.name()) {
+                        *field = Arc::new(field.as_ref().clone().with_nullable(false));
+                    }
+                }
                 let mut declared_columns = HashSet::with_capacity(fields.len());
                 for field in &fields {
                     if !declared_columns.insert(field.name().clone()) {
@@ -1972,11 +1948,25 @@ impl SqlToRel<'_> {
                         "CREATE MATERIALIZED VIEW is a utility statement and must bypass relational SQL planning"
                     );
                 }
-                if view
-                    .oracle
-                    .as_ref()
-                    .is_some_and(|oracle| !oracle.is_empty())
-                {
+                // Oracle's READ ONLY, EDITIONING, EDITIONABLE and DEFAULT
+                // COLLATION are catalog fields of the view the host reads
+                // from this statement; its CHECK OPTION is lowered below.
+                // FORCE, an object view and a named restriction constraint
+                // have no plan.
+                if view.oracle.as_ref().is_some_and(|oracle| {
+                    oracle.force.is_some()
+                        || oracle.object.is_some()
+                        || matches!(
+                            oracle.constraint,
+                            Some(
+                                ast::OracleViewConstraint::ReadOnly {
+                                    constraint: Some(_)
+                                } | ast::OracleViewConstraint::CheckOption {
+                                    constraint: Some(_)
+                                }
+                            )
+                        )
+                }) {
                     return not_impl_err!("Oracle CREATE VIEW options are not supported");
                 }
                 // put the statement back together temporarily to get the SQL
@@ -1999,10 +1989,19 @@ impl SqlToRel<'_> {
                     .collect::<Result<Vec<_>>>()?;
 
                 let query = SQLBox::into_owned(view.query);
-                let plan = self.query_to_plan_ref(
-                    &query,
-                    &mut PlannerContext::without_parameters(),
-                )?;
+                // The view's query is planned as a statement of its own, which
+                // a view's definition must not be once it holds a write.
+                let mut view_context = PlannerContext::without_parameters();
+                view_context.replace_statement_with(StatementWith::of(&query));
+                let plan = self.query_to_plan_ref(&query, &mut view_context)?;
+                if matches!(&plan, LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<StatementCompletionNode>())
+                {
+                    return Err(sqlstate_datafusion_err(
+                        "0A000",
+                        "views must not contain data-modifying statements in WITH",
+                    ));
+                }
                 let plan = self.name_created_relation_columns(
                     plan,
                     Self::naming_select_items(&query),
@@ -2141,172 +2140,24 @@ impl SqlToRel<'_> {
                 self.show_functions_to_plan(filter)
             }
 
-            Statement::Insert(Insert {
-                into,
-                columns,
-                column_targets,
-                overwrite,
-                source,
-                partitioned,
-                after_columns,
-                table,
-                on,
-                returning,
-                ignore,
-                table_alias,
-                replace_into,
-                priority,
-                insert_alias,
-                assignments,
-                has_table_keyword,
-                overriding,
-                error_logging,
-                ..
-            }) => {
-                if error_logging.is_some() {
-                    return not_impl_err!("Oracle DML error logging is not supported");
-                }
-                let table_name = match table {
-                    TableObject::TableName(table_name) => table_name,
-                    TableObject::TableFunction(_) => {
-                        return not_impl_err!(
-                            "INSERT INTO Table functions not supported"
-                        );
-                    }
-                };
-                if partitioned.is_some() {
-                    plan_err!("Partitioned inserts not yet supported")?;
-                }
-                if !after_columns.is_empty() {
-                    plan_err!("After-columns clause not supported")?;
-                }
-                // ON CONFLICT (PostgreSQL/SQLite) and ON DUPLICATE KEY (MySQL) support
-                let on_conflict = match on {
-                    Some(OnInsert::OnConflict(conflict)) => Some(conflict),
-                    Some(OnInsert::DuplicateKeyUpdate(_)) => {
-                        return plan_err!("ON DUPLICATE KEY UPDATE not supported");
-                    }
-                    Some(other) => {
-                        return plan_err!("Unsupported INSERT ON clause: {other:?}");
-                    }
-                    None => None,
-                };
-                if ignore {
-                    plan_err!("Insert-ignore clause not supported")?;
-                }
-                if let Some(priority) = priority {
-                    plan_err!(
-                        "Inserts with a `PRIORITY` clause not supported: {priority:?}"
-                    )?
-                };
-                if insert_alias.is_some() {
-                    plan_err!("Inserts with an alias not supported")?;
-                }
-                if !assignments.is_empty() {
-                    plan_err!("Inserts with assignments not supported")?;
-                }
-                // optional keywords don't change behavior
-                let _ = into;
-                let _ = has_table_keyword;
-
-                let is_overriding_system =
-                    matches!(overriding, Some(OverridingKind::SystemValue));
-
-                // Handle INSERT DEFAULT VALUES
-                let mut plan = match source {
-                    None => self.insert_default_values_to_plan(
-                        table_name,
-                        &columns,
-                        overwrite,
-                        replace_into,
-                        on_conflict.as_ref(),
-                        table_alias.as_ref(),
-                        planner_context,
-                    )?,
-                    Some(source) => self.insert_to_plan_ref(
-                        &table_name,
-                        &columns,
-                        column_targets.as_deref(),
-                        &source,
-                        overwrite,
-                        replace_into,
-                        on_conflict.as_ref(),
-                        returning_clause_into_items(returning)?.as_deref(),
-                        table_alias.as_ref(),
-                        overriding.as_ref(),
-                        &[],
-                        None,
-                        planner_context,
-                    )?,
-                };
-
-                if is_overriding_system && let LogicalPlan::Dml(ref mut dml) = plan {
-                    dml.overriding_system_value = true;
-                }
-
-                Ok(plan)
-            }
-            Statement::Update(update) => {
-                if update.error_logging.is_some() {
-                    return not_impl_err!("Oracle DML error logging is not supported");
-                }
-                let from_clauses =
-                    update.from.map(
-                        |update_table_from_kind| match update_table_from_kind {
-                            UpdateTableFromKind::AfterSet(from_clauses) => from_clauses,
-                        },
-                    );
-                // The current UPDATE FROM lowering accepts a single source table.
-                if from_clauses.as_ref().is_some_and(|f| f.len() > 1) {
-                    plan_err!("Multiple tables in UPDATE SET FROM not yet supported")?;
-                }
-                let update_from = from_clauses.and_then(|mut f| f.pop());
-                if update.limit.is_some() {
-                    return not_impl_err!("Update-limit clause not supported")?;
-                }
-                self.update_to_plan_ref(
-                    &update.table,
-                    &update.assignments,
-                    update_from.as_ref(),
-                    update.selection.as_ref(),
-                    returning_clause_into_items(update.returning)?.as_deref(),
-                    None,
-                    planner_context,
-                )
-            }
-
-            Statement::Delete(Delete {
-                tables,
-                using,
-                selection,
-                returning,
-                from,
-                order_by,
-                limit,
-                ..
-            }) => {
-                if !tables.is_empty() {
-                    plan_err!("DELETE <TABLE> not supported")?;
-                }
-
-                if !order_by.is_empty() {
-                    plan_err!("Delete-order-by clause not yet supported")?;
-                }
-
-                if limit.is_some() {
-                    plan_err!("Delete-limit clause not yet supported")?;
-                }
-
-                let table = self.get_delete_target(from)?;
-                self.delete_to_plan_ref(
-                    &table,
-                    using.as_deref(),
-                    selection.as_ref(),
-                    returning_clause_into_items(returning)?.as_deref(),
-                    None,
-                    planner_context,
-                )
-            }
+            Statement::Insert(insert) => self.insert_statement_to_plan_ref(
+                &insert,
+                DmlRulePlanning::default(),
+                true,
+                planner_context,
+            ),
+            Statement::Update(update) => self.update_statement_to_plan_ref(
+                &update,
+                DmlRulePlanning::default(),
+                true,
+                planner_context,
+            ),
+            Statement::Delete(delete) => self.delete_statement_to_plan_ref(
+                &delete,
+                DmlRulePlanning::default(),
+                true,
+                planner_context,
+            ),
             Statement::Merge {
                 into,
                 table,
@@ -2316,10 +2167,24 @@ impl SqlToRel<'_> {
                 clauses,
                 output,
                 error_logging,
+                hints,
                 ..
             } => {
                 if error_logging.is_some() {
                     return not_impl_err!("Oracle DML error logging is not supported");
+                }
+                if let TableFactor::Table { name, alias, .. } = &table {
+                    crate::dml_front::refuse_dupkey_hint(
+                        self.context_provider,
+                        &hints,
+                        &|hinted| {
+                            self.names_dml_target(
+                                hinted,
+                                name,
+                                alias.as_ref().map(|alias| &alias.name),
+                            )
+                        },
+                    )?;
                 }
                 self.merge_to_plan(
                     into,
@@ -2375,30 +2240,13 @@ impl SqlToRel<'_> {
                     },
                 )))
             }
+            Statement::OracleMultiTableInsert(insert) => {
+                self.multitable_insert_to_plan(&insert, planner_context)
+            }
             stmt => {
                 not_impl_err!("Unsupported SQL statement: {stmt}")
             }
         }
-    }
-
-    fn get_delete_target(&self, from: FromTable) -> Result<TableWithJoins> {
-        let mut from = match from {
-            FromTable::WithFromKeyword(v) => v,
-            FromTable::WithoutKeyword(v) => v,
-        };
-
-        if from.len() != 1 {
-            return not_impl_err!(
-                "DELETE FROM only supports single table, got {}: {from:?}",
-                from.len()
-            );
-        }
-        let table_with_joins = from.pop().unwrap();
-        if !table_with_joins.joins.is_empty() {
-            return not_impl_err!("DELETE FROM only supports single table, got: joins");
-        }
-
-        Ok(table_with_joins)
     }
 
     fn get_delete_target_ref<'a>(
@@ -2749,8 +2597,12 @@ impl SqlToRel<'_> {
             .iter()
             // EXCLUDE constraints are not representable as a DataFusion
             // `Constraint`; the embedding engine carries them out-of-band
-            // (storage-parameter constraint hints), so drop them here.
-            .filter(|c| !matches!(c, TableConstraint::Exclude(_)))
+            // (storage-parameter constraint hints), so drop them here. A
+            // table-level NOT NULL is the nullability of the column it names,
+            // which the CREATE TABLE schema carries.
+            .filter(|c| {
+                !matches!(c, TableConstraint::Exclude(_) | TableConstraint::NotNull(_))
+            })
             .map(|c: &TableConstraint| match c {
                 TableConstraint::Unique(unique) => {
                     let constraint_name = match &unique.name {
@@ -2868,10 +2720,9 @@ impl SqlToRel<'_> {
                 TableConstraint::Period { .. } => {
                     _plan_err!("PERIOD constraints are not currently supported")
                 }
+                // Filtered out above; kept only for match exhaustiveness.
                 TableConstraint::NotNull(not_null) => {
-                    _plan_err!(
-                        "Table-level NOT NULL constraints are not currently supported: {not_null}"
-                    )
+                    _plan_err!("NOT NULL {not_null} is the column's nullability")
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -2948,23 +2799,41 @@ impl SqlToRel<'_> {
     ) -> Result<BTreeMap<String, String>> {
         let mut storage_parameters = BTreeMap::new();
         for option in options {
-            match option {
-                SqlOption::KeyValue { key, value } => {
-                    let key = ident_to_string(&key);
-                    if storage_parameters.contains_key(&key) {
-                        return plan_err!(
-                            "Storage parameter {key} is specified multiple times"
-                        );
-                    }
-                    let value_string = self.storage_parameter_value_to_string(value)?;
-                    storage_parameters.insert(key, value_string);
-                }
+            // PostgreSQL's value-less parameter is a boolean set true, and a
+            // namespaced one (`toast.autovacuum_enabled`) is named by its
+            // dotted path.
+            let (key, value) = match option {
+                SqlOption::KeyValue { key, value } => (
+                    ident_to_string(&key),
+                    self.storage_parameter_value_to_string(value)?,
+                ),
+                SqlOption::Ident(name) => (ident_to_string(&name), "true".to_string()),
+                SqlOption::Reloption(option) => (
+                    option
+                        .name
+                        .0
+                        .iter()
+                        .map(|part| match part.as_ident() {
+                            Some(ident) => ident_to_string(ident),
+                            None => part.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("."),
+                    match option.value {
+                        Some(value) => self.storage_parameter_value_to_string(value)?,
+                        None => "true".to_string(),
+                    },
+                ),
                 other => {
                     return not_impl_err!(
                         "Only key = value storage parameters are supported, got {other:?}"
                     );
                 }
+            };
+            if storage_parameters.contains_key(&key) {
+                return plan_err!("Storage parameter {key} is specified multiple times");
             }
+            storage_parameters.insert(key, value);
         }
 
         Ok(storage_parameters)
@@ -3118,13 +2987,16 @@ impl SqlToRel<'_> {
         table: &TableWithJoins,
         using: Option<&[TableWithJoins]>,
         predicate_expr: Option<&SQLExpr>,
-        returning: Option<&[SelectItem]>,
+        returning: Option<ReturningList<'_>>,
         view_target: Option<&ViewDmlTarget>,
+        rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         // A delete through an automatically updatable view retargets onto its
-        // base relation, restricted to the rows the view shows.
-        if let TableFactor::Table { name, .. } = &table.relation
+        // base relation, restricted to the rows the view shows. The rows a
+        // rule reads are the view's own.
+        if !rule.plans_rows()
+            && let TableFactor::Table { name, .. } = &table.relation
             && let Some(view_target) = self
                 .context_provider
                 .resolve_dml_view_target(name, DmlViewEvent::Delete)?
@@ -3133,14 +3005,15 @@ impl SqlToRel<'_> {
                 &view_target,
                 table,
                 predicate_expr,
-                returning,
+                returning.map(|returning| returning.items),
             );
             let plan = self.delete_to_plan_ref(
                 &rewritten.table,
                 using,
                 rewritten.predicate.as_ref(),
-                rewritten.returning.as_deref(),
+                rewritten_returning(rewritten.returning.as_deref(), returning),
                 Some(&view_target),
+                rule,
                 outer_planner_context,
             )?;
             let check_option = crate::view_dml::bind_check_option(&view_target)?;
@@ -3171,11 +3044,12 @@ impl SqlToRel<'_> {
 
         // Build scan, joining with USING tables if present (similar to UPDATE FROM)
         // This implements PostgreSQL's DELETE ... USING syntax where additional
-        // tables can be specified to form joins for the WHERE clause.
-        let mut scan = mark_dml_result_relation(
-            self.plan_table_with_joins_ref(table, &mut planner_context)?,
-            TableScan::into_update_delete_target,
-        )?;
+        // tables can be specified to form joins for the WHERE clause. The
+        // rows a rule reads are read, not deleted.
+        let mut scan = self.plan_table_with_joins_ref(table, &mut planner_context)?;
+        if !rule.plans_rows() {
+            scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
+        }
         scan = apply_bound_view_row_restrictions(
             scan,
             view_target.map_or(&[], |target| target.row_restrictions.as_slice()),
@@ -3191,23 +3065,42 @@ impl SqlToRel<'_> {
             }
             planner_context.set_outer_from_schema(old_outer_from_schema);
         }
+        let (joined, rule_rows) =
+            self.join_rule_rows(scan, rule.scope, &mut planner_context)?;
+        scan = joined;
+        // Oracle's ROWNUM in the WHERE clause numbers the target rows.
+        scan = self.number_dml_rows(scan, predicate_expr.as_slice())?;
+        let read_rule_rows = |expr: Expr| match &rule_rows {
+            Some(rows) => rows.read_in_place(expr),
+            None => Ok(expr),
+        };
 
         let source = match predicate_expr {
             None => scan,
             Some(predicate_expr) => {
+                let statement_scan = rule_rows
+                    .as_ref()
+                    .map_or(&scan, |rows| rows.binding_scan());
                 let binding_scope = view_target
                     .map(|target| {
-                        view_expression_scope(&scan, table_schema.fields().len(), target)
+                        view_expression_scope(
+                            statement_scan,
+                            table_schema.fields().len(),
+                            target,
+                        )
                     })
                     .transpose()?;
                 let binding_schema = binding_scope
                     .as_ref()
-                    .map_or_else(|| scan.schema(), LogicalPlan::schema);
+                    .map_or_else(|| statement_scan.schema(), LogicalPlan::schema);
                 let mut filter_expr = self.sql_to_expr_ref(
                     predicate_expr,
                     binding_schema,
                     &mut planner_context,
                 )?;
+                filter_expr =
+                    self.plan_condition_expr(filter_expr, "WHERE", binding_schema)?;
+                filter_expr = read_rule_rows(filter_expr)?;
                 target_select_rights = TargetSelectRights::reading_and_recording(
                     &read_relation,
                     [&filter_expr],
@@ -3228,11 +3121,43 @@ impl SqlToRel<'_> {
                     &[&[scan.schema()]],
                     &[using_columns.into()],
                 )?;
-                LogicalPlan::Filter(Filter::try_new(filter_expr, Arc::new(scan))?)
+                self.qualify_dml_rows(scan, filter_expr)?
             }
         };
 
         let mut source = source;
+        // A rule fired by the delete reads each deleted row as OLD.
+        let rule_values = || {
+            RuleRowValues::new(
+                table_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| !is_system_column(field))
+                    .map(|field| {
+                        (
+                            field.name().clone(),
+                            Expr::Column(Column::new(
+                                Some(target_relation.clone()),
+                                field.name(),
+                            )),
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+            )
+        };
+        match rule.mode {
+            DmlRuleMode::Rows => return rule_values().rows_over(source),
+            DmlRuleMode::Unclaimed(conditions) => {
+                source = self.keep_unclaimed_rows(
+                    source,
+                    conditions,
+                    &rule_values(),
+                    &mut planner_context,
+                )?;
+            }
+            DmlRuleMode::Write => {}
+        }
         // The relations the input carries beside the target, once planned
         // (after the RETURNING list is bound, so its wildcards never see a
         // junk column).
@@ -3240,97 +3165,87 @@ impl SqlToRel<'_> {
         let mut returning_exprs = None;
         let mut returning_col_names = None;
         let mut returning_output_schema = None;
-        if let Some(returning_items) = returning {
-            // With no USING relation beside it, bare names and wildcards can
-            // only name the deleted row's own columns.
-            let plain_columns = view_target.is_none()
-                && using.is_none()
-                && returning_items.iter().all(|item| {
-                    matches!(
-                        item,
-                        SelectItem::UnnamedExpr(SQLExpr::Identifier(_))
-                            | SelectItem::Wildcard(_)
-                            | SelectItem::QualifiedWildcard(_, _)
-                    )
-                });
-            if plain_columns {
-                target_select_rights = TargetSelectRights::Required;
-                let cols =
-                    select_items_to_column_names(returning_items, &self.ident_normalizer);
-                returning_output_schema = returning_columns_to_output_schema(
-                    &table_schema,
-                    &cols,
-                    source.schema().metadata(),
-                )?;
-                if let Some(schema) = &returning_output_schema {
-                    target_read_columns
-                        .extend(schema.fields().iter().map(|field| field.name().clone()));
-                }
-                returning_col_names = Some(cols);
-            } else {
-                // Anything beyond bare target columns is planned as an
-                // expression over the deleted row: the row's own columns are
-                // projected under their names, and USING-source columns or
-                // subqueries ride alongside as passthrough columns.
-                // The row is read under the relation it was scanned as; a
-                // USING table may carry a column of the same name.
-                let mut projected_exprs = table_schema
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        Expr::Column(Column::new(
-                            Some(target_relation.clone()),
-                            field.name(),
-                        ))
+        let mut returning_context = None;
+        if let Some(returning) = returning {
+            // RETURNING reads the deleted row: its own columns are projected
+            // under their names, read under the relation it was scanned as (a
+            // USING table may carry a column of the same name), and the
+            // USING-source columns and subqueries the list reads ride
+            // alongside as passthrough columns.
+            let target_width = table_schema.fields().len();
+            let mut projected_exprs = table_schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Expr::Column(Column::new(Some(target_relation.clone()), field.name()))
                         .alias(field.name())
-                    })
-                    .collect::<Vec<_>>();
-                let binding_scope = view_target
-                    .map(|target| {
-                        view_expression_scope(
-                            &source,
-                            table_schema.fields().len(),
-                            target,
-                        )
-                    })
-                    .transpose()?;
-                let binding_source = binding_scope.as_ref().unwrap_or(&source);
-                let prepared = self.prepare_select_exprs_ref(
-                    binding_source,
-                    returning_items,
-                    false,
-                    &mut planner_context,
+                })
+                .collect::<Vec<_>>();
+            let binding = match (view_target, &rule_rows) {
+                (Some(target), _) => view_expression_scope(&source, target_width, target)?,
+                (None, Some(rows)) => rows.binding_plan(&source)?,
+                (None, None) => source.clone(),
+            };
+            let scope = ReturningScope {
+                binding: &binding,
+                target: read_relation.clone(),
+                target_width: view_target
+                    .map_or(target_width, |target| target.read_expressions.len()),
+                statement: ReturningStatement::Delete,
+            };
+            let mut bound = self.bind_returning(&scope, returning, &mut planner_context)?;
+            bound.exprs = bound
+                .exprs
+                .into_iter()
+                .map(read_rule_rows)
+                .collect::<Result<Vec<_>>>()?;
+            target_select_rights = target_select_rights.and(
+                bound.record_target_reads(&read_relation, &mut target_read_columns)?,
+            );
+            let view_reads = view_target
+                .map(|target| view_row_reads(target, source.schema(), target_width))
+                .transpose()?;
+            let labels = bound.labels;
+            let output = if bound.dual_image {
+                let mut reads = ReturningReads::new(
+                    &scope,
+                    &bound.rows,
+                    true,
+                    &table_schema,
+                    None,
+                    view_reads,
+                    None,
+                    0,
                 )?;
-                let returning_target_schema = view_target
-                    .map(|target| view_public_schema(binding_source, target))
-                    .transpose()?;
-                let returning_target =
-                    returning_target_schema.as_ref().unwrap_or(&table_schema);
-                let mut logical_exprs = expand_returning_select_exprs(
-                    prepared,
-                    returning_target,
-                    &view_target.map_or_else(
-                        || target_relation.clone(),
-                        |target| TableReference::bare(target.view_name.clone()),
-                    ),
-                    &joined_relation_columns(
-                        binding_source,
-                        returning_target.fields().len(),
-                    )?,
+                let exprs = bound
+                    .exprs
+                    .into_iter()
+                    .map(|expr| reads.read_item(expr))
+                    .collect::<Result<Vec<_>>>()?;
+                let carried_input = carry_dml_input(source, &target_relation, &mut [])?;
+                source = carried_input.source;
+                projected_exprs.extend(carried_input.junk);
+                carried = Some(carried_input.carried);
+                projected_exprs.extend(reads.take_passthrough());
+                source = project(source, projected_exprs)?;
+                let context = reads.dml_context(source.schema(), target_width)?;
+                let output = returning_output(
+                    exprs,
+                    &labels,
+                    context.eval_schema(),
+                    source.schema().metadata().clone(),
                 )?;
-                target_select_rights =
-                    target_select_rights.and(TargetSelectRights::reading_and_recording(
-                        &read_relation,
-                        &logical_exprs,
-                        &mut target_read_columns,
-                    )?);
+                returning_context = Some(context);
+                output
+            } else {
+                let mut logical_exprs = bound.exprs;
                 if let Some(target) = view_target {
                     logical_exprs = substitute_bound_view_returning(
                         logical_exprs,
-                        binding_source,
+                        &binding,
                         target,
                         source.schema(),
-                        table_schema.fields().len(),
+                        target_width,
                     )?;
                 }
                 let target_column_names = table_schema
@@ -3353,17 +3268,18 @@ impl SqlToRel<'_> {
                 projected_exprs.extend(passthrough_exprs);
                 source = project(source, projected_exprs)?;
                 source = project_with_lifted_exprs(source, lifted_exprs)?;
-
-                let fields = exprlist_to_fields(rewritten.iter(), &source)?;
-                let schema = Arc::new(DFSchema::new_with_metadata(
-                    fields,
+                let written_row =
+                    written_row_schema(source.schema(), table_source.schema().as_ref())?;
+                returning_output(
+                    rewritten,
+                    &labels,
+                    &written_row,
                     source.schema().metadata().clone(),
-                )?);
-                returning_col_names =
-                    Some(schema.fields().iter().map(|f| f.name().clone()).collect());
-                returning_output_schema = Some(schema);
-                returning_exprs = Some(rewritten);
-            }
+                )?
+            };
+            returning_col_names = Some(labels);
+            returning_exprs = Some(output.0);
+            returning_output_schema = Some(output.1);
         }
 
         let carried = match carried {
@@ -3403,6 +3319,9 @@ impl SqlToRel<'_> {
         }
         if let Some(ret_exprs) = returning_exprs {
             dml = dml.with_returning_exprs(ret_exprs);
+        }
+        if let Some(context) = returning_context {
+            dml = dml.with_returning_context(context);
         }
         if let Some(output_schema) = returning_output_schema {
             dml = dml.with_output_schema(output_schema);
@@ -3568,6 +3487,113 @@ impl SqlToRel<'_> {
         Ok(row)
     }
 
+    /// A MERGE whose dialect draws each sequence once per row of a statement
+    /// ([`ContextProvider::row_sequence_draw`]): every sequence its clauses
+    /// draw, written as NEXTVAL or the default of a column an INSERT arm
+    /// leaves to its sequence or identity, becomes one column of `source`,
+    /// drawn once for each source row whatever the row's action, a matched
+    /// row and a row no arm takes included, and read by every clause that
+    /// draws it (astrm FACTS_BATCH2_ORA_CKPSI F-27 102-105). In any other
+    /// dialect, and for a MERGE that draws no sequence, `source` and
+    /// `clauses` as they are.
+    fn draw_merge_sequences_per_source_row(
+        &self,
+        source: LogicalPlan,
+        clauses: Vec<MergeClause>,
+    ) -> Result<(LogicalPlan, Vec<MergeClause>)> {
+        let mut draws: Vec<(String, Expr)> = Vec::new();
+        let mut read_draws = |expr: Expr| -> Result<Expr> {
+            expr.transform_up(|expr| {
+                let Some(sequence) = self.context_provider.row_sequence_draw(&expr) else {
+                    return Ok(Transformed::no(expr));
+                };
+                let position = match draws.iter().position(|(drawn, _)| *drawn == sequence)
+                {
+                    Some(position) => position,
+                    None => {
+                        draws.push((sequence, expr));
+                        draws.len() - 1
+                    }
+                };
+                Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                    format!("{MERGE_SEQUENCE_DRAW_PREFIX}{position}"),
+                ))))
+            })
+            .map(|transformed| transformed.data)
+        };
+        let mut read_clauses = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            let predicate = clause.predicate.map(&mut read_draws).transpose()?;
+            let action = match clause.action {
+                MergeAction::Insert(insert) => {
+                    let kind = match insert.kind {
+                        MergeInsertKind::Values(rows) => {
+                            let mut read_rows = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                read_rows.push(
+                                    row.into_iter()
+                                        .map(&mut read_draws)
+                                        .collect::<Result<Vec<_>>>()?,
+                                );
+                            }
+                            MergeInsertKind::Values(read_rows)
+                        }
+                        MergeInsertKind::Row => MergeInsertKind::Row,
+                    };
+                    MergeAction::Insert(MergeInsertExpr {
+                        kind,
+                        insert_predicate: insert
+                            .insert_predicate
+                            .map(&mut read_draws)
+                            .transpose()?,
+                        ..insert
+                    })
+                }
+                MergeAction::Update(update) => {
+                    let mut assignments = Vec::with_capacity(update.assignments.len());
+                    for assignment in update.assignments {
+                        assignments.push(MergeAssignment {
+                            target: assignment.target,
+                            value: read_draws(assignment.value)?,
+                        });
+                    }
+                    MergeAction::Update(MergeUpdateExpr {
+                        assignments,
+                        update_predicate: update
+                            .update_predicate
+                            .map(&mut read_draws)
+                            .transpose()?,
+                        delete_predicate: update
+                            .delete_predicate
+                            .map(&mut read_draws)
+                            .transpose()?,
+                    })
+                }
+                action @ (MergeAction::Delete | MergeAction::DoNothing) => action,
+            };
+            read_clauses.push(MergeClause {
+                clause_kind: clause.clause_kind,
+                predicate,
+                action,
+            });
+        }
+        if draws.is_empty() {
+            return Ok((source, read_clauses));
+        }
+        let mut columns = source
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect::<Vec<_>>();
+        columns.extend(draws.into_iter().enumerate().map(|(position, (_, draw))| {
+            draw.alias(format!("{MERGE_SEQUENCE_DRAW_PREFIX}{position}"))
+        }));
+        let source =
+            LogicalPlan::Projection(Projection::try_new(columns, Arc::new(source))?);
+        Ok((source, read_clauses))
+    }
+
     fn lower_merge_object_name(&self, name: ObjectName) -> Result<Vec<String>> {
         name.0
             .into_iter()
@@ -3617,9 +3643,20 @@ impl SqlToRel<'_> {
         output: Option<&ast::OutputClause>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
-        if output.is_some() {
-            return not_impl_err!("MERGE OUTPUT/RETURNING not supported");
-        }
+        let returning = match output {
+            None => None,
+            Some(ast::OutputClause::Returning {
+                select_items,
+                row_aliases,
+                ..
+            }) => Some(ReturningList {
+                items: select_items,
+                row_aliases: row_aliases.as_deref().unwrap_or_default(),
+            }),
+            Some(ast::OutputClause::Output { .. }) => {
+                return not_impl_err!("MERGE OUTPUT is not supported");
+            }
+        };
 
         // A MERGE into an automatically updatable view retargets onto the
         // view's base relation, as PostgreSQL's rewriteTargetView does: the
@@ -3840,11 +3877,43 @@ impl SqlToRel<'_> {
                 ),
                 ast::MergeClauseKind::Matched => (&binding_join_schema, &join_schema),
             };
+            // ROWNUM written in a WHEN clause numbers no rows: it is the
+            // NUMBER 0 on every row (astrm FACTS_BATCH2_ORA_ARB F-01 31).
+            let clause_rows = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(clause_schema.clone()),
+            });
             let mut normalize_expr = |sql_expr: SQLExpr| -> Result<Expr> {
-                normalize_expr_in(sql_expr, clause_schema)
+                let numbered = self.number_dml_rows(clause_rows.clone(), &[&sql_expr])?;
+                let Some(counter) = RowCounter::of(&numbered)
+                    .map(|numbered| Arc::clone(numbered.counter_field()))
+                else {
+                    return normalize_expr_in(sql_expr, clause_schema);
+                };
+                let zero = match self.context_provider.plan_number_literal("0", false)? {
+                    Some(zero) => zero,
+                    None => Expr::Literal(ScalarValue::Int64(Some(0)), None),
+                };
+                normalize_expr_in(sql_expr, numbered.schema())?
+                    .transform_up(|expr| match &expr {
+                        Expr::Column(column)
+                            if column.relation.is_none()
+                                && column.name == *counter.name() =>
+                        {
+                            Ok(Transformed::yes(zero.clone()))
+                        }
+                        _ => Ok(Transformed::no(expr)),
+                    })
+                    .map(|transformed| transformed.data)
             };
+            // `WHEN ... AND` requires a boolean; a bare `ON` is planned as
+            // written, as PostgreSQL leaves it uncoerced.
             let predicate = match clause.predicate {
-                Some(predicate) => Some(normalize_expr(predicate)?),
+                Some(predicate) => Some(self.plan_condition_expr(
+                    normalize_expr(predicate)?,
+                    "WHEN",
+                    value_schema,
+                )?),
                 None => None,
             };
 
@@ -3998,6 +4067,8 @@ impl SqlToRel<'_> {
                 action,
             });
         }
+        let (source_plan, mut merge_clauses) =
+            self.draw_merge_sequences_per_source_row(source_plan, merge_clauses)?;
 
         // The join condition, an arm's condition and an UPDATE arm's
         // assignments are where a target column can be named; an arm that
@@ -4042,6 +4113,58 @@ impl SqlToRel<'_> {
             check_option = crate::view_dml::bind_check_option(target)?;
         }
 
+        // RETURNING reads the target's row as the row's action left it, the
+        // source row the action joined, and the action itself.
+        let mut target_select_rights = target_select_rights;
+        let mut planned_returning = None;
+        if let Some(returning) = returning {
+            let binding = LogicalPlanBuilder::from(
+                view_scope.clone().unwrap_or_else(|| target_plan.clone()),
+            )
+            .cross_join(source_plan.clone())?
+            .build()?;
+            let scope = ReturningScope {
+                binding: &binding,
+                target: target_relation.clone(),
+                target_width: view_target
+                    .as_ref()
+                    .map_or(target_width, |target| target.read_expressions.len()),
+                statement: ReturningStatement::Merge,
+            };
+            let bound = self.bind_returning(&scope, returning, planner_context)?;
+            target_select_rights = target_select_rights.and(
+                bound.record_target_reads(&target_relation, &mut target_read_columns)?,
+            );
+            let view_reads = view_target
+                .as_ref()
+                .map(|target| view_row_reads(target, target_plan.schema(), target_width))
+                .transpose()?;
+            let base_row = DFSchema::try_from(Arc::clone(&target_schema))?;
+            let mut reads = ReturningReads::new(
+                &scope,
+                &bound.rows,
+                bound.dual_image,
+                &base_row,
+                None,
+                view_reads,
+                self.merge_action_function(),
+                0,
+            )?;
+            let exprs = bound
+                .exprs
+                .into_iter()
+                .map(|expr| reads.read_item(expr))
+                .collect::<Result<Vec<_>>>()?;
+            let context = reads.merge_context()?;
+            let (exprs, output_schema) = returning_output(
+                exprs,
+                &bound.labels,
+                context.eval_schema(),
+                HashMap::new(),
+            )?;
+            planned_returning = Some((bound.labels, exprs, context, output_schema));
+        }
+
         let mut merge = Merge::new(
             table_ref,
             Arc::new(target_plan),
@@ -4052,6 +4175,12 @@ impl SqlToRel<'_> {
         );
         merge.check_option = check_option;
         merge.target_read_columns = Some(target_read_columns);
+        if let Some((labels, exprs, context, output_schema)) = planned_returning {
+            merge.returning_columns = Some(labels);
+            merge.returning_exprs = Some(exprs);
+            merge.returning_context = Some(context);
+            merge.output_schema = output_schema;
+        }
         Ok(LogicalPlan::Merge(merge))
     }
 
@@ -4205,15 +4334,18 @@ impl SqlToRel<'_> {
         assignments: &[Assignment],
         from: Option<&TableWithJoins>,
         predicate_expr: Option<&SQLExpr>,
-        returning: Option<&[SelectItem]>,
+        returning: Option<ReturningList<'_>>,
         view_target: Option<&ViewDmlTarget>,
+        rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         // A write on an automatically updatable view retargets onto its base
         // relation before planning, so defaults, hidden row identity and
         // RETURNING all resolve against the base relation. The recursion
         // terminates because the retargeted statement names a base table.
-        if let TableFactor::Table { name, .. } = &table.relation
+        // The rows a rule reads are the view's own.
+        if !rule.plans_rows()
+            && let TableFactor::Table { name, .. } = &table.relation
             && let Some(view_target) = self
                 .context_provider
                 .resolve_dml_view_target(name, DmlViewEvent::Update)?
@@ -4223,7 +4355,7 @@ impl SqlToRel<'_> {
                 table,
                 assignments,
                 predicate_expr,
-                returning,
+                returning.map(|returning| returning.items),
             )
             .map_err(|failure| {
                 self.context_provider
@@ -4234,8 +4366,9 @@ impl SqlToRel<'_> {
                 &rewritten.assignments,
                 from,
                 rewritten.predicate.as_ref(),
-                rewritten.returning.as_deref(),
+                rewritten_returning(rewritten.returning.as_deref(), returning),
                 Some(&view_target),
+                rule,
                 outer_planner_context,
             )?;
             let check_option = crate::view_dml::bind_check_option(&view_target)?;
@@ -4353,11 +4486,12 @@ impl SqlToRel<'_> {
             Ok(())
         };
 
-        // Build scan, join with from table if it exists.
-        let mut scan = mark_dml_result_relation(
-            self.plan_table_with_joins_ref(table, &mut planner_context)?,
-            TableScan::into_update_delete_target,
-        )?;
+        // Build scan, join with from table if it exists. The rows a rule
+        // reads are read, not updated.
+        let mut scan = self.plan_table_with_joins_ref(table, &mut planner_context)?;
+        if !rule.plans_rows() {
+            scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
+        }
         scan = apply_bound_view_row_restrictions(
             scan,
             view_target.map_or(&[], |target| target.row_restrictions.as_slice()),
@@ -4369,6 +4503,20 @@ impl SqlToRel<'_> {
             scan = LogicalPlanBuilder::from(scan).cross_join(right)?.build()?;
             planner_context.set_outer_from_schema(old_outer_from_schema);
         }
+        let (joined, rule_rows) =
+            self.join_rule_rows(scan, rule.scope, &mut planner_context)?;
+        scan = joined;
+        // Oracle's ROWNUM in the WHERE clause or the SET list numbers the
+        // target rows, and the SET list reads the number each row took.
+        let written: Vec<&SQLExpr> = predicate_expr
+            .into_iter()
+            .chain(assignments.iter().map(|assignment| &assignment.value))
+            .collect();
+        scan = self.number_dml_rows(scan, &written)?;
+        let read_rule_rows = |expr: Expr| match &rule_rows {
+            Some(rows) => rows.read_in_place(expr),
+            None => Ok(expr),
+        };
 
         // Process each assignment
         for assign in assignments {
@@ -4519,19 +4667,29 @@ impl SqlToRel<'_> {
         let mut source = match predicate_expr {
             None => scan,
             Some(predicate_expr) => {
+                let statement_scan = rule_rows
+                    .as_ref()
+                    .map_or(&scan, |rows| rows.binding_scan());
                 let binding_scope = view_target
                     .map(|target| {
-                        view_expression_scope(&scan, table_schema.fields().len(), target)
+                        view_expression_scope(
+                            statement_scan,
+                            table_schema.fields().len(),
+                            target,
+                        )
                     })
                     .transpose()?;
                 let binding_schema = binding_scope
                     .as_ref()
-                    .map_or_else(|| scan.schema(), LogicalPlan::schema);
+                    .map_or_else(|| statement_scan.schema(), LogicalPlan::schema);
                 let mut filter_expr = self.sql_to_expr_ref(
                     predicate_expr,
                     binding_schema,
                     &mut planner_context,
                 )?;
+                filter_expr =
+                    self.plan_condition_expr(filter_expr, "WHERE", binding_schema)?;
+                filter_expr = read_rule_rows(filter_expr)?;
                 target_select_rights = TargetSelectRights::reading_and_recording(
                     &read_relation,
                     [&filter_expr],
@@ -4552,7 +4710,7 @@ impl SqlToRel<'_> {
                     &[&[scan.schema()]],
                     &[using_columns.into()],
                 )?;
-                LogicalPlan::Filter(Filter::try_new(filter_expr, Arc::new(scan))?)
+                self.qualify_dml_rows(scan, filter_expr)?
             }
         };
 
@@ -4561,9 +4719,11 @@ impl SqlToRel<'_> {
                 view_expression_scope(&source, table_schema.fields().len(), target)
             })
             .transpose()?;
-        let assignment_schema = assignment_scope
-            .as_ref()
-            .map_or_else(|| source.schema(), LogicalPlan::schema);
+        let assignment_schema = match (&assignment_scope, &rule_rows) {
+            (Some(scope), _) => scope.schema(),
+            (None, Some(rows)) => rows.binding_scan().schema(),
+            (None, None) => source.schema(),
+        };
 
         // The columns the SET list assigns, self-assignments and DEFAULT
         // included, in table order: PostgreSQL's updated columns, which
@@ -4591,11 +4751,11 @@ impl SqlToRel<'_> {
                 if let Some(path_assignments) = path_assign_map.remove(field.name()) {
                     let mut base = stored_column();
                     for (path, value) in path_assignments {
-                        let mut value = self.sql_to_expr_ref(
+                        let mut value = read_rule_rows(self.sql_to_expr_ref(
                             value,
                             assignment_schema,
                             &mut planner_context,
-                        )?;
+                        )?)?;
                         target_select_rights = target_select_rights.and(
                             TargetSelectRights::reading_and_recording(
                                 &read_relation,
@@ -4626,7 +4786,7 @@ impl SqlToRel<'_> {
                                     source.schema(),
                                     table_schema.fields().len(),
                                 ),
-                                None => Ok(expr),
+                                None => read_rule_rows(expr),
                             }
                         };
                         base = self.plan_assignment_target_with_reads(
@@ -4665,11 +4825,11 @@ impl SqlToRel<'_> {
                             .cast_to(field.data_type(), &DFSchema::empty())?
                     }
                     Some(new_value) => {
-                        let mut expr = self.sql_to_expr_ref(
+                        let mut expr = read_rule_rows(self.sql_to_expr_ref(
                             new_value.as_ref(),
                             assignment_schema,
                             &mut planner_context,
-                        )?;
+                        )?)?;
                         target_select_rights = target_select_rights.and(
                             TargetSelectRights::reading_and_recording(
                                 &read_relation,
@@ -4735,6 +4895,42 @@ impl SqlToRel<'_> {
                 projected_exprs[position] = value.alias(field.name());
             }
         }
+        // A rule fired by the update reads each updated row as OLD and the
+        // row the update writes in its place as NEW.
+        let rule_values = || {
+            let (old, new): (Vec<_>, Vec<_>) = table_schema
+                .fields()
+                .iter()
+                .zip(projected_exprs.iter())
+                .filter(|(field, _)| !is_system_column(field))
+                .map(|(field, value)| {
+                    (
+                        (
+                            field.name().clone(),
+                            Expr::Column(Column::new(
+                                Some(target_relation.clone()),
+                                field.name(),
+                            )),
+                        ),
+                        (field.name().clone(), expression_without_alias(value)),
+                    )
+                })
+                .unzip();
+            RuleRowValues::new(old, new)
+        };
+        match rule.mode {
+            DmlRuleMode::Rows => return rule_values().rows_over(source),
+            DmlRuleMode::Unclaimed(conditions) => {
+                let values = rule_values();
+                source = self.keep_unclaimed_rows(
+                    source,
+                    conditions,
+                    &values,
+                    &mut planner_context,
+                )?;
+            }
+            DmlRuleMode::Write => {}
+        }
         if preserve_view_old {
             projected_exprs.extend(table_schema.fields().iter().enumerate().map(
                 |(index, field)| {
@@ -4750,101 +4946,118 @@ impl SqlToRel<'_> {
         let mut returning_exprs = None;
         let mut returning_col_names = None;
         let mut output_schema = None;
-        if let Some(returning_items) = returning {
-            let returning_scope = view_target
-                .map(|target| {
-                    view_expression_scope(&source, table_schema.fields().len(), target)
-                })
-                .transpose()?;
-            let returning_source = returning_scope.as_ref().unwrap_or(&source);
-            let prepared = self.prepare_select_exprs_ref(
-                returning_source,
-                returning_items,
-                false,
-                &mut planner_context,
-            )?;
-            let returning_target_schema = view_target
-                .map(|target| view_public_schema(returning_source, target))
-                .transpose()?;
-            let returning_target = returning_target_schema
-                .as_ref()
-                .unwrap_or_else(|| table_schema.as_ref());
-            let mut logical_exprs = expand_returning_select_exprs(
-                prepared,
-                returning_target,
-                &view_target.map_or_else(
-                    || target_relation.clone(),
-                    |target| TableReference::bare(target.view_name.clone()),
-                ),
-                &joined_relation_columns(
-                    returning_source,
-                    returning_target.fields().len(),
-                )?,
-            )?;
-            target_select_rights =
-                target_select_rights.and(TargetSelectRights::reading_and_recording(
-                    &read_relation,
-                    &logical_exprs,
-                    &mut target_read_columns,
-                )?);
-            if let Some(target) = view_target {
-                logical_exprs = substitute_bound_view_returning(
-                    logical_exprs,
-                    returning_source,
-                    target,
-                    source.schema(),
-                    table_schema.fields().len(),
-                )?;
-            }
-
-            let target_column_names = table_schema
-                .fields()
-                .iter()
-                .map(|f| f.name().to_string())
-                .collect::<HashSet<_>>();
-            let (rewritten_returning_exprs, passthrough_exprs) =
-                rewrite_update_returning_exprs(
-                    logical_exprs,
-                    source.schema(),
-                    &target_column_names,
-                    &target_relation,
-                )?;
-            let (rewritten_returning_exprs, lifted_exprs) =
-                lift_subquery_returning_exprs(
-                    rewritten_returning_exprs,
-                    passthrough_exprs.len(),
-                )?;
-
-            if !preserve_view_old {
-                let carried_input =
-                    carry_dml_input(source, &target_relation, &mut projected_exprs)?;
-                source = carried_input.source;
-                projected_exprs.extend(carried_input.junk);
-                carried = carried_input.carried;
-            }
-            projected_exprs.extend(passthrough_exprs);
-            source = project(source, projected_exprs)?;
-            source = project_with_lifted_exprs(source, lifted_exprs)?;
-
-            let written_row =
-                written_row_schema(source.schema(), table_source.schema().as_ref())?;
-            let fields = rewritten_returning_exprs
-                .iter()
-                .map(|expr| expr.to_field(&written_row))
+        let mut returning_context = None;
+        if let Some(returning) = returning {
+            let target_width = table_schema.fields().len();
+            let binding = match (view_target, &rule_rows) {
+                (Some(target), _) => view_expression_scope(&source, target_width, target)?,
+                (None, Some(rows)) => rows.binding_plan(&source)?,
+                (None, None) => source.clone(),
+            };
+            let scope = ReturningScope {
+                binding: &binding,
+                target: read_relation.clone(),
+                target_width: view_target
+                    .map_or(target_width, |target| target.read_expressions.len()),
+                statement: ReturningStatement::Update,
+            };
+            let mut bound = self.bind_returning(&scope, returning, &mut planner_context)?;
+            bound.exprs = bound
+                .exprs
+                .into_iter()
+                .map(read_rule_rows)
                 .collect::<Result<Vec<_>>>()?;
-            let returning_output_schema = Arc::new(DFSchema::new_with_metadata(
-                fields,
-                source.schema().metadata().clone(),
-            )?);
-            returning_col_names = Some(
-                returning_output_schema
+            target_select_rights = target_select_rights.and(
+                bound.record_target_reads(&read_relation, &mut target_read_columns)?,
+            );
+            let view_reads = view_target
+                .map(|target| view_row_reads(target, source.schema(), target_width))
+                .transpose()?;
+            let labels = bound.labels;
+            let output = if bound.dual_image {
+                let mut reads = ReturningReads::new(
+                    &scope,
+                    &bound.rows,
+                    true,
+                    &table_schema,
+                    None,
+                    view_reads,
+                    None,
+                    0,
+                )?;
+                let exprs = bound
+                    .exprs
+                    .into_iter()
+                    .map(|expr| reads.read_item(expr))
+                    .collect::<Result<Vec<_>>>()?;
+                if !preserve_view_old {
+                    let carried_input =
+                        carry_dml_input(source, &target_relation, &mut projected_exprs)?;
+                    source = carried_input.source;
+                    projected_exprs.extend(carried_input.junk);
+                    carried = carried_input.carried;
+                }
+                projected_exprs.extend(reads.take_passthrough());
+                source = project(source, projected_exprs)?;
+                let context = reads.dml_context(source.schema(), target_width)?;
+                let output = returning_output(
+                    exprs,
+                    &labels,
+                    context.eval_schema(),
+                    source.schema().metadata().clone(),
+                )?;
+                returning_context = Some(context);
+                output
+            } else {
+                let mut logical_exprs = bound.exprs;
+                if let Some(target) = view_target {
+                    logical_exprs = substitute_bound_view_returning(
+                        logical_exprs,
+                        &binding,
+                        target,
+                        source.schema(),
+                        target_width,
+                    )?;
+                }
+                let target_column_names = table_schema
                     .fields()
                     .iter()
-                    .map(|f| f.name().clone())
-                    .collect(),
-            );
-            output_schema = Some(returning_output_schema);
-            returning_exprs = Some(rewritten_returning_exprs);
+                    .map(|f| f.name().to_string())
+                    .collect::<HashSet<_>>();
+                let (rewritten_returning_exprs, passthrough_exprs) =
+                    rewrite_update_returning_exprs(
+                        logical_exprs,
+                        source.schema(),
+                        &target_column_names,
+                        &target_relation,
+                    )?;
+                let (rewritten_returning_exprs, lifted_exprs) =
+                    lift_subquery_returning_exprs(
+                        rewritten_returning_exprs,
+                        passthrough_exprs.len(),
+                    )?;
+                if !preserve_view_old {
+                    let carried_input =
+                        carry_dml_input(source, &target_relation, &mut projected_exprs)?;
+                    source = carried_input.source;
+                    projected_exprs.extend(carried_input.junk);
+                    carried = carried_input.carried;
+                }
+                projected_exprs.extend(passthrough_exprs);
+                source = project(source, projected_exprs)?;
+                source = project_with_lifted_exprs(source, lifted_exprs)?;
+                let written_row =
+                    written_row_schema(source.schema(), table_source.schema().as_ref())?;
+                returning_output(
+                    rewritten_returning_exprs,
+                    &labels,
+                    &written_row,
+                    source.schema().metadata().clone(),
+                )?
+            };
+            returning_col_names = Some(labels);
+            returning_exprs = Some(output.0);
+            output_schema = Some(output.1);
         } else {
             if !preserve_view_old {
                 let carried_input =
@@ -4872,6 +5085,9 @@ impl SqlToRel<'_> {
         if let Some(ret_exprs) = returning_exprs {
             dml = dml.with_returning_exprs(ret_exprs);
         }
+        if let Some(context) = returning_context {
+            dml = dml.with_returning_context(context);
+        }
         if let Some(schema) = output_schema {
             dml = dml.with_output_schema(schema);
         }
@@ -4879,9 +5095,13 @@ impl SqlToRel<'_> {
         Ok(plan)
     }
 
-    fn insert_statement_to_plan_ref(
+    /// An INSERT statement, shaped by `rule` when the rule system plans it.
+    /// Its RETURNING list is planned when `plans_returning`.
+    pub(crate) fn insert_statement_to_plan_ref(
         &self,
         insert: &Insert,
+        rule: DmlRulePlanning<'_>,
+        plans_returning: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         if insert.error_logging.is_some() {
@@ -4909,6 +5129,21 @@ impl SqlToRel<'_> {
             }
             None => None,
         };
+        let dupkey_indexes = crate::dml_front::dupkey_hint_indexes(
+            self.context_provider,
+            &insert.hints,
+            &|name| self.names_dml_target(name, table_name, insert.table_alias.as_ref()),
+        );
+        let conflict = match (on_conflict, dupkey_indexes.as_deref()) {
+            (Some(clause), None) => Some(InsertConflict::Clause(clause)),
+            (None, Some(indexes)) => Some(InsertConflict::IgnoreOnIndex(indexes)),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return plan_err!(
+                    "an INSERT takes IGNORE_ROW_ON_DUPKEY_INDEX or ON CONFLICT, not both"
+                );
+            }
+        };
         if insert.ignore {
             return plan_err!("Insert-ignore clause not supported");
         }
@@ -4926,20 +5161,23 @@ impl SqlToRel<'_> {
 
         let is_overriding_system =
             matches!(insert.overriding, Some(OverridingKind::SystemValue));
+        let returning =
+            returning_clause_items(insert.returning.as_ref()).filter(|_| plans_returning);
         let mut plan = if let Some(source) = &insert.source {
             self.insert_to_plan_ref(
                 table_name,
                 &insert.columns,
                 insert.column_targets.as_deref(),
-                source.as_ref(),
+                InsertSource::Query(source.as_ref()),
                 insert.overwrite,
                 insert.replace_into,
-                on_conflict,
-                returning_clause_items(insert.returning.as_ref())?,
+                conflict,
+                returning,
                 insert.table_alias.as_ref(),
                 insert.overriding.as_ref(),
                 &[],
                 None,
+                rule,
                 planner_context,
             )?
         } else {
@@ -4948,8 +5186,10 @@ impl SqlToRel<'_> {
                 &insert.columns,
                 insert.overwrite,
                 insert.replace_into,
-                on_conflict,
+                conflict,
+                returning,
                 insert.table_alias.as_ref(),
+                rule,
                 planner_context,
             )?
         };
@@ -4958,6 +5198,18 @@ impl SqlToRel<'_> {
             dml.overriding_system_value = true;
         }
         Ok(plan)
+    }
+
+    /// Whether `name`, folded as the dialect folds it, names a DML statement's
+    /// target written as `table` with `alias`: the alias when there is one,
+    /// which hides the table's own name, else the table's name without its
+    /// schema.
+    fn names_dml_target(&self, name: &str, table: &ObjectName, alias: Option<&Ident>) -> bool {
+        let written = match alias {
+            Some(alias) => Some(alias),
+            None => table.0.last().and_then(|part| part.as_ident()),
+        };
+        written.is_some_and(|written| self.ident_normalizer.normalize(written.clone()) == name)
     }
 
     /// An OraDB object table takes a VALUES row of one value of its object
@@ -5061,35 +5313,42 @@ impl SqlToRel<'_> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn insert_to_plan_ref(
+    pub(crate) fn insert_to_plan_ref(
         &self,
         table_name: &ObjectName,
         columns: &[Ident],
         column_targets: Option<&[ColumnTarget]>,
-        source: &Query,
+        source: InsertSource<'_>,
         overwrite: bool,
         replace_into: bool,
-        on_conflict: Option<&SqlOnConflict>,
-        returning: Option<&[SelectItem]>,
+        conflict: Option<InsertConflict<'_>>,
+        returning: Option<ReturningList<'_>>,
         table_alias: Option<&Ident>,
         overriding: Option<&OverridingKind>,
         view_column_defaults: &[(String, BoundSqlExpression)],
         view_target: Option<&ViewDmlTarget>,
+        rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        let written_query = match source {
+            InsertSource::Query(query) => Some(query),
+            InsertSource::Rows(_) => None,
+        };
         // An insert into an automatically updatable view retargets onto its
         // base relation, with the column list materialized so the base
-        // relation's own defaults fill the unwritten columns.
-        if let Some(view_target) = self
-            .context_provider
-            .resolve_dml_view_target(table_name, DmlViewEvent::Insert)?
+        // relation's own defaults fill the unwritten columns. The rows a rule
+        // reads are the view's own.
+        if !rule.plans_rows()
+            && let Some(view_target) = self
+                .context_provider
+                .resolve_dml_view_target(table_name, DmlViewEvent::Insert)?
         {
             let rewritten = crate::view_dml::rewrite_insert(
                 &view_target,
                 table_name,
                 columns,
-                Some(source),
-                returning,
+                written_query,
+                returning.map(|returning| returning.items),
                 !self.context_provider.insert_targets_every_column(),
             )
             .map_err(|failure| {
@@ -5103,12 +5362,13 @@ impl SqlToRel<'_> {
                 source,
                 overwrite,
                 replace_into,
-                on_conflict,
-                rewritten.returning.as_deref(),
+                conflict,
+                rewritten_returning(rewritten.returning.as_deref(), returning),
                 table_alias,
                 overriding,
                 &rewritten.column_defaults,
                 Some(&view_target),
+                rule,
                 outer_planner_context,
             )?;
             let check_option = crate::view_dml::bind_check_option(&view_target)?;
@@ -5119,14 +5379,17 @@ impl SqlToRel<'_> {
         // generation expression's), a GENERATED ALWAYS identity takes a write
         // only under an OVERRIDING clause, and an ON CONFLICT DO UPDATE
         // recomputes the stored generated columns as part of the statement
-        // that changes their inputs.
-        crate::dml_front::reject_insert_generated_writes(
-            self.context_provider,
-            table_name,
-            columns,
-            Some(source),
-            overriding,
-        )?;
+        // that changes their inputs. Rows planned before they reach here were
+        // checked where their values were written.
+        if let Some(query) = written_query {
+            crate::dml_front::reject_insert_generated_writes(
+                self.context_provider,
+                table_name,
+                columns,
+                Some(query),
+                overriding,
+            )?;
+        }
         let generated_columns =
             self.context_provider.dml_generated_columns(table_name)?;
         let overriding_user_value = matches!(overriding, Some(OverridingKind::UserValue));
@@ -5151,14 +5414,17 @@ impl SqlToRel<'_> {
             .filter(|field| !is_system_column(field))
             .map(|field| field.name().clone())
             .collect();
-        let object_row_source = self.object_table_row_source(
-            table_source.schema().as_ref(),
-            columns,
-            column_targets,
-            source,
-            outer_planner_context,
-        )?;
-        let source = object_row_source.as_ref().unwrap_or(source);
+        let object_row_source = match written_query {
+            Some(query) => self.object_table_row_source(
+                table_source.schema().as_ref(),
+                columns,
+                column_targets,
+                query,
+                outer_planner_context,
+            )?,
+            None => None,
+        };
+        let written_query = object_row_source.as_ref().or(written_query);
         // A positional VALUES list shorter than the table writes its leading
         // columns and leaves the rest to their defaults, exactly as a column
         // list naming those columns would, so it is planned as that list,
@@ -5166,14 +5432,33 @@ impl SqlToRel<'_> {
         // check below refuses it. Rows of unequal width are refused by the
         // values relation itself.
         let pads_narrow_rows = !self.context_provider.insert_targets_every_column();
-        let implied_columns: Vec<Ident> = match source.body.as_ref() {
-            SetExpr::Values(values)
+        // A `NEW.*` or `OLD.*` item of a rule action's VALUES row fills one
+        // position per column of the rule's rows.
+        let wildcard_width = |name: &ObjectName| -> Option<usize> {
+            let rows = rule.scope?.rows.plan().schema();
+            let Ok(relation) = self.object_name_to_table_reference(name.clone()) else {
+                return None;
+            };
+            let width = rows
+                .iter()
+                .filter(|(qualifier, _)| {
+                    qualifier.is_some_and(|qualifier| qualifier.resolved_eq(&relation))
+                })
+                .count();
+            (width > 0).then_some(width)
+        };
+        let written_values = written_query.and_then(|query| match query.body.as_ref() {
+            SetExpr::Values(values) => Some(values),
+            _ => None,
+        });
+        let implied_columns: Vec<Ident> = match written_values {
+            Some(values)
                 if pads_narrow_rows && columns.is_empty() && column_targets.is_none() =>
             {
                 values
                     .rows
                     .first()
-                    .map(Vec::len)
+                    .map(|row| crate::dml_front::values_row_width(row, &wildcard_width))
                     .filter(|&width| width < positional_columns.len())
                     .map(|width| {
                         positional_columns[..width]
@@ -5204,10 +5489,16 @@ impl SqlToRel<'_> {
         // target shape unchanged.
         // A subscript or field target (`f2[1]`, `f3.if1`) never resolves to
         // the column's default: the planner refuses `DEFAULT` in such a slot.
-        let written_columns = if column_targets.is_some() {
-            None
-        } else {
-            crate::dml_front::insert_written_columns(columns, source, &positional_columns)
+        let written_columns = match written_query {
+            Some(query) if column_targets.is_none() => {
+                crate::dml_front::insert_written_columns(
+                    columns,
+                    query,
+                    &positional_columns,
+                    &wildcard_width,
+                )
+            }
+            _ => None,
         };
 
         // Get insert fields and target table's value indices
@@ -5357,26 +5648,36 @@ impl SqlToRel<'_> {
             };
 
         // A VALUES list pairs with the target columns before it is planned.
-        if let SetExpr::Values(values) = source.body.as_ref()
+        if let Some(values) = written_values
             && let Some(first) = values.rows.first()
         {
-            if values.rows.iter().any(|row| row.len() != first.len()) {
+            let width = crate::dml_front::values_row_width(first, &wildcard_width);
+            if values.rows.iter().any(|row| {
+                crate::dml_front::values_row_width(row, &wildcard_width) != width
+            }) {
                 return Err(sqlstate_datafusion_err(
                     "42601",
                     "VALUES lists must all be the same length",
                 ));
             }
-            check_insert_width(self.context_provider, first.len(), fields.len())?;
+            check_insert_width(self.context_provider, width, fields.len())?;
         }
         // Adapt source literals to their target columns — canonicalizing a
         // flexible timestamp text literal, or wrapping a value in a dialect
         // conversion — before anything below reads them.
-        let adapted_source = crate::dml_front::adapt_insert_source_values(
-            self.context_provider,
-            source,
-            &fields,
-        );
-        let source = adapted_source.as_ref().unwrap_or(source);
+        let adapted_source = written_query.and_then(|query| {
+            crate::dml_front::adapt_insert_source_values(
+                self.context_provider,
+                query,
+                &fields,
+                &wildcard_width,
+            )
+        });
+        let written_query = adapted_source.as_ref().or(written_query);
+        let written_values = written_query.and_then(|query| match query.body.as_ref() {
+            SetExpr::Values(values) => Some(values),
+            _ => None,
+        });
 
         // Projection
         // Create a new context with INSERT-specific settings, starting from the outer context to inherit CTEs
@@ -5387,12 +5688,14 @@ impl SqlToRel<'_> {
         // appears in. Without such a list, a bare placeholder in a VALUES row
         // takes the type of the column it writes, at its own ordinal.
         if !planner_context.parameter_list_is_fixed()
-            && let SetExpr::Values(ast::Values { rows, .. }) = source.body.as_ref()
+            && let Some(ast::Values { rows, .. }) = written_values
         {
             let mut param_fields = planner_context.prepare_param_data_types().to_vec();
             let mut typed_from_target = false;
             for row in rows.iter() {
-                for (idx, val) in row.iter().enumerate() {
+                let positions =
+                    crate::dml_front::values_item_positions(row, &wildcard_width);
+                for (idx, val) in positions.into_iter().zip(row.iter()) {
                     let SQLExpr::Value(ValueWithSpan {
                         value: Value::Placeholder(name),
                         span: _,
@@ -5442,7 +5745,7 @@ impl SqlToRel<'_> {
         // itself, so each slot is typed by the part it writes while it is
         // still the written expression; any other source is assembled by a
         // projection over it.
-        let assemble_values = matches!(source.body.as_ref(), SetExpr::Values(_))
+        let assemble_values = written_values.is_some()
             && value_sources
                 .iter()
                 .flatten()
@@ -5465,7 +5768,7 @@ impl SqlToRel<'_> {
         // A SELECT binds its own FROM/subqueries independently; the target
         // supplies assignment types to its still-unknown outputs afterwards.
         planner_context.set_table_schema(
-            if matches!(source.body.as_ref(), SetExpr::Values(_)) {
+            if written_values.is_some() {
                 Some(DFSchemaRef::new(DFSchema::from_unqualified_fields(
                     source_fields,
                     Default::default(),
@@ -5476,7 +5779,7 @@ impl SqlToRel<'_> {
         );
         planner_context.set_values_defaults(None);
         planner_context.set_values_assembly(None);
-        if matches!(source.body.as_ref(), SetExpr::Values(_)) {
+        if written_values.is_some() {
             let mut defaults = vec![ValuesDefault::Column(None); fields.len()];
             for (column_index, sources) in value_sources.iter().enumerate() {
                 for (slot, path) in sources {
@@ -5534,7 +5837,20 @@ impl SqlToRel<'_> {
         // The source's untyped values take the types of the columns they are
         // assigned to.
         planner_context.set_resolve_unknowns(false);
-        let source = self.query_to_plan_ref(source, &mut planner_context)?;
+        // A rule's INSERT action takes its source's rows once per row of the
+        // rule's NEW and OLD, which the source reads.
+        let source = match (written_query, rule.scope) {
+            (Some(query), Some(scope)) => {
+                self.plan_rule_action_source(query, scope, &mut planner_context)?
+            }
+            (Some(query), None) => self.query_to_plan_ref(query, &mut planner_context)?,
+            (None, _) => match source {
+                InsertSource::Rows(rows) => rows.clone(),
+                InsertSource::Query(_) => {
+                    return internal_err!("an INSERT lost the query it was written with");
+                }
+            },
+        };
         let (fields, value_sources) = if assemble_values {
             (
                 table_schema.fields().clone(),
@@ -5643,13 +5959,67 @@ impl SqlToRel<'_> {
             })
             .collect::<Result<Vec<Expr>>>()?;
         let mut source = project(source, exprs)?;
+        // A rule fired by the insert reads each inserted row as NEW: the
+        // value the statement writes to each column, and for a column it
+        // leaves to the sequence the host draws from, a draw of its own.
+        let rule_values = |source: &LogicalPlan| -> Result<RuleRowValues> {
+            let new = source
+                .schema()
+                .iter()
+                .map(|(qualifier, field)| {
+                    let written = !records_target_columns
+                        || target_col_names.iter().any(|column| column == field.name());
+                    let drawn = generated_columns
+                        .as_ref()
+                        .filter(|_| !written)
+                        .and_then(|generated| generated.explicit_default(field.name()));
+                    let value = match (
+                        drawn,
+                        table_schema.index_of_column_by_name(None, field.name()),
+                    ) {
+                        (Some(default), Some(index)) => self.assign_to_column(
+                            default,
+                            table_schema.field(index),
+                            &DFSchema::empty(),
+                        )?,
+                        _ => Expr::Column(Column::from((qualifier, field))),
+                    };
+                    Ok((field.name().clone(), value))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(RuleRowValues::new(Vec::new(), new))
+        };
+        match rule.mode {
+            DmlRuleMode::Rows => return rule_values(&source)?.rows_over(source),
+            DmlRuleMode::Unclaimed(conditions) => {
+                let values = rule_values(&source)?;
+                source = self.keep_unclaimed_rows(
+                    source,
+                    conditions,
+                    &values,
+                    &mut planner_context,
+                )?;
+            }
+            DmlRuleMode::Write => {}
+        }
 
         let mut target_read_columns = Vec::new();
-        let insert_op = match (overwrite, replace_into, on_conflict) {
+        let insert_op = match (overwrite, replace_into, conflict) {
             (false, false, None) => InsertOp::Append,
             (true, false, None) => InsertOp::Overwrite,
             (false, true, None) => InsertOp::Replace,
-            (false, false, Some(conflict)) => {
+            // The hint's index arbitrates alone, and the row it holds a key
+            // for is skipped: the statement reads no target row of its own.
+            (false, false, Some(InsertConflict::IgnoreOnIndex(indexes))) => {
+                InsertOp::WithConflictClause(OnConflict::new(
+                    Some(ConflictTarget::Index(crate::dml_front::dupkey_hint_arbiter(
+                        indexes,
+                        table_source.unique_index_arbiters(),
+                    )?)),
+                    OnConflictAction::DoNothing,
+                ))
+            }
+            (false, false, Some(InsertConflict::Clause(conflict))) => {
                 // Convert sqlparser's OnConflict to DataFusion's OnConflict
                 let (planned_conflict, widened_source) = self.plan_on_conflict(
                     conflict,
@@ -5681,11 +6051,13 @@ impl SqlToRel<'_> {
             }
         }
         let mut target_select_rights = match &insert_op {
-            // An arbiter reads the target's rows to find a conflict, and DO
-            // UPDATE reads the conflicting row.
-            InsertOp::WithConflictClause(conflict)
-                if conflict.conflict_target.is_some()
-                    || matches!(conflict.action, OnConflictAction::DoUpdate(_)) =>
+            // An arbiter the statement infers reads the target's rows to find
+            // a conflict, and DO UPDATE reads the conflicting row. Oracle's
+            // hint asks for no privilege beyond INSERT.
+            InsertOp::WithConflictClause(planned)
+                if matches!(conflict, Some(InsertConflict::Clause(_)))
+                    && (planned.conflict_target.is_some()
+                        || matches!(planned.action, OnConflictAction::DoUpdate(_))) =>
             {
                 TargetSelectRights::Required
             }
@@ -5693,87 +6065,104 @@ impl SqlToRel<'_> {
         };
 
         let mut returning_exprs = None;
-        let (returning_col_names, returning_output_schema) =
-            if let (Some(returning_items), Some(target)) = (returning, view_target) {
-                let scope =
-                    view_expression_scope(&source, table_schema.fields().len(), target)?;
-                let public_schema = view_public_schema(&scope, target)?;
-                let prepared = self.prepare_select_exprs_ref(
-                    &scope,
-                    returning_items,
-                    false,
-                    &mut planner_context,
-                )?;
-                let expressions = expand_returning_select_exprs(
-                    prepared,
-                    &public_schema,
-                    &TableReference::bare(target.view_name.clone()),
-                    &[],
-                )?;
-                target_select_rights =
-                    target_select_rights.and(TargetSelectRights::reading_and_recording(
-                        &TableReference::bare(target.view_name.clone()),
-                        &expressions,
-                        &mut target_read_columns,
-                    )?);
-                let expressions = substitute_bound_view_returning(
-                    expressions,
-                    &scope,
-                    target,
-                    source.schema(),
-                    table_schema.fields().len(),
-                )?;
-                let written_row =
-                    written_row_schema(source.schema(), table_source.schema().as_ref())?;
-                let fields = expressions
-                    .iter()
-                    .map(|expr| expr.to_field(&written_row))
-                    .collect::<Result<Vec<_>>>()
-                    .map_err(|error| {
-                        DataFusionError::Context(
-                            "derive INSERT-through-view RETURNING fields".to_string(),
-                            Box::new(error),
-                        )
-                    })?;
-                let output_schema = Arc::new(DFSchema::new_with_metadata(
-                    fields,
-                    source.schema().metadata().clone(),
-                )?);
-                let names = output_schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().clone())
-                    .collect();
-                returning_exprs = Some(expressions);
-                (Some(names), Some(output_schema))
-            } else {
-                if let Some(returning_items) = returning {
-                    target_select_rights =
-                        target_select_rights.and(self.insert_returning_select_rights(
-                            returning_items,
-                            &table_name,
-                            table_alias,
-                            &table_source,
-                            &mut outer_planner_context.clone(),
-                            &mut target_read_columns,
-                        )?);
+        let mut returning_col_names = None;
+        let mut returning_output_schema = None;
+        let mut returning_context = None;
+        if let Some(returning) = returning {
+            // RETURNING reads the inserted row under the target's name: its
+            // alias, which hides the relation's own name, or through a view
+            // the view's row.
+            let target_width = table_schema.fields().len();
+            let row_relation = match (view_target, table_alias) {
+                (Some(target), _) => TableReference::bare(target.view_name.clone()),
+                (None, Some(alias)) => {
+                    TableReference::bare(self.ident_normalizer.normalize(alias.clone()))
                 }
-                let names = returning.map(|items| {
-                    select_items_to_column_names(items, &self.ident_normalizer)
-                });
-                let schema = names
-                    .as_ref()
-                    .map(|cols| {
-                        returning_columns_to_output_schema(
-                            &table_schema,
-                            cols,
-                            source.schema().metadata(),
-                        )
-                    })
-                    .transpose()?
-                    .flatten();
-                (names, schema)
+                (None, None) => table_name.clone(),
             };
+            let binding = match view_target {
+                Some(target) => view_expression_scope(&source, target_width, target)?,
+                None => LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::new(DFSchema::try_from_qualified_schema(
+                        row_relation.clone(),
+                        &table_source.schema(),
+                    )?),
+                }),
+            };
+            let scope = ReturningScope {
+                binding: &binding,
+                target: row_relation.clone(),
+                target_width: view_target
+                    .map_or(target_width, |target| target.read_expressions.len()),
+                statement: ReturningStatement::Insert,
+            };
+            let bound = self.bind_returning(&scope, returning, outer_planner_context)?;
+            target_select_rights = target_select_rights.and(
+                bound.record_target_reads(&row_relation, &mut target_read_columns)?,
+            );
+            let written_row =
+                written_row_schema(source.schema(), table_source.schema().as_ref())?;
+            let labels = bound.labels;
+            let (exprs, schema) = match view_target {
+                Some(target) if !bound.dual_image => {
+                    let exprs = substitute_bound_view_returning(
+                        bound.exprs,
+                        &binding,
+                        target,
+                        source.schema(),
+                        target_width,
+                    )?;
+                    returning_output(
+                        exprs,
+                        &labels,
+                        &written_row,
+                        source.schema().metadata().clone(),
+                    )?
+                }
+                _ => {
+                    let view_reads = view_target
+                        .map(|target| view_row_reads(target, source.schema(), target_width))
+                        .transpose()?;
+                    let mut reads = ReturningReads::new(
+                        &scope,
+                        &bound.rows,
+                        bound.dual_image,
+                        &table_schema,
+                        Some(&written_row),
+                        view_reads,
+                        None,
+                        0,
+                    )?;
+                    let exprs = bound
+                        .exprs
+                        .into_iter()
+                        .map(|expr| reads.read_item(expr))
+                        .collect::<Result<Vec<_>>>()?;
+                    if bound.dual_image {
+                        let context = reads.dml_context(source.schema(), target_width)?;
+                        let output = returning_output(
+                            exprs,
+                            &labels,
+                            context.eval_schema(),
+                            source.schema().metadata().clone(),
+                        )?;
+                        returning_context = Some(context);
+                        output
+                    } else {
+                        returning_output(
+                            exprs,
+                            &labels,
+                            &written_row,
+                            source.schema().metadata().clone(),
+                        )?
+                    }
+                }
+            };
+            returning_col_names = Some(labels);
+            returning_exprs = Some(exprs);
+            returning_output_schema = Some(schema);
+        }
 
         let mut dml = DmlStatement::new(
             table_name,
@@ -5792,60 +6181,14 @@ impl SqlToRel<'_> {
         if let Some(ret_exprs) = returning_exprs {
             dml = dml.with_returning_exprs(ret_exprs);
         }
+        if let Some(context) = returning_context {
+            dml = dml.with_returning_context(context);
+        }
         if let Some(output_schema) = returning_output_schema {
             dml = dml.with_output_schema(output_schema);
         }
         let plan = LogicalPlan::Dml(dml);
         Ok(plan)
-    }
-
-    /// The rights an INSERT's RETURNING list needs, bound over the inserted row
-    /// as the frontend binds a table INSERT's RETURNING: every column it names
-    /// outside a subquery's own relations is the inserted row's. An authored
-    /// target alias names the row for the whole statement, so the relation's own
-    /// name no longer resolves.
-    fn insert_returning_select_rights(
-        &self,
-        returning: &[SelectItem],
-        table_name: &TableReference,
-        table_alias: Option<&Ident>,
-        table_source: &Arc<dyn TableSource>,
-        planner_context: &mut PlannerContext,
-        target_read_columns: &mut Vec<String>,
-    ) -> Result<TargetSelectRights> {
-        let row_relation = table_alias.map_or_else(
-            || table_name.clone(),
-            |alias| TableReference::bare(self.ident_normalizer.normalize(alias.clone())),
-        );
-        let row_schema = DFSchema::try_from_qualified_schema(
-            row_relation.clone(),
-            &table_source.schema(),
-        )?;
-        let mut rights = TargetSelectRights::NotRequired;
-        for item in returning {
-            let expr = match item {
-                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
-                    target_read_columns.extend(
-                        table_source
-                            .schema()
-                            .fields()
-                            .iter()
-                            .map(|field| field.name().clone()),
-                    );
-                    rights = TargetSelectRights::Required;
-                    continue;
-                }
-                SelectItem::UnnamedExpr(expr)
-                | SelectItem::ExprWithAlias { expr, .. } => expr,
-            };
-            let expr = self.sql_to_expr_ref(expr, &row_schema, planner_context)?;
-            rights = rights.and(TargetSelectRights::reading_and_recording(
-                &row_relation,
-                [&expr],
-                target_read_columns,
-            )?);
-        }
-        Ok(rights)
     }
 
     /// Converts a sqlparser OnConflict clause to a DataFusion OnConflict.
@@ -6227,6 +6570,8 @@ impl SqlToRel<'_> {
                         &combined_schema,
                         planner_context,
                     )?;
+                    let expr =
+                        self.plan_condition_expr(expr, "WHERE", &combined_schema)?;
                     record_target_read(&expr)?;
                     let mut using_columns = HashSet::new();
                     expr_to_columns(&expr, &mut using_columns)?;
@@ -6412,8 +6757,10 @@ impl SqlToRel<'_> {
         columns: &[Ident],
         overwrite: bool,
         replace_into: bool,
-        on_conflict: Option<&SqlOnConflict>,
+        conflict: Option<InsertConflict<'_>>,
+        returning: Option<ReturningList<'_>>,
         table_alias: Option<&Ident>,
+        rule: DmlRulePlanning<'_>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         // Do a table lookup to verify the table exists
@@ -6487,15 +6834,16 @@ impl SqlToRel<'_> {
             &object_name,
             columns,
             None,
-            &source,
+            InsertSource::Query(source.as_ref()),
             overwrite,
             replace_into,
-            on_conflict,
-            None,
+            conflict,
+            returning,
             table_alias,
             None,
             &[],
             None,
+            rule,
             planner_context,
         )
     }

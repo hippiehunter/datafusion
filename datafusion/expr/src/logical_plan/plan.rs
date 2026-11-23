@@ -153,63 +153,7 @@ impl Display for TableScanRowLock {
     }
 }
 
-// ============================================================================
-// MATCH_RECOGNIZE Types (Row Pattern Recognition - SQL:2016)
-// ============================================================================
-
-/// Represents a measure expression in MATCH_RECOGNIZE.
-/// Maps to MEASURES clause: `<expr> AS <alias>`
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
-pub struct MeasureExpr {
-    pub expr: Expr,
-    pub alias: String,
-}
-
-/// Represents the ROWS PER MATCH option.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum RowsPerMatchOption {
-    /// ONE ROW PER MATCH
-    OneRow,
-    /// ALL ROWS PER MATCH with optional empty matches mode
-    AllRows(Option<EmptyMatchesMode>),
-}
-
-/// Represents the empty matches mode for ALL ROWS PER MATCH.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum EmptyMatchesMode {
-    /// SHOW EMPTY MATCHES
-    Show,
-    /// OMIT EMPTY MATCHES
-    Omit,
-    /// WITH UNMATCHED ROWS
-    WithUnmatched,
-}
-
-/// Represents the AFTER MATCH SKIP option.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum AfterMatchSkipOption {
-    /// PAST LAST ROW
-    PastLastRow,
-    /// TO NEXT ROW
-    ToNextRow,
-    /// TO FIRST <symbol>
-    ToFirst(String),
-    /// TO LAST <symbol>
-    ToLast(String),
-}
-
-/// Represents a symbol in a pattern (can be named or virtual like ^ or $).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum PatternSymbol {
-    /// A named symbol, e.g. S1
-    Named(String),
-    /// Virtual symbol for start of partition (^)
-    Start,
-    /// Virtual symbol for end of partition ($)
-    End,
-}
-
-/// Represents repetition quantifiers for patterns.
+/// Represents repetition quantifiers for graph path patterns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RepetitionQuantifier {
     /// * (zero or more)
@@ -226,39 +170,6 @@ pub enum RepetitionQuantifier {
     AtMost(u32),
     /// {n,m} (between n and m)
     Range(u32, u32),
-}
-
-/// Represents a row pattern in MATCH_RECOGNIZE.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Pattern {
-    /// A single symbol
-    Symbol(PatternSymbol),
-    /// {- symbol -}
-    Exclude(PatternSymbol),
-    /// PERMUTE(symbol1, ..., symbolN)
-    Permute(Vec<PatternSymbol>),
-    /// pattern1 pattern2 ... patternN (concatenation)
-    Concat(Vec<Pattern>),
-    /// (pattern) (grouping)
-    Group(Box<Pattern>),
-    /// pattern1 | pattern2 | ... | patternN (alternation)
-    Alternation(Vec<Pattern>),
-    /// pattern with repetition quantifier
-    Repetition(Box<Pattern>, RepetitionQuantifier),
-}
-
-/// Represents a symbol definition in the DEFINE clause.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
-pub struct SymbolDef {
-    pub symbol: String,
-    pub definition: Expr,
-}
-
-/// Represents a subset definition in the SUBSET clause.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SubsetDef {
-    pub name: String,
-    pub symbols: Vec<String>,
 }
 
 // ============================================================================
@@ -685,127 +596,6 @@ impl PartialOrd for GraphTable {
     }
 }
 
-/// MATCH_RECOGNIZE: Row Pattern Recognition (SQL:2016)
-///
-/// Performs pattern matching on ordered rows within partitions to detect
-/// sequences of rows matching a specified pattern.
-///
-/// Example SQL:
-/// ```sql
-/// SELECT * FROM stock_ticker
-/// MATCH_RECOGNIZE (
-///   PARTITION BY symbol
-///   ORDER BY trade_time
-///   MEASURES
-///     FIRST(A.price) AS start_price,
-///     LAST(B.price) AS end_price
-///   ONE ROW PER MATCH
-///   AFTER MATCH SKIP TO NEXT ROW
-///   PATTERN (A B+)
-///   DEFINE
-///     A AS price > 100,
-///     B AS price > PREV(price)
-/// ) AS mr
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MatchRecognize {
-    /// The input relation to perform pattern matching on
-    pub input: Arc<LogicalPlan>,
-    /// PARTITION BY expressions
-    pub partition_by: Vec<Expr>,
-    /// ORDER BY expressions
-    pub order_by: Vec<SortExpr>,
-    /// MEASURES expressions (output columns from pattern matching)
-    pub measures: Vec<MeasureExpr>,
-    /// ONE ROW PER MATCH or ALL ROWS PER MATCH
-    pub rows_per_match: Option<RowsPerMatchOption>,
-    /// AFTER MATCH SKIP option
-    pub after_match_skip: Option<AfterMatchSkipOption>,
-    /// The row pattern to match
-    pub pattern: Pattern,
-    /// SUBSET definitions (groups of symbols)
-    pub subsets: Vec<SubsetDef>,
-    /// DEFINE clause (symbol definitions)
-    pub symbols: Vec<SymbolDef>,
-    /// The schema of the output
-    pub schema: DFSchemaRef,
-}
-
-impl MatchRecognize {
-    /// Create a new MatchRecognize node
-    #[expect(clippy::too_many_arguments)]
-    pub fn try_new(
-        input: Arc<LogicalPlan>,
-        partition_by: Vec<Expr>,
-        order_by: Vec<SortExpr>,
-        measures: Vec<MeasureExpr>,
-        rows_per_match: Option<RowsPerMatchOption>,
-        after_match_skip: Option<AfterMatchSkipOption>,
-        pattern: Pattern,
-        subsets: Vec<SubsetDef>,
-        symbols: Vec<SymbolDef>,
-    ) -> Result<Self> {
-        // Build schema: input columns + measure columns
-        let mut field_vec: Vec<Arc<Field>> =
-            input.schema().iter().map(|(_, f)| Arc::clone(f)).collect();
-
-        // Add measure fields
-        for measure in &measures {
-            let (_, field) = measure.expr.to_field(&input.schema())?;
-            let field = Arc::unwrap_or_clone(field).with_name(&measure.alias);
-            field_vec.push(Arc::new(field));
-        }
-
-        let schema = Arc::new(DFSchema::from_unqualified_fields(
-            field_vec.into(),
-            HashMap::new(),
-        )?);
-
-        Ok(Self {
-            input,
-            partition_by,
-            order_by,
-            measures,
-            rows_per_match,
-            after_match_skip,
-            pattern,
-            subsets,
-            symbols,
-            schema,
-        })
-    }
-}
-
-impl PartialOrd for MatchRecognize {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match self.input.partial_cmp(&other.input) {
-            Some(Ordering::Equal) => {
-                match self.partition_by.partial_cmp(&other.partition_by) {
-                    Some(Ordering::Equal) => {
-                        match self.order_by.partial_cmp(&other.order_by) {
-                            Some(Ordering::Equal) => {
-                                match self.measures.partial_cmp(&other.measures) {
-                                    Some(Ordering::Equal) => {
-                                        match self.pattern.partial_cmp(&other.pattern) {
-                                            Some(Ordering::Equal) => None, // schemas and other fields don't matter for ordering
-                                            cmp => cmp,
-                                        }
-                                    }
-                                    cmp => cmp,
-                                }
-                            }
-                            cmp => cmp,
-                        }
-                    }
-                    cmp => cmp,
-                }
-            }
-            cmp => cmp,
-        }
-        .filter(|cmp| *cmp != Ordering::Equal || self == other)
-    }
-}
-
 /// A `LogicalPlan` is a node in a tree of relational operators (such as
 /// Projection or Filter).
 ///
@@ -1028,8 +818,6 @@ pub enum LogicalPlan {
     Unnest(Unnest),
     /// A variadic query (e.g. "Recursive CTEs")
     RecursiveQuery(RecursiveQuery),
-    /// Row Pattern Recognition (MATCH_RECOGNIZE) from SQL:2016
-    MatchRecognize(MatchRecognize),
     /// JSON_TABLE function to transform JSON to relational format (SQL:2016 T827)
     JsonTable(JsonTable),
     /// GRAPH_TABLE function for property graph queries (SQL/PGQ - ISO/IEC 9075-16:2023)
@@ -1100,7 +888,6 @@ impl LogicalPlan {
                 // so the static term's schema is the whole query's.
                 static_term.schema()
             }
-            LogicalPlan::MatchRecognize(MatchRecognize { schema, .. }) => schema,
             LogicalPlan::JsonTable(JsonTable { schema, .. }) => schema,
             LogicalPlan::GraphTable(GraphTable { schema, .. }) => schema,
         }
@@ -1115,8 +902,7 @@ impl LogicalPlan {
             | LogicalPlan::Aggregate(_)
             | LogicalPlan::Unnest(_)
             | LogicalPlan::Join(_)
-            | LogicalPlan::Merge(_)
-            | LogicalPlan::MatchRecognize(_) => self
+            | LogicalPlan::Merge(_) => self
                 .inputs()
                 .iter()
                 .map(|input| input.schema().as_ref())
@@ -1228,7 +1014,6 @@ impl LogicalPlan {
                 recursive_term,
                 ..
             }) => vec![static_term, recursive_term],
-            LogicalPlan::MatchRecognize(MatchRecognize { input, .. }) => vec![input],
             // plans without inputs
             LogicalPlan::TableScan { .. }
             | LogicalPlan::EmptyRelation { .. }
@@ -1274,10 +1059,7 @@ impl LogicalPlan {
             | LogicalPlan::Sort(Sort { input, .. })
             | LogicalPlan::Limit(Limit { input, .. })
             | LogicalPlan::Repartition(Repartition { input, .. })
-            | LogicalPlan::Window(Window { input, .. })
-            | LogicalPlan::MatchRecognize(MatchRecognize { input, .. }) => {
-                input.head_output_expr()
-            }
+            | LogicalPlan::Window(Window { input, .. }) => input.head_output_expr(),
             LogicalPlan::Join(Join {
                 left,
                 right,
@@ -1495,29 +1277,6 @@ impl LogicalPlan {
                 // Update schema with unnested column type.
                 unnest_with_options(Arc::unwrap_or_clone(input), exec_columns, options)
             }
-            LogicalPlan::MatchRecognize(MatchRecognize {
-                input,
-                partition_by,
-                order_by,
-                measures,
-                rows_per_match,
-                after_match_skip,
-                pattern,
-                subsets,
-                symbols,
-                schema: _,
-            }) => MatchRecognize::try_new(
-                input,
-                partition_by,
-                order_by,
-                measures,
-                rows_per_match,
-                after_match_skip,
-                pattern,
-                subsets,
-                symbols,
-            )
-            .map(LogicalPlan::MatchRecognize),
             LogicalPlan::JsonTable(JsonTable {
                 json_expr,
                 passing,
@@ -1625,6 +1384,7 @@ impl LogicalPlan {
                 new_dml.overriding_system_value = dml.overriding_system_value;
                 new_dml.check_option = check_option;
                 new_dml.carried = dml.carried.clone();
+                new_dml.storage_maintenance = dml.storage_maintenance;
                 Ok(LogicalPlan::Dml(new_dml))
             }
             LogicalPlan::Merge(merge) => {
@@ -2096,80 +1856,6 @@ impl LogicalPlan {
                 // Update schema with unnested column type.
                 unnest_with_options(input, columns, options.clone())
             }
-            LogicalPlan::MatchRecognize(MatchRecognize {
-                partition_by: _,
-                order_by,
-                measures: _,
-                rows_per_match,
-                after_match_skip,
-                pattern,
-                subsets,
-                symbols: _,
-                ..
-            }) => {
-                let input = self.only_input(inputs)?;
-                let mut expr_iter = expr.into_iter();
-
-                // Extract partition_by expressions
-                let partition_by =
-                    expr_iter.by_ref().take(self.partition_by_len()).collect();
-
-                // Extract order_by expressions (wrapped in Sort)
-                let order_by: Vec<_> = order_by
-                    .iter()
-                    .map(|sort_expr| expr_iter.next().map(|e| sort_expr.with_expr(e)))
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Not enough order_by expressions".to_string(),
-                        )
-                    })?;
-
-                // Extract measure expressions
-                let measures: Vec<MeasureExpr> = self
-                    .measures_iter()
-                    .map(|m| {
-                        expr_iter.next().map(|e| MeasureExpr {
-                            expr: e,
-                            alias: m.alias.clone(),
-                        })
-                    })
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Not enough measure expressions".to_string(),
-                        )
-                    })?;
-
-                // Extract symbol definitions
-                let symbols: Vec<SymbolDef> = self
-                    .symbol_defs_iter()
-                    .map(|s| {
-                        expr_iter.next().map(|e| SymbolDef {
-                            symbol: s.symbol.clone(),
-                            definition: e,
-                        })
-                    })
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Not enough symbol definition expressions".to_string(),
-                        )
-                    })?;
-
-                MatchRecognize::try_new(
-                    Arc::new(input),
-                    partition_by,
-                    order_by,
-                    measures,
-                    rows_per_match.clone(),
-                    after_match_skip.clone(),
-                    pattern.clone(),
-                    subsets.clone(),
-                    symbols,
-                )
-                .map(LogicalPlan::MatchRecognize)
-            }
             LogicalPlan::JsonTable(JsonTable {
                 json_path,
                 columns,
@@ -2230,28 +1916,6 @@ impl LogicalPlan {
                 )
                 .map(LogicalPlan::GraphTable)
             }
-        }
-    }
-
-    // Helper methods for MatchRecognize expression extraction
-    fn partition_by_len(&self) -> usize {
-        match self {
-            LogicalPlan::MatchRecognize(mr) => mr.partition_by.len(),
-            _ => 0,
-        }
-    }
-
-    fn measures_iter(&self) -> impl Iterator<Item = &MeasureExpr> {
-        match self {
-            LogicalPlan::MatchRecognize(mr) => mr.measures.iter(),
-            _ => [].iter(),
-        }
-    }
-
-    fn symbol_defs_iter(&self) -> impl Iterator<Item = &SymbolDef> {
-        match self {
-            LogicalPlan::MatchRecognize(mr) => mr.symbols.iter(),
-            _ => [].iter(),
         }
     }
 
@@ -2466,7 +2130,6 @@ impl LogicalPlan {
             ) => input.max_rows(),
             LogicalPlan::Values(v) => (!v.is_payload()).then_some(v.values.len()),
             LogicalPlan::Unnest(_) => None,
-            LogicalPlan::MatchRecognize(MatchRecognize { input, .. }) => input.max_rows(),
             LogicalPlan::JsonTable(_) => None, // JSON_TABLE output size depends on JSON content
             LogicalPlan::GraphTable(_) => None, // GRAPH_TABLE output size depends on graph data
             LogicalPlan::Ddl(_)
@@ -3248,9 +2911,6 @@ impl LogicalPlan {
                             expr_vec_fmt!(list_type_columns),
                             expr_vec_fmt!(struct_type_columns)
                         )
-                    }
-                    LogicalPlan::MatchRecognize(_) => {
-                        write!(f, "MatchRecognize")
                     }
                     LogicalPlan::JsonTable(JsonTable { json_path, .. }) => {
                         write!(f, "JsonTable: path={json_path}")

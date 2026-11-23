@@ -37,6 +37,7 @@ use datafusion_expr::expr::{NullTreatment, WindowReference};
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::expr_schema::is_type_only_cast_target;
 use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
+use datafusion_expr::logical_plan::xml_table::XmlTable;
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion_expr::{
     AggregateUDF, BoundSqlExpression, Cast, Expr, ExprSchemable, GetFieldAccess,
@@ -48,6 +49,8 @@ use sqlparser::ast::{
     Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName, SetOperator, TableAlias, TableFactor,
     UnaryOperator, Value,
 };
+
+use crate::planner::{PlannerContext, SqlToRel};
 
 /// Row expansion supplied by an embedding. List columns zip by position;
 /// a list of records evaluates a multi-column function and its arguments once.
@@ -235,6 +238,62 @@ pub fn undefined_function_error(
     )))
 }
 
+/// The bound of a row-limiting clause a written count is the value of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowLimitingBound {
+    /// `OFFSET n [ROWS]`: the rows skipped, the value a Limit skips.
+    Offset,
+    /// `LIMIT n` or `FETCH FIRST n ROWS ONLY`: the rows kept, the value a
+    /// Limit fetches.
+    Rows,
+    /// `FETCH FIRST n ROWS WITH TIES` under
+    /// [`RowLimitingTies::RankWithinBound`]: the value added to the offset
+    /// to bound the RANK of the rows kept.
+    TiedRows,
+}
+
+/// How a dialect's `FETCH FIRST n ROWS WITH TIES` keeps rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowLimitingTies {
+    /// PostgreSQL: the `n` rows after the offset and every following row
+    /// that ties with the last of them. The clause needs an ORDER BY
+    /// (42601).
+    LastKeptRow,
+    /// Oracle: the rows after the offset whose RANK in the ordered result is
+    /// at most the offset plus `n`, so the rest of a tie group the offset
+    /// splits is kept even for an `n` of zero. Without an ORDER BY the clause
+    /// is `ROWS ONLY`.
+    RankWithinBound,
+}
+
+/// How a name that both a column in scope and a PL variable answer to is
+/// read in a statement of a PL unit ([`ContextProvider::pl_variable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlVariablePrecedence {
+    /// As the column: Oracle, a PostgreSQL `LANGUAGE sql` function, and
+    /// PL/pgSQL under `#variable_conflict use_column`. The variable answers
+    /// only a name that no column, output alias or relation of any query
+    /// level in scope answers to.
+    Column,
+    /// As the variable: PL/pgSQL under `#variable_conflict use_variable`.
+    Variable,
+    /// Refused: PL/pgSQL's default `variable_conflict = error` reports
+    /// 42702 `column reference "x" is ambiguous`.
+    Ambiguous,
+}
+
+/// A variable of a PL unit that a name in one of its statements denotes:
+/// the typed bind the name plans as, and how the name ranks against a column
+/// of the same name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlVariable {
+    /// The bind: an [`Expr::Placeholder`] whose field is the variable's
+    /// declared SQL type. Every execution of the statement supplies its value.
+    pub value: Expr,
+    /// How the name ranks against a column of the same name.
+    pub precedence: PlVariablePrecedence,
+}
+
 /// Physical sampling strategy requested by a SQL `TABLESAMPLE` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 pub enum TableSampleMethod {
@@ -307,9 +366,11 @@ pub trait ContextProvider {
         Ok(expr)
     }
 
-    /// Lower a numeric literal the default lowering cannot carry exactly: a
-    /// decimal whose digits exceed Decimal256 or whose exponent leaves
-    /// Decimal's scale range, or a radix integer wider than i128.
+    /// Lower a numeric literal as the dialect types it. The planner calls this
+    /// for every numeric literal: an OraDB numeral is a NUMBER, and a
+    /// PostgreSQL literal no native carrier holds exactly (a decimal whose
+    /// digits exceed Decimal256 or whose exponent leaves Decimal's scale
+    /// range, a radix integer wider than i128) is `numeric`.
     /// `unsigned_number` is the text as written, without its sign. `Ok(None)`
     /// keeps the default lowering.
     fn plan_number_literal(
@@ -344,6 +405,19 @@ pub trait ContextProvider {
         Ok(LogicalPlan::GraphTable(graph_table))
     }
 
+    /// The row source of an XMLTABLE: one row for each item the row
+    /// expression yields, holding each FOR ORDINALITY column's number and
+    /// each other column's `value` (its conversion of the path result the
+    /// source supplies as the text column `XmlTable::raw_column` names), the
+    /// columns named and ordered as `table` declares them. The expressions
+    /// read the FROM items before the XMLTABLE as outer references;
+    /// `schema` holds those items. The embedding evaluates paths, so it
+    /// decides what a path may say and how the context item, variables and
+    /// path results are typed.
+    fn plan_xml_table(&self, _table: XmlTable, _schema: &DFSchema) -> Result<LogicalPlan> {
+        not_impl_err!("XMLTABLE needs an embedding that evaluates XML paths")
+    }
+
     /// The schema a GRAPH_TABLE's WHERE and COLUMNS clauses are planned in:
     /// one qualifier per element variable of `patterns` (and per iterator
     /// variable of `row_limiting`), holding the properties that variable
@@ -371,6 +445,15 @@ pub trait ContextProvider {
     /// nodes of [`crate::definition_plan`], instead of inlining its items
     /// into their references.
     fn plans_definitions_as_written(&self) -> bool {
+        false
+    }
+
+    /// Whether a locking clause's `OF` name that names no FROM item of its
+    /// query level is the client's column form (`FOR UPDATE OF column`, as
+    /// Trifox's xfODBC client writes it), which locks every relation of the
+    /// level, as the clause without `OF` does. The default refuses such a
+    /// name, as PostgreSQL does.
+    fn lock_of_names_columns(&self) -> bool {
         false
     }
 
@@ -603,6 +686,27 @@ pub trait ContextProvider {
         Ok(None)
     }
 
+    /// What the rewrite rules on the relation `statement` (an `INSERT`,
+    /// `UPDATE` or `DELETE`) writes make of it; `None` when no rule fires.
+    /// The planner applies them to a write a WITH query holds
+    /// (`SqlToRel::plan_write_under_with`).
+    fn dml_rules(
+        &self,
+        _statement: &sqlparser::ast::Statement,
+    ) -> Result<Option<crate::rule_action::DmlRules>> {
+        Ok(None)
+    }
+
+    /// `action`, the plan of an action of a rule on `relation`, reading and
+    /// writing with the privileges of the rule's owner.
+    fn plan_rule_action_reads(
+        &self,
+        _relation: &str,
+        action: LogicalPlan,
+    ) -> Result<LogicalPlan> {
+        Ok(action)
+    }
+
     /// Provider-owned assignment coercion for semantic SQL types whose Arrow
     /// carrier alone cannot identify the conversion (for example a user
     /// `CREATE CAST ... AS ASSIGNMENT` into an enum). `Ok(None)` asks the SQL
@@ -691,6 +795,29 @@ pub trait ContextProvider {
         false
     }
 
+    /// Gantry: the identifier an argument of Oracle's
+    /// `IGNORE_ROW_ON_DUPKEY_INDEX` hint names, `text` folded as the dialect
+    /// folds an identifier written that way (`quoted` when it is written in
+    /// double quotes), when the dialect gives the hint its meaning: an INSERT
+    /// naming it skips each row whose key the hint's unique index already
+    /// holds. `None`, the default, for a dialect in which the hint is a
+    /// comment.
+    fn dupkey_hint_identifier(&self, _text: &str, _quoted: bool) -> Option<String> {
+        None
+    }
+
+    /// Gantry: the sequence `expr` draws the next value of, when the dialect
+    /// draws a sequence once per row of a statement, every NEXTVAL of one
+    /// sequence in one row being one value, as Oracle does. The planner then
+    /// draws each such sequence once per source row of a MERGE or a
+    /// multitable INSERT, whose rows are their source's, whatever the row's
+    /// action. `None`, the default, for a dialect whose sequence function
+    /// draws at each call (PostgreSQL's `nextval`), and for any expression
+    /// that draws no sequence.
+    fn row_sequence_draw(&self, _expr: &Expr) -> Option<String> {
+        None
+    }
+
     /// Gantry: whether window frame offsets are Oracle's: an offset may read
     /// columns of the row, each row then framed by its own offset value, and
     /// an offset of any type that converts to a number is one. `false` reads
@@ -698,6 +825,107 @@ pub trait ContextProvider {
     /// SQLSTATE 42P10, and a text offset of a ROWS or GROUPS frame 42804.
     fn frame_offsets_read_rows(&self) -> bool {
         false
+    }
+
+    /// Gantry: whether constant ORDER BY and GROUP BY items name select-list
+    /// positions as Oracle reads them: an ORDER BY numeric literal, also in
+    /// parentheses or under unary plus, names the position its value
+    /// truncates to (ORA-01785 when it names none), and no GROUP BY item is a
+    /// position. `false` reads them as PostgreSQL does
+    /// (`findTargetlistEntrySQL92`).
+    fn oracle_select_list_positions(&self) -> bool {
+        false
+    }
+
+    /// Gantry: whether a function written without parentheses (`USER`,
+    /// `SYSDATE`) gives way to a PL variable of that name. Oracle reads the
+    /// variable; PostgreSQL reads the function.
+    fn niladic_functions_yield_to_pl_variables(&self) -> bool {
+        false
+    }
+
+    /// Gantry: the counter column of Oracle's ROWNUM pseudocolumn, when the
+    /// dialect has it. A query block that writes an unquoted, unqualified
+    /// identifier normalizing to this field's name, and whose FROM clause
+    /// provides no column of that name, numbers its rows as they pass its
+    /// WHERE clause: the rows go through a row counter
+    /// ([`RowCounter`](datafusion_expr::logical_plan::row_counter::RowCounter))
+    /// whose counter column is this field, and the block's other clauses
+    /// read it as a column. The field's type is the number's type (Oracle's
+    /// NUMBER, astrm FACTS_BATCH2_ORA_ARB F-01 28). `None`, the default, for
+    /// a dialect without the pseudocolumn.
+    fn query_block_row_number_field(&self) -> Option<FieldRef> {
+        None
+    }
+
+    /// Gantry: the type of the numbers Oracle's hierarchical query gives a
+    /// row (LEVEL, CONNECT_BY_ISLEAF, CONNECT_BY_ISCYCLE: Oracle's NUMBER,
+    /// astrm FACTS_BATCH2_ORA_ARB F-02 39), when the dialect has
+    /// hierarchical queries. A query block with START WITH / CONNECT BY
+    /// connects its rows through a
+    /// [`ConnectBy`](datafusion_expr::logical_plan::connect_by::ConnectBy).
+    /// `None`, the default, for a dialect without them, which refuses the
+    /// clauses.
+    fn hierarchical_number_field(&self) -> Option<FieldRef> {
+        None
+    }
+
+    /// Gantry: whether a call of the function named `name` (each part as
+    /// the dialect folds it) is Oracle's `SYS_CONNECT_BY_PATH`, the path
+    /// operation of a hierarchical query, as the dialect's catalog resolves
+    /// the name. `false`, the default, for a dialect without it.
+    fn names_hierarchical_path_function(&self, _name: &[String]) -> bool {
+        false
+    }
+
+    /// Gantry: whether HAVING reads the select list's output names (Oracle,
+    /// and DataFusion, the default) or only the FROM clause's columns
+    /// (PostgreSQL, where an output alias in HAVING names no column and a
+    /// PL variable of that name is read instead).
+    fn having_reads_output_names(&self) -> bool {
+        true
+    }
+
+    /// Gantry: the collation a `COLLATE collation` clause names, applied to
+    /// a value of `operand`'s type, as the dialect's catalog resolves it:
+    /// `Some` is the collation's identity, which the planned clause carries
+    /// in place of the name; `None` keeps the name as written. A refusal (a
+    /// type without collations, a name that resolves to no collation) is
+    /// located at the name. The default resolves nothing.
+    fn resolve_collation(
+        &self,
+        collation: &ObjectName,
+        operand: &Field,
+    ) -> Result<Option<String>> {
+        let _ = (collation, operand);
+        Ok(None)
+    }
+
+    /// Gantry: the count `count` a row-limiting clause writes for `bound`,
+    /// as the dialect reads it. The plan holds the result, which is
+    /// evaluated once per execution of the query, whatever `count` reads (a
+    /// literal, a bind parameter, an expression or a scalar subquery). The
+    /// default keeps the count as written, for the Limit's own typing:
+    /// PostgreSQL's, which assigns it to bigint (rounding a fraction),
+    /// refuses a negative count and bounds nothing for NULL. Oracle reads a
+    /// count as a NUMBER and `FLOOR`s it (astrm/ora/LANE_A/04): an
+    /// [`RowLimitingBound::Offset`] is `max(FLOOR(n), 0)` and a NULL one
+    /// skips every row; a [`RowLimitingBound::Rows`] count is
+    /// `max(FLOOR(n), 0)` and a NULL one keeps no row; a
+    /// [`RowLimitingBound::TiedRows`] count is `FLOOR(n)`, negative or NULL
+    /// as it is. A `FETCH FIRST n PERCENT` percentage is not a count and is
+    /// not passed here.
+    fn plan_row_limiting_count(
+        &self,
+        count: Expr,
+        _bound: RowLimitingBound,
+    ) -> Result<Expr> {
+        Ok(count)
+    }
+
+    /// Gantry: how `FETCH FIRST n ROWS WITH TIES` keeps rows.
+    fn row_limiting_ties(&self) -> RowLimitingTies {
+        RowLimitingTies::LastKeptRow
     }
 
     /// Gantry: the refusal of an INSERT whose source rows are `source_width`
@@ -985,6 +1213,17 @@ pub trait ContextProvider {
             .map(|data_type| data_type.into_nullable_field_ref())
     }
 
+    /// Gantry: the variable of the PL unit whose statement is being planned
+    /// that the name `parts` denotes: a bare name, or a name qualified by a
+    /// block label or by the routine's name (`blk.v`, `proc.p`). The planner
+    /// asks for every name it resolves as a column reference and reads the
+    /// answer against the columns in scope by its [`PlVariablePrecedence`].
+    /// The default answers no name: a statement outside a PL unit has no
+    /// variables.
+    fn pl_variable(&self, _parts: &[Ident]) -> Result<Option<PlVariable>> {
+        Ok(None)
+    }
+
     /// Return overall configuration options
     fn options(&self) -> &ConfigOptions;
 
@@ -1027,6 +1266,22 @@ pub trait ExprPlanner: Debug + Send + Sync {
         &self,
         _op: &UnaryOperator,
         operand: Expr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        Ok(PlannerResult::Original(operand))
+    }
+
+    /// Plan `operand IS NULL` (`negated` false) or `operand IS NOT NULL`
+    /// (`negated` true) over the planned operand, which the result must
+    /// evaluate once. An embedding whose row values test their fields (SQL's
+    /// row null test: `IS NULL` when the value or every field is NULL,
+    /// `IS NOT NULL` when the value and every field are not) plans the test
+    /// of a row-typed operand here. The default keeps the operand for the
+    /// test of the value itself ([`Expr::IsNull`], [`Expr::IsNotNull`]).
+    fn plan_null_test(
+        &self,
+        operand: Expr,
+        _negated: bool,
         _schema: &DFSchema,
     ) -> Result<PlannerResult<Expr>> {
         Ok(PlannerResult::Original(operand))
@@ -1134,13 +1389,19 @@ pub trait ExprPlanner: Debug + Send + Sync {
         Ok(PlannerResult::Original(call))
     }
 
-    /// Plan a search condition — a `WHERE`, `HAVING` or join `ON`
-    /// expression — before it becomes the predicate of its plan node.
+    /// Plan an expression standing where the SQL requires a boolean — a
+    /// `WHERE`, `HAVING` or join `ON` condition, a `FILTER` clause, the
+    /// argument of `IS [NOT] TRUE/FALSE/UNKNOWN`, a MERGE `WHEN ... AND`
+    /// condition, a stored CHECK, policy or index predicate — before it is
+    /// used. `construct` names the position as PostgreSQL's diagnostics do
+    /// (`WHERE`, `HAVING`, `JOIN/ON`, `FILTER`, `IS TRUE`, `WHEN`, `CHECK`,
+    /// `POLICY`).
     ///
     /// Returns the original expression if not possible
     fn plan_condition(
         &self,
         expr: Expr,
+        _construct: &str,
         _schema: &DFSchema,
     ) -> Result<PlannerResult<Expr>> {
         Ok(PlannerResult::Original(expr))
@@ -1245,6 +1506,30 @@ pub trait ExprPlanner: Debug + Send + Sync {
         _schema: &DFSchema,
     ) -> Result<PlannerResult<RawDistinctFromExpr>> {
         Ok(PlannerResult::Original(expr))
+    }
+
+    /// Plan `expr [NOT] [I]LIKE pattern [ESCAPE c]` once its operands are
+    /// planned: claim it, or return it, its operands possibly converted, for
+    /// the next planner and the default `Expr::Like`.
+    fn plan_like(
+        &self,
+        expr: RawLikeExpr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<RawLikeExpr>> {
+        Ok(PlannerResult::Original(expr))
+    }
+
+    /// Read a select item of a grouped query that is neither grouped nor
+    /// aggregated, `item` as the query bound it over the aggregation's
+    /// `input`, through an aggregate: the aggregate call the item is read as,
+    /// or the item, which the query then refuses with PostgreSQL's grouping
+    /// error (42803).
+    fn plan_ungrouped_select_item(
+        &self,
+        item: Expr,
+        _input: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        Ok(PlannerResult::Original(item))
     }
 
     /// Plans a `CASE` expression once its operand, conditions and results are
@@ -1524,6 +1809,19 @@ pub struct RawDistinctFromExpr {
     pub right: Expr,
     /// `IS NOT DISTINCT FROM`.
     pub negated: bool,
+}
+
+/// The planned operands of `expr [NOT] [I]LIKE pattern [ESCAPE c]` to plan.
+///
+/// This structure is used by [`ExprPlanner::plan_like`].
+#[derive(Debug, Clone)]
+pub struct RawLikeExpr {
+    pub negated: bool,
+    pub expr: Expr,
+    pub pattern: Expr,
+    pub escape_char: Option<char>,
+    /// ILIKE.
+    pub case_insensitive: bool,
 }
 
 /// The planned parts of a `CASE` expression to plan.
@@ -2120,5 +2418,36 @@ pub trait TypePlanner: Debug + Send + Sync {
         _sql_type: &sqlparser::ast::DataType,
     ) -> Result<Option<sqlparser::ast::DataType>> {
         Ok(None)
+    }
+}
+
+impl SqlToRel<'_> {
+    /// `operand IS NULL` (`negated` false) or `operand IS NOT NULL`
+    /// (`negated` true), its operand planned once and the test planned by the
+    /// first expression planner that plans it
+    /// ([`ExprPlanner::plan_null_test`]), else as the test of the value. A
+    /// definition bound to be printed, never evaluated, keeps the test as
+    /// written.
+    pub(crate) fn sql_null_test_to_expr(
+        &self,
+        operand: &SQLExpr,
+        negated: bool,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let mut operand = self.sql_expr_to_logical_expr(operand, schema, planner_context)?;
+        if !self.context_provider.plans_definitions_as_written() {
+            for planner in self.context_provider.get_expr_planners() {
+                match planner.plan_null_test(operand, negated, schema)? {
+                    PlannerResult::Planned(test) => return Ok(test),
+                    PlannerResult::Original(original) => operand = original,
+                }
+            }
+        }
+        Ok(if negated {
+            Expr::IsNotNull(Box::new(operand))
+        } else {
+            Expr::IsNull(Box::new(operand))
+        })
     }
 }

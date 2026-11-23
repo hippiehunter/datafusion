@@ -675,11 +675,6 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                     "StructColumn": expr_vec_fmt!(struct_type_columns),
                 })
             }
-            LogicalPlan::MatchRecognize(_) => {
-                json!({
-                    "Node Type": "MatchRecognize"
-                })
-            }
             LogicalPlan::JsonTable(_) => {
                 json!({
                     "Node Type": "JsonTable"

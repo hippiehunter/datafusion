@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::vec;
 
 pub use crate::planner_extension::*;
+use crate::relation::model::ModelScope;
 use crate::utils::make_decimal_type;
 use arrow::datatypes::*;
 use datafusion_common::TableReference;
@@ -351,16 +352,39 @@ pub struct PlannerContext {
     /// clause, where the graph functions (`MATCHNUM`, `ELEMENT_NUMBER`) are
     /// in scope.
     in_graph_table: bool,
+    /// Whether the planner is inside a MATCH_RECOGNIZE clause's DEFINE or
+    /// MEASURES, where the row pattern operations (`PREV`, `NEXT`, `FIRST`,
+    /// `LAST`, `CLASSIFIER`, `MATCH_NUMBER`) are in scope.
+    in_row_pattern: bool,
+    /// The MODEL clause whose rules are being planned, where cell
+    /// references, `CV`, `PRESENTV`, `PRESENTNNV`, `PREVIOUS` and
+    /// `ITERATION_NUMBER` are in scope.
+    model_scope: Option<ModelScope>,
     /// The windows the WINDOW clause of the query level being planned
     /// defines, in order. Empty at a level without a WINDOW clause,
     /// including every query nested in one that has one.
     window_clause: Arc<[WindowClauseEntry]>,
+    /// The select list, each item standing for its own output column, whose
+    /// positions the elements of the GROUP BY being planned name. Empty
+    /// outside a GROUP BY.
+    grouping_outputs: Arc<[Expr]>,
     /// Whether the query about to be planned at this level resolves the
     /// untyped values of its select list, as PostgreSQL's
     /// `resolveTargetListUnknowns` does. Every query does except an input of
     /// a set operation and the source of INSERT ... SELECT, whose untyped
     /// values take the type their consumer gives them.
     resolve_unknowns: bool,
+    /// The columns the WHERE conjunct being planned marks with Oracle's
+    /// outer-join operator `(+)`, in the order they are planned. `None`
+    /// wherever the operator is not allowed.
+    outer_join_marks: Option<Vec<Expr>>,
+    /// The WITH list the statement being planned carries itself: the one
+    /// list whose items may be data-modifying statements.
+    statement_with: Option<crate::cte::StatementWith>,
+    /// The hierarchy of the query level being planned, when the level has
+    /// START WITH / CONNECT BY: what its hierarchical operators and
+    /// pseudocolumns plan as in the clause being planned.
+    pub(crate) hierarchy: Option<Box<crate::select::connect_by::HierarchyScope>>,
 }
 
 /// One window a query level's WINDOW clause defines.
@@ -415,9 +439,44 @@ impl PlannerContext {
             next_anonymous_placeholder: Cell::new(1),
             outer_level_aggregates: Vec::new(),
             in_graph_table: false,
+            in_row_pattern: false,
+            model_scope: None,
             window_clause: Arc::from([]),
+            grouping_outputs: Arc::from([]),
             resolve_unknowns: true,
+            outer_join_marks: None,
+            statement_with: None,
+            hierarchy: None,
         }
+    }
+
+    /// Plan a statement carrying the WITH list `with` itself (or none),
+    /// returning what the enclosing statement carried.
+    pub(crate) fn replace_statement_with(
+        &mut self,
+        with: Option<crate::cte::StatementWith>,
+    ) -> Option<crate::cte::StatementWith> {
+        std::mem::replace(&mut self.statement_with, with)
+    }
+
+    /// The WITH list the statement being planned carries itself.
+    pub(crate) fn statement_with(&self) -> Option<crate::cte::StatementWith> {
+        self.statement_with
+    }
+
+    /// Start (`Some`) or stop (`None`) collecting the columns `(+)` marks,
+    /// returning what was collected before.
+    pub(crate) fn replace_outer_join_marks(
+        &mut self,
+        marks: Option<Vec<Expr>>,
+    ) -> Option<Vec<Expr>> {
+        std::mem::replace(&mut self.outer_join_marks, marks)
+    }
+
+    /// Where the columns `(+)` marks are collected; `None` where the
+    /// operator is not allowed.
+    pub(crate) fn outer_join_marks_mut(&mut self) -> Option<&mut Vec<Expr>> {
+        self.outer_join_marks.as_mut()
     }
 
     /// Whether the query about to be planned resolves the untyped values of
@@ -448,6 +507,17 @@ impl PlannerContext {
         std::mem::replace(&mut self.window_clause, windows)
     }
 
+    /// The output columns the GROUP BY being planned names by position.
+    pub(crate) fn grouping_outputs(&self) -> &[Expr] {
+        &self.grouping_outputs
+    }
+
+    /// Enter a GROUP BY whose positions name `outputs`, returning the
+    /// enclosing one's.
+    pub(crate) fn set_grouping_outputs(&mut self, outputs: Arc<[Expr]>) -> Arc<[Expr]> {
+        std::mem::replace(&mut self.grouping_outputs, outputs)
+    }
+
     /// Whether the graph functions of a GRAPH_TABLE are in scope.
     pub fn in_graph_table(&self) -> bool {
         self.in_graph_table
@@ -457,6 +527,32 @@ impl PlannerContext {
     /// the previous scope.
     pub fn set_in_graph_table(&mut self, in_graph_table: bool) -> bool {
         std::mem::replace(&mut self.in_graph_table, in_graph_table)
+    }
+
+    /// Whether the row pattern operations of a MATCH_RECOGNIZE clause are in
+    /// scope.
+    pub fn in_row_pattern(&self) -> bool {
+        self.in_row_pattern
+    }
+
+    /// Enter or leave a MATCH_RECOGNIZE clause's DEFINE and MEASURES,
+    /// returning the previous scope.
+    pub fn set_in_row_pattern(&mut self, in_row_pattern: bool) -> bool {
+        std::mem::replace(&mut self.in_row_pattern, in_row_pattern)
+    }
+
+    /// The MODEL clause whose rules are being planned.
+    pub(crate) fn model_scope(&self) -> Option<&ModelScope> {
+        self.model_scope.as_ref()
+    }
+
+    /// Enter (`Some`) or leave (`None`) a MODEL clause's rules, returning
+    /// the enclosing scope.
+    pub(crate) fn replace_model_scope(
+        &mut self,
+        scope: Option<ModelScope>,
+    ) -> Option<ModelScope> {
+        std::mem::replace(&mut self.model_scope, scope)
     }
 
     /// Hand an aggregate whose arguments belong to the query at `level` to
@@ -824,7 +920,12 @@ impl<'a> SqlToRel<'a> {
             let not_nullable = column
                 .options
                 .iter()
-                .any(|x| x.option == ColumnOption::NotNull)
+                .any(|x| {
+                    matches!(
+                        x.option,
+                        ColumnOption::NotNull | ColumnOption::NotNullNoInherit
+                    )
+                })
                 || !data_type.is_nullable();
             let mut field = data_type
                 .as_ref()
@@ -1695,16 +1796,19 @@ fn extract_identity_metadata(
             } if generation_expr.is_none()
                 && matches!(
                     generated_as,
-                    GeneratedAs::Always | GeneratedAs::ByDefault
+                    GeneratedAs::Always
+                        | GeneratedAs::ByDefault
+                        | GeneratedAs::ByDefaultOnNull
                 ) =>
             {
                 let (start, increment) =
                     parse_sequence_options(sequence_options.as_deref());
                 meta.insert("identity_start".to_string(), start.to_string());
                 meta.insert("identity_increment".to_string(), increment.to_string());
+                // `BY DEFAULT ON NULL` is a BY DEFAULT identity; the value a
+                // written NULL draws is the host's column metadata.
                 let gen_kind = match generated_as {
                     GeneratedAs::Always => "ALWAYS",
-                    GeneratedAs::ByDefault => "BY_DEFAULT",
                     _ => "BY_DEFAULT",
                 };
                 meta.insert("identity_generation".to_string(), gen_kind.to_string());

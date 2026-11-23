@@ -17,6 +17,7 @@
 
 use crate::planner::{PlannerContext, SqlToRel};
 use arrow::datatypes::DataType;
+use datafusion_common::error::sqlstate_datafusion_err_with_detail;
 use datafusion_common::{
     Column, Result, TableReference, not_impl_err, plan_datafusion_err,
 };
@@ -60,6 +61,12 @@ impl SqlToRel<'_> {
         } else {
             self.create_relation_ref(&join.relation, planner_context)?
         };
+        if matches!(
+            join.join_operator,
+            JoinOperator::RightOuter(_) | JoinOperator::Right(_) | JoinOperator::FullOuter(_)
+        ) {
+            refuse_lateral_reference(&left, &right)?;
+        }
         match &join.join_operator {
             JoinOperator::LeftOuter(constraint) | JoinOperator::Left(constraint) => {
                 self.parse_join(left, right, constraint, JoinType::Left, planner_context)
@@ -134,12 +141,12 @@ impl SqlToRel<'_> {
             JoinConstraint::On(sql_expr) => {
                 let join_schema = left.schema().join(right.schema())?;
                 // parse ON expression
-                let expr = self.sql_to_expr_ref(
+                let expr = self.plan_ansi_join_condition(
                     sql_expr.as_ref(),
                     &join_schema,
                     planner_context,
                 )?;
-                let expr = self.plan_condition_expr(expr, &join_schema)?;
+                let expr = self.plan_condition_expr(expr, "JOIN/ON", &join_schema)?;
                 LogicalPlanBuilder::from(left)
                     .join_on(right, join_type, Some(expr))?
                     .build()
@@ -366,6 +373,28 @@ fn normalize_visible_column(plan: &LogicalPlan, name: &str) -> Result<Column> {
     )
 }
 
+/// PostgreSQL's `check_lateral_ref_ok`: a RIGHT or FULL join keeps every row
+/// of its right input whatever the left holds, so the right input may not
+/// read the left one (astrm/ora/LANE_R/F39 M12).
+fn refuse_lateral_reference(left: &LogicalPlan, right: &LogicalPlan) -> Result<()> {
+    for expr in right.all_out_ref_exprs() {
+        if let Expr::OuterReferenceColumn(_, column) = expr
+            && left.schema().has_column(&column)
+        {
+            let table = column
+                .relation
+                .as_ref()
+                .map_or_else(|| column.name.clone(), |relation| relation.table().to_string());
+            return Err(sqlstate_datafusion_err_with_detail(
+                "42P10",
+                format!("invalid reference to FROM-clause entry for table \"{table}\""),
+                "The combining JOIN type must be INNER or LEFT for a LATERAL reference.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Return `true` iff the given [`TableFactor`] is lateral.
 pub(crate) fn is_lateral(factor: &TableFactor) -> bool {
     match factor {
@@ -381,17 +410,8 @@ pub(crate) fn is_lateral(factor: &TableFactor) -> bool {
 pub(crate) fn is_lateral_join(join: &Join) -> Result<bool> {
     let is_lateral_syntax = is_lateral(&join.relation);
     let is_apply_syntax = match join.join_operator {
-        JoinOperator::FullOuter(..)
-        | JoinOperator::Right(..)
-        | JoinOperator::RightOuter(..)
-        | JoinOperator::RightAnti(..)
-        | JoinOperator::RightSemi(..)
-            if is_lateral_syntax =>
-        {
-            return not_impl_err!(
-                "LATERAL syntax is not supported for \
-                 FULL OUTER and RIGHT [OUTER | ANTI | SEMI] joins"
-            );
+        JoinOperator::RightAnti(..) | JoinOperator::RightSemi(..) if is_lateral_syntax => {
+            return not_impl_err!("LATERAL syntax is not supported for RIGHT ANTI and RIGHT SEMI joins");
         }
         JoinOperator::CrossApply | JoinOperator::OuterApply => true,
         _ => false,

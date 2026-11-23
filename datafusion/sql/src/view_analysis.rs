@@ -20,7 +20,8 @@
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, Result};
-use datafusion_expr::logical_plan::{Limit, Projection, SkipType, SubqueryAlias, TableScan};
+use datafusion_expr::logical_plan::row_counter::RowCounter;
+use datafusion_expr::logical_plan::{Projection, SubqueryAlias, TableScan};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     BoundSqlExpression, CreateViewColumn, CreateViewNotUpdatable, CreateViewUpdatability,
@@ -42,9 +43,9 @@ pub enum ViewUpdateRules {
 /// What the top-level query of a view wrote that its planned body does not
 /// show as a node of its own, or shows as a node other clauses also plan as.
 /// The planned body inlines the queries of a WITH clause where they are read
-/// and keeps none of the unread ones; plans a LIMIT, OFFSET or FETCH clause as
-/// the Limit the engine also plans to keep a sorted query's order through SQL
-/// lowering; plans DISTINCT, a `UNION` and an `INTERSECT` alike as a Distinct;
+/// and keeps none of the unread ones; plans the query's ORDER BY as a Sort a
+/// derived table's ORDER BY also plans as; plans DISTINCT, a `UNION` and an
+/// `INTERSECT` alike as a Distinct;
 /// plans GROUP BY and an aggregate over every row alike as an Aggregate, and
 /// HAVING as a Filter over it; and plans the column names an alias gives one
 /// relation as the projection a derived table's select list also plans as. A
@@ -60,6 +61,8 @@ pub struct QueryClauses {
     /// returns: a FETCH clause, or a LIMIT with a count (not `LIMIT ALL`).
     /// An OFFSET alone bounds nothing.
     pub row_count: bool,
+    /// The query has an ORDER BY clause.
+    pub order_by: bool,
     /// The query reads one relation named by its name under an alias that
     /// names the relation's columns: `FROM t AS x(a, b)`.
     pub renamed_relation: bool,
@@ -74,11 +77,11 @@ pub struct QueryClauses {
 }
 
 impl QueryClauses {
-    /// The clauses of `query`, as the SQL planner is given it: taken before
-    /// the engine adds a clause of its own to the query it plans.
+    /// The clauses `query` wrote.
     pub fn of(query: &Query) -> Self {
         let own = Self {
             with_clause: query.with.is_some(),
+            order_by: query.order_by.is_some(),
             limit_or_offset: query.limit_clause.is_some() || query.fetch.is_some(),
             row_count: query.fetch.is_some()
                 || matches!(
@@ -123,6 +126,7 @@ impl QueryClauses {
                     with_clause: own.with_clause || enclosed.with_clause,
                     limit_or_offset: own.limit_or_offset || enclosed.limit_or_offset,
                     row_count: own.row_count || enclosed.row_count,
+                    order_by: own.order_by || enclosed.order_by,
                     ..enclosed
                 }
             }
@@ -231,12 +235,9 @@ fn postgresql_view_updatability(
                     .collect::<Result<_>>()?;
                 node = projection.input.as_ref();
             }
+            // The query's own ORDER BY; any ordering below it is a derived
+            // table's, which is no relation read directly.
             LogicalPlan::Sort(sort) if sort.fetch.is_none() => node = sort.input.as_ref(),
-            // The query's LIMIT, OFFSET or FETCH clause, which `clauses`
-            // reports; or, when the query wrote none, the zero offset the
-            // engine plans a sorted query with to keep its order through SQL
-            // lowering, which is no clause of the view's.
-            LogicalPlan::Limit(limit) => node = limit.input.as_ref(),
             _ => break,
         }
     }
@@ -397,12 +398,13 @@ fn not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
 /// one table directly, under an alias, or through derived tables and the
 /// queries of a WITH clause, which Oracle merges into the view's query: each
 /// level's projection maps the view's columns onto the table's, and each
-/// level's WHERE restricts the rows a write reaches. An ORDER BY is no
-/// reason. A set operation, DISTINCT, GROUP BY, HAVING, an aggregate, an
+/// level's WHERE restricts the rows a write reaches. The view's own ORDER BY
+/// is no reason. A set operation, DISTINCT, GROUP BY, HAVING, an aggregate, an
 /// analytic function (ROWNUM in the select list binds as one), a FETCH clause
 /// and a ROWNUM bound in the WHERE (which binds as the query's row limit)
 /// make the view carry no write. An OFFSET clause, or a derived table that
-/// skips or bounds rows, leaves the view's columns no columns of the table. A
+/// orders, skips or bounds rows, leaves the view's columns no columns of the
+/// table. A
 /// column computed from the table's columns is read but not written, and the
 /// view carries writes through its other columns.
 ///
@@ -426,6 +428,7 @@ fn oracle_view_updatability(
         .collect::<Vec<_>>();
     // Each level's WHERE, outermost first, over the node the walk is at.
     let mut restrictions = Vec::new();
+    let mut view_order = clauses.order_by;
     let mut node = body;
     let scan = loop {
         match node {
@@ -455,18 +458,21 @@ fn oracle_view_updatability(
                 restrictions.push(filter.predicate.clone());
                 node = filter.input.as_ref();
             }
-            LogicalPlan::Sort(sort) if sort.fetch.is_none() => node = sort.input.as_ref(),
+            // The view's own ORDER BY, the first sort above every query block
+            // it reads.
+            LogicalPlan::Sort(sort) if view_order && sort.fetch.is_none() => {
+                view_order = false;
+                node = sort.input.as_ref();
+            }
             // The view's own LIMIT, OFFSET and FETCH clauses were refused
-            // above, so a Limit is the barrier the engine plans beneath a
-            // sorted query, or a clause of a derived table or a WITH query
-            // (with or without an alias) the view reads.
-            LogicalPlan::Limit(limit) => {
-                if !is_order_barrier(limit)? {
-                    return Ok(CreateViewUpdatability::NotUpdatable(
-                        CreateViewNotUpdatable::UnmergeableRowSource,
-                    ));
-                }
-                node = limit.input.as_ref();
+            // above, so a sort or a Limit here is a derived table's or a WITH
+            // query's: Oracle merges no ordered, skipping or bounded query
+            // block into the view's (astrm/ora/LANE_A/15, 17: ORA-01733 with
+            // or without `OFFSET 0 ROWS`).
+            LogicalPlan::Sort(_) | LogicalPlan::Limit(_) => {
+                return Ok(CreateViewUpdatability::NotUpdatable(
+                    CreateViewNotUpdatable::UnmergeableRowSource,
+                ));
             }
             LogicalPlan::TableScan(scan) => break scan,
             other => {
@@ -534,27 +540,6 @@ fn through_alias(expression: Expr, alias: &SubqueryAlias) -> Result<Expr> {
         .map(|transformed| transformed.data)
 }
 
-/// Whether `limit` is the zero offset the engine plans beneath a sorted query
-/// to keep its order through SQL lowering, rather than a clause a derived
-/// table or a WITH query wrote: no row count and a zero offset over the
-/// sorted rows, the projections above the sort included. A written `OFFSET
-/// 0` over a sorted derived table plans the same and is read as that barrier.
-fn is_order_barrier(limit: &Limit) -> Result<bool> {
-    Ok(limit.fetch.is_none()
-        && matches!(limit.get_skip_type()?, SkipType::Literal(0))
-        && is_sorted_beneath_projections(limit.input.as_ref()))
-}
-
-fn is_sorted_beneath_projections(plan: &LogicalPlan) -> bool {
-    match plan {
-        LogicalPlan::Sort(sort) => sort.fetch.is_none(),
-        LogicalPlan::Projection(projection) => {
-            is_sorted_beneath_projections(projection.input.as_ref())
-        }
-        _ => false,
-    }
-}
-
 /// Why a view whose rows come from `plan` carries no write under Oracle's
 /// rules, `plan` being no table, alias, derived table or WITH query read
 /// through its projections, restrictions and sort.
@@ -565,6 +550,10 @@ fn oracle_not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
         LogicalPlan::Distinct(_) => CreateViewNotUpdatable::Distinct,
         LogicalPlan::Union(_) => CreateViewNotUpdatable::SetOperation,
         LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
+        // ROWNUM anywhere in the view's query (its WHERE clause or its
+        // select list) makes it carry no write (astrm FACTS_BATCH2_ORA_ARB
+        // F-01 36).
+        _ if RowCounter::of(plan).is_some() => CreateViewNotUpdatable::RowLimit,
         _ => CreateViewNotUpdatable::NotARelation,
     }
 }

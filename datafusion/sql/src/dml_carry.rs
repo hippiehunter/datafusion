@@ -44,25 +44,52 @@
 //! each relation it does not lock that a predicate linking it to a locked
 //! relation reads, as junk columns its row-lock operator consumes and strips;
 //! the level's own output does not show them.
+//!
+//! A DML statement's `RETURNING` list is planned here too, as part of the
+//! statement: it binds in a scope holding the target's row under the
+//! target's name, the relations an UPDATE's FROM, a DELETE's USING or a
+//! MERGE's source join beside it, and the before and after rows under
+//! `old` and `new` (or the names `RETURNING WITH (OLD AS o, NEW AS n)`
+//! gives), which only a qualified reference reaches, as PostgreSQL 18's
+//! `transformReturningClause` adds them. The bound list is then read over
+//! the row the executor evaluates it on: the row the statement leaves (the
+//! written row of [`datafusion_expr::dml::written_row_schema`]), both row
+//! images ([`ReturningContext::DualImage`]), or a MERGE's applied images
+//! ([`ReturningContext::MergeApplied`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchemaRef, JUNK_COLUMN_METADATA_KEY, JUNK_RELATION_METADATA_KEY,
+    Column, DFSchema, DFSchemaRef, JUNK_COLUMN_METADATA_KEY, JUNK_RELATION_METADATA_KEY,
     JUNK_SOURCE_COLUMN_METADATA_KEY, JoinType, Result, TableReference, internal_err,
+    not_impl_err,
 };
-use datafusion_expr::expr::{Exists, InSubquery};
-use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
+use datafusion_expr::dml::{ReturningContext, TargetSelectRights};
+use datafusion_expr::expr::{
+    AllExpr, AnyExpr, Case, Exists, InSubquery, QuantifiedSource, ScalarFunction,
+};
+use datafusion_expr::select_expr::SelectExpr;
+use datafusion_expr::utils::{
+    conjunction, is_system_column, split_conjunction, split_conjunction_owned,
+};
 use datafusion_expr::{
-    BinaryExpr, CarriedJunkColumns, Expr, Filter, Join, LogicalPlan, LogicalPlanBuilder,
-    Operator, Projection, SubqueryAlias, carried_junk_column_name,
-    carried_presence_column_name, lit,
+    BinaryExpr, CarriedJunkColumns, Expr, ExprSchemable, Filter, Join, LogicalPlan,
+    LogicalPlanBuilder, Operator, Projection, ScalarUDF, Subquery, SubqueryAlias,
+    carried_junk_column_name, carried_presence_column_name, lit,
 };
+use sqlparser::ast::{
+    Expr as SQLExpr, ObjectName, ReturningRowAlias, ReturningRowVersion, SelectItem,
+    SelectItemQualifiedWildcardKind, WildcardAdditionalOptions,
+};
+
+use crate::planner::{PlannerContext, SqlToRel};
 
 /// The column a pulled-up `IN` subquery's output is carried under.
 const SEMI_IN_COLUMN: &str = "__c_in";
@@ -937,4 +964,1196 @@ fn extend_level_output(plan: &LogicalPlan, junk: &[Expr]) -> Result<Option<Logic
         }
         _ => Ok(None),
     }
+}
+
+/// The name PostgreSQL gives a RETURNING list's before row.
+const OLD_ROW: &str = "old";
+
+/// The name PostgreSQL gives a RETURNING list's after row.
+const NEW_ROW: &str = "new";
+
+/// The target's system column holding the OID of the relation a row is
+/// stored in. RETURNING reads it from the record the executor applied,
+/// which no row image holds.
+const RELATION_OID_COLUMN: &str = "tableoid";
+
+/// The prefix of the columns an UPDATE's or DELETE's input carries for
+/// RETURNING beside the target's row: the joined relations' columns it
+/// reads, each once.
+const RETURNING_PASSTHROUGH_PREFIX: &str = "__returning_src_";
+
+/// The name of the input column carrying RETURNING's passthrough column
+/// numbered `ordinal`.
+pub(crate) fn returning_passthrough_name(ordinal: usize) -> String {
+    format!("{RETURNING_PASSTHROUGH_PREFIX}{ordinal}")
+}
+
+/// Whether `field` of a target's row is its relation OID column.
+fn is_relation_oid_field(field: &Field) -> bool {
+    is_system_column(field) && field.name() == RELATION_OID_COLUMN
+}
+
+/// Whether `field` of a target's row is a column of the row images the
+/// executor applies: every column but the hidden ones and the relation OID.
+fn is_image_field(field: &Field) -> bool {
+    !crate::statement::is_gantry_hidden_dml_column(field.name())
+        && !is_relation_oid_field(field)
+}
+
+/// A RETURNING clause as the statement writes it: its list, and the names
+/// `RETURNING WITH (OLD AS o, NEW AS n)` gives the before and after rows.
+/// An OraDB `RETURNING ... INTO` stores the row the list computes in the
+/// procedural unit's variables, which the unit does: the statement plans
+/// the list alone.
+#[derive(Clone, Copy)]
+pub(crate) struct ReturningList<'a> {
+    pub(crate) items: &'a [SelectItem],
+    pub(crate) row_aliases: &'a [ReturningRowAlias],
+}
+
+/// The statement a RETURNING list belongs to. It decides the row a target
+/// column read bare or under the target's own name gives: the new row for
+/// INSERT and UPDATE, the old row for DELETE, and for MERGE the row the
+/// action applied to it left, the old row of a DELETE action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReturningStatement {
+    Insert,
+    Update,
+    Delete,
+    Merge,
+}
+
+/// The names a RETURNING list reads the before and after rows under. A
+/// default name (`old`, `new`) one of the statement's relations already has
+/// names no row, as PostgreSQL adds a row only under a free name; a name
+/// the WITH clause gives that is taken is an error.
+pub(crate) struct ReturningRows {
+    old: Option<String>,
+    new: Option<String>,
+    /// Whether a WITH clause names a row: the list is then evaluated over
+    /// both rows, whether or not it reads them.
+    renamed: bool,
+}
+
+impl ReturningRows {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.old.iter().chain(&self.new).map(String::as_str)
+    }
+
+    /// Whether `relation` names one of the rows.
+    fn names_row(&self, relation: &TableReference) -> bool {
+        relation.schema().is_none() && self.names().any(|name| name == relation.table())
+    }
+}
+
+/// Where a RETURNING list binds.
+pub(crate) struct ReturningScope<'a> {
+    /// The relations the list reads: the target's row first, its
+    /// `target_width` columns named under `target`, then each relation the
+    /// statement joins beside it. Through an automatically updatable view the
+    /// target's row is the view's.
+    pub(crate) binding: &'a LogicalPlan,
+    pub(crate) target: TableReference,
+    pub(crate) target_width: usize,
+    pub(crate) statement: ReturningStatement,
+}
+
+/// A RETURNING list bound in its scope.
+pub(crate) struct BoundReturning {
+    /// One expression per result column. The target's row and the joined
+    /// relations' columns are named as the binding scope names them, the
+    /// before and after rows' under the names `rows` gives them.
+    pub(crate) exprs: Vec<Expr>,
+    /// The label of each result column, as PostgreSQL labels it.
+    pub(crate) labels: Vec<String>,
+    pub(crate) rows: ReturningRows,
+    /// Whether the list reads the before or the after row, or a WITH clause
+    /// names one: the list is then evaluated over both row images.
+    pub(crate) dual_image: bool,
+}
+
+impl BoundReturning {
+    /// Record the target columns the list reads, under `relation`, the name
+    /// the statement's reads of its target are checked under, or as one of
+    /// the rows, and return the rights reading them needs.
+    pub(crate) fn record_target_reads(
+        &self,
+        relation: &TableReference,
+        columns: &mut Vec<String>,
+    ) -> Result<TargetSelectRights> {
+        TargetSelectRights::reading_columns_and_recording(
+            &self.exprs,
+            |column| {
+                column.relation.as_ref().is_none_or(|qualifier| {
+                    qualifier.resolved_eq(relation) || self.rows.names_row(qualifier)
+                })
+            },
+            columns,
+        )
+    }
+}
+
+/// A wildcard item of a RETURNING list.
+enum ReturningWildcard<'a> {
+    /// `*`.
+    All(&'a WildcardAdditionalOptions),
+    /// `name.*`, `(name.*)` or `(name).*`. `(name).*` reads the fields of a
+    /// composite column `name` when no relation in scope has that name, so
+    /// it names a relation only `written_as_relation` false.
+    Relation {
+        name: ObjectName,
+        options: Option<&'a WildcardAdditionalOptions>,
+        written_as_relation: bool,
+    },
+}
+
+impl<'a> ReturningWildcard<'a> {
+    fn of(item: &'a SelectItem) -> Option<Self> {
+        fn named(expr: &SQLExpr) -> Option<ObjectName> {
+            match expr {
+                SQLExpr::Nested(inner) => named(inner),
+                SQLExpr::Identifier(ident) => Some(ObjectName::from(vec![ident.clone()])),
+                SQLExpr::CompoundIdentifier(parts) => Some(ObjectName::from(parts.clone())),
+                _ => None,
+            }
+        }
+        fn parenthesized(expr: &SQLExpr) -> Option<&ObjectName> {
+            match expr {
+                SQLExpr::Nested(inner) => parenthesized(inner),
+                SQLExpr::QualifiedWildcard(name, _) => Some(name),
+                _ => None,
+            }
+        }
+        match item {
+            SelectItem::Wildcard(options) => Some(Self::All(options)),
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                options,
+            ) => Some(Self::Relation {
+                name: name.clone(),
+                options: Some(options),
+                written_as_relation: true,
+            }),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(expr), options) => {
+                named(expr).map(|name| Self::Relation {
+                    name,
+                    options: Some(options),
+                    written_as_relation: false,
+                })
+            }
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                parenthesized(expr).map(|name| Self::Relation {
+                    name: name.clone(),
+                    options: None,
+                    written_as_relation: true,
+                })
+            }
+        }
+    }
+}
+
+/// Whether a wildcard's `written` relation names `relation`, the name a
+/// relation of the statement goes by: each part written matches. An alias is
+/// a bare name, which a schema-qualified reference does not name.
+fn names_relation(written: &TableReference, relation: &TableReference) -> bool {
+    written.table() == relation.table()
+        && written
+            .schema()
+            .is_none_or(|schema| relation.schema() == Some(schema))
+        && written
+            .catalog()
+            .is_none_or(|catalog| relation.catalog() == Some(catalog))
+}
+
+/// PostgreSQL's RETURNING wildcard is the bare `*` or `relation.*`.
+fn reject_wildcard_options(options: Option<&WildcardAdditionalOptions>) -> Result<()> {
+    if let Some(options) = options
+        && (options.opt_ilike.is_some()
+            || options.opt_except.is_some()
+            || options.opt_replace.is_some()
+            || options.opt_rename.is_some())
+    {
+        return not_impl_err!("RETURNING wildcard options are not supported");
+    }
+    Ok(())
+}
+
+/// The label PostgreSQL gives a bound RETURNING item: its alias (the select
+/// list labelled every unaliased expression), or a column's name.
+fn returning_label(expr: &Expr) -> String {
+    match expr {
+        Expr::Alias(alias) => alias.name.clone(),
+        Expr::Column(column) => column.name.clone(),
+        other => other.schema_name().to_string(),
+    }
+}
+
+/// `expr` with each outer reference to one of `rows` at its top level, not
+/// inside a subquery, read as a column of the row it names.
+fn rows_at_top_level(expr: Expr, rows: &ReturningRows) -> Result<Expr> {
+    expr.transform(|node| match node {
+        Expr::OuterReferenceColumn(_, column)
+            if column
+                .relation
+                .as_ref()
+                .is_some_and(|relation| rows.names_row(relation)) =>
+        {
+            Ok(Transformed::yes(Expr::Column(column)))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .data()
+}
+
+/// Whether `expr` reads a column of a relation `names` accepts, itself or
+/// through an outer reference of a subquery at any depth.
+fn reads_relation(expr: &Expr, names: &dyn Fn(&TableReference) -> bool) -> Result<bool> {
+    let column_of = |column: &Column| column.relation.as_ref().is_some_and(names);
+    expr.exists(|node| {
+        Ok(match node {
+            Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => column_of(column),
+            other => match other.subquery() {
+                Some(subquery) => {
+                    let mut reads = false;
+                    subquery.subquery.apply_with_subqueries(|plan| {
+                        for expression in plan.expressions() {
+                            if expression.exists(|node| {
+                                Ok(matches!(
+                                    node,
+                                    Expr::OuterReferenceColumn(_, column) if column_of(column)
+                                ))
+                            })? {
+                                reads = true;
+                                return Ok(TreeNodeRecursion::Stop);
+                            }
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                    reads
+                }
+                None => false,
+            },
+        })
+    })
+}
+
+/// Whether `expr` calls `function`, itself or in a subquery at any depth.
+fn calls_function(expr: &Expr, function: &Arc<ScalarUDF>) -> Result<bool> {
+    let is_call = |node: &Expr| {
+        matches!(
+            node,
+            Expr::ScalarFunction(call)
+                if Arc::ptr_eq(&call.func, function) || call.func.as_ref() == function.as_ref()
+        )
+    };
+    expr.exists(|node| {
+        if is_call(node) {
+            return Ok(true);
+        }
+        let Some(subquery) = node.subquery() else {
+            return Ok(false);
+        };
+        let mut calls = false;
+        subquery.subquery.apply_with_subqueries(|plan| {
+            for expression in plan.expressions() {
+                if expression.exists(|node| Ok(is_call(node)))? {
+                    calls = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(calls)
+    })
+}
+
+/// `expr` with every column it reads named under `relation`: a view
+/// column's read over the base row, read in one of the row images.
+fn qualify_all(expr: Expr, relation: &TableReference) -> Result<Expr> {
+    expr.transform(|node| match node {
+        Expr::Column(column) => Ok(Transformed::yes(Expr::Column(Column::new(
+            Some(relation.clone()),
+            column.name,
+        )))),
+        other => Ok(Transformed::no(other)),
+    })
+    .data()
+}
+
+impl SqlToRel<'_> {
+    /// The names the before and after rows of a RETURNING list take in a
+    /// statement whose relations are named in `scope`, under the WITH
+    /// clause's `aliases`, as PostgreSQL's `transformReturningClause` adds
+    /// them.
+    fn returning_rows(
+        &self,
+        aliases: &[ReturningRowAlias],
+        scope: &DFSchema,
+    ) -> Result<ReturningRows> {
+        let in_scope = |name: &str| {
+            scope
+                .iter()
+                .any(|(qualifier, _)| qualifier.is_some_and(|q| q.table() == name))
+        };
+        let mut old: Option<String> = None;
+        let mut new: Option<String> = None;
+        for alias in aliases {
+            let name = self.ident_normalizer.normalize(alias.alias.clone());
+            let (slot, other) = match alias.version {
+                ReturningRowVersion::Old => (&mut old, &new),
+                ReturningRowVersion::New => (&mut new, &old),
+            };
+            if slot.is_some() {
+                return Err(sqlstate_datafusion_err(
+                    "42601",
+                    format!("{} cannot be specified multiple times", alias.version),
+                ));
+            }
+            if in_scope(&name) || other.as_deref() == Some(name.as_str()) {
+                return Err(sqlstate_datafusion_err(
+                    "42712",
+                    format!("table name \"{name}\" specified more than once"),
+                ));
+            }
+            *slot = Some(name);
+        }
+        if old.is_none() && !in_scope(OLD_ROW) && new.as_deref() != Some(OLD_ROW) {
+            old = Some(OLD_ROW.to_string());
+        }
+        if new.is_none() && !in_scope(NEW_ROW) && old.as_deref() != Some(NEW_ROW) {
+            new = Some(NEW_ROW.to_string());
+        }
+        Ok(ReturningRows {
+            old,
+            new,
+            renamed: !aliases.is_empty(),
+        })
+    }
+
+    /// Bind a RETURNING list in its scope. The before and after rows are in
+    /// scope as the relations of an enclosing query are: only a reference
+    /// qualified by a row's name reaches one, and a bare name is the target's
+    /// or a joined relation's column, as PostgreSQL leaves the rows' columns
+    /// invisible to unqualified names.
+    pub(crate) fn bind_returning(
+        &self,
+        scope: &ReturningScope<'_>,
+        returning: ReturningList<'_>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<BoundReturning> {
+        let schema = scope.binding.schema();
+        let rows = self.returning_rows(returning.row_aliases, schema)?;
+        let row_columns = schema
+            .fields()
+            .iter()
+            .take(scope.target_width)
+            .filter(|field| is_image_field(field))
+            .cloned()
+            .collect::<Vec<_>>();
+        let row_fields = rows
+            .names()
+            .flat_map(|name| {
+                row_columns.iter().map(move |field| {
+                    (
+                        Some(TableReference::bare(name)),
+                        Arc::new(field.as_ref().clone().with_nullable(true)),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let row_schema = Arc::new(DFSchema::new_with_metadata(row_fields, HashMap::new())?);
+        let depth = planner_context.push_outer_query_schema(row_schema);
+        let bound = self.bind_returning_items(
+            scope,
+            &rows,
+            &row_columns,
+            returning.items,
+            planner_context,
+        );
+        planner_context.pop_outer_query_schema(depth);
+        let (exprs, labels) = bound?;
+        if scope.statement != ReturningStatement::Merge
+            && let Some(function) = self.merge_action_function()
+        {
+            for expr in &exprs {
+                if calls_function(expr, &function)? {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
+                    ));
+                }
+            }
+        }
+        let mut dual_image = rows.renamed;
+        for expr in &exprs {
+            if dual_image {
+                break;
+            }
+            dual_image = reads_relation(expr, &|relation| rows.names_row(relation))?;
+        }
+        Ok(BoundReturning {
+            exprs,
+            labels,
+            rows,
+            dual_image,
+        })
+    }
+
+    fn bind_returning_items(
+        &self,
+        scope: &ReturningScope<'_>,
+        rows: &ReturningRows,
+        row_columns: &[FieldRef],
+        items: &[SelectItem],
+        planner_context: &mut PlannerContext,
+    ) -> Result<(Vec<Expr>, Vec<String>)> {
+        // A wildcard lists a row's user columns, never its system columns.
+        let target_columns = |relation: &TableReference| {
+            row_columns
+                .iter()
+                .filter(|field| !is_system_column(field))
+                .map(|field| Expr::Column(Column::new(Some(relation.clone()), field.name())))
+                .collect::<Vec<_>>()
+        };
+        let joined = crate::statement::joined_relation_columns(
+            scope.binding,
+            scope.target_width,
+        )?;
+        let mut exprs = Vec::with_capacity(items.len());
+        let mut labels = Vec::with_capacity(items.len());
+        for item in items {
+            let expansion = match ReturningWildcard::of(item) {
+                Some(ReturningWildcard::All(options)) => {
+                    reject_wildcard_options(Some(options))?;
+                    let target = target_columns(&scope.target);
+                    let joined = joined.iter().cloned().map(Expr::Column);
+                    // MERGE lists its source's columns before its target's.
+                    Some(if scope.statement == ReturningStatement::Merge {
+                        joined.chain(target).collect::<Vec<_>>()
+                    } else {
+                        target.into_iter().chain(joined).collect()
+                    })
+                }
+                Some(ReturningWildcard::Relation {
+                    name,
+                    options,
+                    written_as_relation,
+                }) => {
+                    reject_wildcard_options(options)?;
+                    let relation = self.object_name_to_table_reference(name)?;
+                    if rows.names_row(&relation) {
+                        Some(target_columns(&relation))
+                    } else if names_relation(&relation, &scope.target) {
+                        Some(target_columns(&scope.target))
+                    } else {
+                        let columns = joined
+                            .iter()
+                            .filter(|column| {
+                                column
+                                    .relation
+                                    .as_ref()
+                                    .is_some_and(|qualifier| names_relation(&relation, qualifier))
+                            })
+                            .cloned()
+                            .map(Expr::Column)
+                            .collect::<Vec<_>>();
+                        if !columns.is_empty() {
+                            Some(columns)
+                        } else if written_as_relation {
+                            return Err(Self::missing_wildcard_entry_error(
+                                &relation,
+                                Self::wildcard_item_reference_span(item),
+                            ));
+                        } else {
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some(columns) = expansion {
+                labels.extend(columns.iter().map(returning_label));
+                exprs.extend(columns);
+                continue;
+            }
+            let prepared = self.prepare_select_exprs_ref(
+                scope.binding,
+                std::slice::from_ref(item),
+                false,
+                planner_context,
+            )?;
+            for prepared in prepared.exprs {
+                let SelectExpr::Expression(expr) = prepared else {
+                    return internal_err!("RETURNING item {item} planned as a wildcard");
+                };
+                let expr = rows_at_top_level(expr, rows)?;
+                labels.push(returning_label(&expr));
+                exprs.push(expr);
+            }
+        }
+        Ok((exprs, labels))
+    }
+
+    /// The function `merge_action()` resolves to, which a MERGE RETURNING
+    /// list reads as the action applied to the row.
+    pub(crate) fn merge_action_function(&self) -> Option<Arc<ScalarUDF>> {
+        self.context_provider.get_function_meta("merge_action")
+    }
+}
+
+/// Where a RETURNING list's evaluation row holds the target's row.
+enum ReturningLayout {
+    /// The row the statement leaves, its target columns unqualified: the
+    /// written row of an INSERT.
+    Written,
+    /// One image under the target's qualifier: the image a MERGE action
+    /// applied.
+    Applied(TableReference),
+    /// The before image then the after image, under these qualifiers.
+    /// `default` is the image a target column reads; `None` for MERGE,
+    /// whose target column reads the image the row's action applied.
+    Images {
+        old: TableReference,
+        new: TableReference,
+        default: Option<TableReference>,
+    },
+}
+
+/// How a bound RETURNING list reads its scope in the row the executor
+/// evaluates it over.
+pub(crate) struct ReturningReads<'a> {
+    scope: &'a ReturningScope<'a>,
+    rows: &'a ReturningRows,
+    layout: ReturningLayout,
+    /// The names of the target's (or the view's) columns in the binding
+    /// scope.
+    target_columns: HashSet<String>,
+    /// The name of the target's relation OID column in the binding scope.
+    target_relation_oid: Option<String>,
+    /// Through an automatically updatable view, each view column's read over
+    /// the base row.
+    view_reads: Option<HashMap<String, Expr>>,
+    /// The evaluation row's columns known so far, by column.
+    fields: HashMap<Column, FieldRef>,
+    /// The base row's image columns.
+    image_fields: Vec<FieldRef>,
+    /// The base row's relation OID column, which the evaluation row carries
+    /// after everything else when the list reads it.
+    relation_oid: Option<(TableReference, FieldRef)>,
+    reads_relation_oid: bool,
+    /// MERGE: the column holding the action applied to the row.
+    action: Option<Column>,
+    /// MERGE: the function `merge_action()` resolves to.
+    merge_action: Option<Arc<ScalarUDF>>,
+    reads_source: bool,
+    /// UPDATE and DELETE: the joined columns read, each with the projection
+    /// that carries it in the input, numbered from `first_passthrough`.
+    passthrough_sources: Vec<Column>,
+    passthrough: Vec<Expr>,
+    first_passthrough: usize,
+}
+
+impl<'a> ReturningReads<'a> {
+    /// The reads of a list bound in `scope` over the evaluation row of a
+    /// target whose base row is `base_row`. `written_row` is the written row
+    /// an INSERT's single-image list reads. `view_reads` gives each view
+    /// column's read over the base row. `merge_action` is the function
+    /// `merge_action()` resolves to, for MERGE. `first_passthrough` numbers
+    /// the first passthrough column an UPDATE or DELETE adds.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        scope: &'a ReturningScope<'a>,
+        rows: &'a ReturningRows,
+        dual_image: bool,
+        base_row: &DFSchema,
+        written_row: Option<&DFSchema>,
+        view_reads: Option<HashMap<String, Expr>>,
+        merge_action: Option<Arc<ScalarUDF>>,
+        first_passthrough: usize,
+    ) -> Result<Self> {
+        let binding = scope.binding.schema();
+        let target_fields = binding.fields().iter().take(scope.target_width);
+        let target_columns = target_fields
+            .clone()
+            .map(|field| field.name().clone())
+            .collect::<HashSet<_>>();
+        let target_relation_oid = target_fields
+            .clone()
+            .find(|field| is_relation_oid_field(field))
+            .map(|field| field.name().clone());
+        let image_fields = base_row
+            .fields()
+            .iter()
+            .filter(|field| is_image_field(field))
+            .map(|field| Arc::new(field.as_ref().clone().with_nullable(true)))
+            .collect::<Vec<_>>();
+        // A row the list cannot name still has its image; it takes a
+        // qualifier no relation of the statement and neither row has.
+        let image_qualifier = |name: &Option<String>, fallback: &str| {
+            if let Some(name) = name {
+                return TableReference::bare(name.as_str());
+            }
+            let mut qualifier = format!("__returning_{fallback}");
+            while binding
+                .iter()
+                .any(|(relation, _)| relation.is_some_and(|r| r.table() == qualifier))
+                || rows.names().any(|row| row == qualifier)
+            {
+                qualifier.insert(0, '_');
+            }
+            TableReference::bare(qualifier)
+        };
+        let layout = if dual_image {
+            let old = image_qualifier(&rows.old, OLD_ROW);
+            let new = image_qualifier(&rows.new, NEW_ROW);
+            let default = match scope.statement {
+                ReturningStatement::Insert | ReturningStatement::Update => {
+                    Some(new.clone())
+                }
+                ReturningStatement::Delete => Some(old.clone()),
+                ReturningStatement::Merge => None,
+            };
+            ReturningLayout::Images { old, new, default }
+        } else {
+            match scope.statement {
+                ReturningStatement::Insert => ReturningLayout::Written,
+                ReturningStatement::Merge => ReturningLayout::Applied(scope.target.clone()),
+                ReturningStatement::Update | ReturningStatement::Delete => {
+                    return internal_err!(
+                        "a single-image UPDATE or DELETE RETURNING list reads its written row"
+                    );
+                }
+            }
+        };
+        let mut fields = HashMap::new();
+        match &layout {
+            ReturningLayout::Written => {
+                let Some(written_row) = written_row else {
+                    return internal_err!("an INSERT RETURNING list reads its written row");
+                };
+                for (qualifier, field) in written_row.iter() {
+                    fields.insert(Column::from((qualifier, field)), Arc::clone(field));
+                }
+            }
+            ReturningLayout::Applied(qualifier) => {
+                for field in &image_fields {
+                    fields.insert(
+                        Column::new(Some(qualifier.clone()), field.name()),
+                        Arc::clone(field),
+                    );
+                }
+            }
+            ReturningLayout::Images { old, new, .. } => {
+                for qualifier in [old, new] {
+                    for field in &image_fields {
+                        fields.insert(
+                            Column::new(Some(qualifier.clone()), field.name()),
+                            Arc::clone(field),
+                        );
+                    }
+                }
+            }
+        }
+        let relation_oid = base_row
+            .fields()
+            .iter()
+            .find(|field| is_relation_oid_field(field))
+            .map(|field| (scope.target.clone(), Arc::clone(field)));
+        if let Some((qualifier, field)) = &relation_oid {
+            fields.insert(
+                Column::new(Some(qualifier.clone()), field.name()),
+                Arc::clone(field),
+            );
+        }
+        let action = if scope.statement == ReturningStatement::Merge {
+            // The action column is unqualified beside the source's columns,
+            // so its name avoids theirs.
+            let mut name = "__merge_action".to_string();
+            while binding.fields().iter().any(|field| field.name() == &name) {
+                name.insert(0, '_');
+            }
+            let column = Column::new_unqualified(name.clone());
+            fields.insert(
+                column.clone(),
+                Arc::new(Field::new(name, DataType::Utf8, false)),
+            );
+            Some(column)
+        } else {
+            None
+        };
+        if scope.statement == ReturningStatement::Merge {
+            for (qualifier, field) in binding.iter().skip(scope.target_width) {
+                fields.insert(
+                    Column::from((qualifier, field)),
+                    Arc::new(field.as_ref().clone().with_nullable(true)),
+                );
+            }
+        }
+        Ok(Self {
+            scope,
+            rows,
+            layout,
+            target_columns,
+            target_relation_oid,
+            view_reads,
+            fields,
+            image_fields,
+            relation_oid,
+            reads_relation_oid: false,
+            action,
+            merge_action: merge_action.filter(|_| scope.statement == ReturningStatement::Merge),
+            reads_source: false,
+            passthrough_sources: Vec::new(),
+            passthrough: Vec::new(),
+            first_passthrough,
+        })
+    }
+
+    /// `expr`, a bound RETURNING item, read over the evaluation row.
+    pub(crate) fn read_item(&mut self, expr: Expr) -> Result<Expr> {
+        expr.transform_down(|node| match node {
+            Expr::Column(column) => match self.read(&column)? {
+                Some(read) => Ok(Transformed::new(read, true, TreeNodeRecursion::Jump)),
+                None => Ok(Transformed::no(Expr::Column(column))),
+            },
+            Expr::ScalarFunction(function) if self.is_merge_action(&function) => {
+                Ok(Transformed::new(
+                    self.action_column()?,
+                    true,
+                    TreeNodeRecursion::Jump,
+                ))
+            }
+            other if other.subquery().is_some() => {
+                self.read_subquery_of(other).map(Transformed::yes)
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .data()
+    }
+
+    /// The projections that carry the joined columns an UPDATE's or
+    /// DELETE's list reads in its input, after the target's row and junk.
+    pub(crate) fn take_passthrough(&mut self) -> Vec<Expr> {
+        std::mem::take(&mut self.passthrough)
+    }
+
+    /// The row an INSERT's, UPDATE's or DELETE's dual-image list evaluates
+    /// over: the before image, the after image, then, when the list reads a
+    /// joined column, every input column after the target's `target_width`
+    /// columns, which the executor brings in each applied row's aux segment.
+    pub(crate) fn dml_context(&self, input: &DFSchema, target_width: usize) -> Result<ReturningContext> {
+        let ReturningLayout::Images { old, new, .. } = &self.layout else {
+            return internal_err!("a dual-image RETURNING list has no image layout");
+        };
+        let mut fields = self.image_columns(old);
+        fields.extend(self.image_columns(new));
+        if !self.passthrough_sources.is_empty() {
+            fields.extend(
+                input
+                    .iter()
+                    .skip(target_width)
+                    .map(|(qualifier, field)| {
+                        (
+                            qualifier.cloned(),
+                            Arc::new(field.as_ref().clone().with_nullable(true)),
+                        )
+                    }),
+            );
+        }
+        Ok(ReturningContext::DualImage {
+            eval_schema: Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?),
+        })
+    }
+
+    /// The row a MERGE list evaluates over: the applied image (or the
+    /// before and after images), the action, then, when the list reads the
+    /// source, a presence flag and the source row, and the relation OID
+    /// when the list reads it.
+    pub(crate) fn merge_context(&self) -> Result<ReturningContext> {
+        let Some(action) = &self.action else {
+            return internal_err!("a MERGE RETURNING list has no action column");
+        };
+        let (mut fields, dual_image) = match &self.layout {
+            ReturningLayout::Applied(qualifier) => (self.image_columns(qualifier), false),
+            ReturningLayout::Images { old, new, .. } => {
+                let mut fields = self.image_columns(old);
+                fields.extend(self.image_columns(new));
+                (fields, true)
+            }
+            ReturningLayout::Written => {
+                return internal_err!("a MERGE RETURNING list reads applied images");
+            }
+        };
+        let action_column = fields.len();
+        fields.push((None, Arc::clone(&self.fields[action])));
+        if self.reads_source {
+            let binding = self.scope.binding.schema();
+            let mut present = format!("{}_source_present", action.name);
+            while binding.fields().iter().any(|field| field.name() == &present) {
+                present.insert(0, '_');
+            }
+            fields.push((None, Arc::new(Field::new(present, DataType::Int64, true))));
+            fields.extend(binding.iter().skip(self.scope.target_width).map(
+                |(qualifier, field)| {
+                    (
+                        qualifier.cloned(),
+                        Arc::new(field.as_ref().clone().with_nullable(true)),
+                    )
+                },
+            ));
+        }
+        if self.reads_relation_oid
+            && let Some((qualifier, field)) = &self.relation_oid
+        {
+            fields.push((Some(qualifier.clone()), Arc::clone(field)));
+        }
+        Ok(ReturningContext::MergeApplied {
+            eval_schema: Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?),
+            action_column,
+            dual_image,
+        })
+    }
+
+    fn image_columns(
+        &self,
+        qualifier: &TableReference,
+    ) -> Vec<(Option<TableReference>, FieldRef)> {
+        self.image_fields
+            .iter()
+            .map(|field| (Some(qualifier.clone()), Arc::clone(field)))
+            .collect()
+    }
+
+    /// What `column`, a column of the list's scope, reads in the evaluation
+    /// row; `None` for a column the scope does not have.
+    fn read(&mut self, column: &Column) -> Result<Option<Expr>> {
+        if let Some(relation) = &column.relation
+            && self.rows.names_row(relation)
+        {
+            let image = self.row_image(relation.table())?;
+            return self.image_column(&image, &column.name).map(Some);
+        }
+        let scope = self.scope;
+        let binding = scope.binding.schema();
+        // An unqualified column is the target's when no joined relation has
+        // a column of that name.
+        let reads_target = match &column.relation {
+            Some(relation) => relation.resolved_eq(&scope.target),
+            None => {
+                self.target_columns.contains(&column.name)
+                    && !binding
+                        .fields()
+                        .iter()
+                        .skip(scope.target_width)
+                        .any(|field| field.name() == &column.name)
+            }
+        };
+        if reads_target {
+            if self.target_relation_oid.as_ref() == Some(&column.name) {
+                return self.read_relation_oid().map(Some);
+            }
+            return self.target_column(&column.name).map(Some);
+        }
+        let Ok((qualifier, field)) = binding.qualified_field_from_column(column) else {
+            return Ok(None);
+        };
+        let resolved = Column::from((qualifier, field));
+        if binding.index_of_column(&resolved)? < scope.target_width {
+            return Ok(None);
+        }
+        match scope.statement {
+            ReturningStatement::Update | ReturningStatement::Delete => {
+                let field = Arc::clone(field);
+                Ok(Some(self.passthrough_column(resolved, &field)))
+            }
+            ReturningStatement::Merge => {
+                self.reads_source = true;
+                Ok(Some(Expr::Column(resolved)))
+            }
+            ReturningStatement::Insert => Ok(None),
+        }
+    }
+
+    /// The image the row named `row` is read from.
+    fn row_image(&self, row: &str) -> Result<TableReference> {
+        let ReturningLayout::Images { old, new, .. } = &self.layout else {
+            return internal_err!("RETURNING reads the {row} row over one image");
+        };
+        Ok(if self.rows.old.as_deref() == Some(row) {
+            old.clone()
+        } else {
+            new.clone()
+        })
+    }
+
+    /// The target's (or view's) column `name` read in `image`.
+    fn image_column(&self, image: &TableReference, name: &str) -> Result<Expr> {
+        match &self.view_reads {
+            Some(reads) => match reads.get(name) {
+                Some(read) => qualify_all(read.clone(), image),
+                None => internal_err!("view column {name} has no read over its base row"),
+            },
+            None => Ok(Expr::Column(Column::new(Some(image.clone()), name))),
+        }
+    }
+
+    /// The target's column `name`, read bare or under the target's name.
+    fn target_column(&self, name: &str) -> Result<Expr> {
+        match &self.layout {
+            ReturningLayout::Written => Ok(Expr::Column(Column::new_unqualified(name))),
+            ReturningLayout::Applied(qualifier) => self.image_column(qualifier, name),
+            ReturningLayout::Images {
+                default: Some(image),
+                ..
+            } => self.image_column(image, name),
+            ReturningLayout::Images {
+                old,
+                new,
+                default: None,
+            } => Ok(Expr::Case(Case::new(
+                None,
+                vec![(
+                    Box::new(self.action_column()?.eq(lit("DELETE"))),
+                    Box::new(self.image_column(old, name)?),
+                )],
+                Some(Box::new(self.image_column(new, name)?)),
+            ))),
+        }
+    }
+
+    fn read_relation_oid(&mut self) -> Result<Expr> {
+        match (&self.layout, &self.relation_oid) {
+            (ReturningLayout::Written, _) => {
+                Ok(Expr::Column(Column::new_unqualified(RELATION_OID_COLUMN)))
+            }
+            (ReturningLayout::Images { default: Some(_), .. }, _) => not_impl_err!(
+                "RETURNING tableoid in a list that reads the OLD or NEW row is not supported"
+            ),
+            (_, Some((qualifier, field))) => {
+                self.reads_relation_oid = true;
+                Ok(Expr::Column(Column::new(Some(qualifier.clone()), field.name())))
+            }
+            (_, None) => internal_err!("MERGE target exposes no tableoid column"),
+        }
+    }
+
+    /// The passthrough column carrying the joined column `column` in the
+    /// input, added the first time the list reads it.
+    fn passthrough_column(&mut self, column: Column, field: &FieldRef) -> Expr {
+        let ordinal = match self
+            .passthrough_sources
+            .iter()
+            .position(|source| source == &column)
+        {
+            Some(position) => position,
+            None => {
+                let ordinal = self.passthrough_sources.len();
+                let name = returning_passthrough_name(self.first_passthrough + ordinal);
+                self.passthrough
+                    .push(Expr::Column(column.clone()).alias(name.clone()));
+                self.fields.insert(
+                    Column::new_unqualified(name.clone()),
+                    Arc::new(field.as_ref().clone().with_name(name).with_nullable(true)),
+                );
+                self.passthrough_sources.push(column);
+                ordinal
+            }
+        };
+        Expr::Column(Column::new_unqualified(returning_passthrough_name(
+            self.first_passthrough + ordinal,
+        )))
+    }
+
+    fn is_merge_action(&self, function: &ScalarFunction) -> bool {
+        self.merge_action.as_ref().is_some_and(|udf| {
+            function.args.is_empty()
+                && (Arc::ptr_eq(&function.func, udf) || function.func.as_ref() == udf.as_ref())
+        })
+    }
+
+    fn action_column(&self) -> Result<Expr> {
+        match &self.action {
+            Some(column) => Ok(Expr::Column(column.clone())),
+            None => internal_err!("RETURNING reads the MERGE action outside MERGE"),
+        }
+    }
+
+    /// `read`, an expression over the evaluation row, as a subquery of the
+    /// list reads it: through outer references.
+    fn as_outer(&self, read: Expr) -> Result<Expr> {
+        read.transform(|node| match node {
+            Expr::Column(column) => match self.fields.get(&column) {
+                Some(field) => Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                    Arc::clone(field),
+                    column,
+                ))),
+                None => internal_err!("RETURNING evaluation row has no column {column}"),
+            },
+            other => Ok(Transformed::no(other)),
+        })
+        .data()
+    }
+
+    /// `expr`, an expression inside one of the list's subqueries, with each
+    /// outer reference to the list's scope read over the evaluation row.
+    fn read_outer(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        expr.transform_up(|node| match node {
+            Expr::OuterReferenceColumn(field, column) => match self.read(&column)? {
+                Some(read) => Ok(Transformed::yes(self.as_outer(read)?)),
+                None => Ok(Transformed::no(Expr::OuterReferenceColumn(field, column))),
+            },
+            Expr::ScalarFunction(function) if self.is_merge_action(&function) => {
+                Ok(Transformed::yes(self.as_outer(self.action_column()?)?))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+    }
+
+    /// The outer references `exprs` read, once each.
+    fn outer_references(&mut self, exprs: Vec<Expr>) -> Result<Vec<Expr>> {
+        let mut references = Vec::new();
+        for expr in exprs {
+            self.read_outer(expr)?.data.apply(|node| {
+                if matches!(node, Expr::OuterReferenceColumn(..)) && !references.contains(node)
+                {
+                    references.push(node.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        Ok(references)
+    }
+
+    fn read_subquery(&mut self, subquery: Subquery) -> Result<Subquery> {
+        let Subquery {
+            subquery: plan,
+            outer_ref_columns,
+            spans,
+        } = subquery;
+        let plan = Arc::unwrap_or_clone(plan)
+            .transform_up_with_subqueries(|node| {
+                // A nested subquery's outer references name what it reads
+                // from the levels above it.
+                let node = match node {
+                    LogicalPlan::Subquery(Subquery {
+                        subquery,
+                        outer_ref_columns,
+                        spans,
+                    }) => {
+                        return Ok(Transformed::yes(LogicalPlan::Subquery(Subquery {
+                            subquery,
+                            outer_ref_columns: self.outer_references(outer_ref_columns)?,
+                            spans,
+                        })));
+                    }
+                    other => other,
+                };
+                let projection = matches!(node, LogicalPlan::Projection(_));
+                let node = node.map_expressions(|expr| {
+                    let name = expr.schema_name().to_string();
+                    let read = self.read_outer(expr)?;
+                    if read.transformed && projection {
+                        read.map_data(|expr| expr.alias_if_changed(name))
+                    } else {
+                        Ok(read)
+                    }
+                })?;
+                if node.transformed {
+                    node.map_data(LogicalPlan::recompute_schema)
+                } else {
+                    Ok(node)
+                }
+            })?
+            .data;
+        Ok(Subquery {
+            subquery: Arc::new(plan),
+            outer_ref_columns: self.outer_references(outer_ref_columns)?,
+            spans,
+        })
+    }
+
+    /// `expr`, a node holding a subquery, with the subquery's outer
+    /// references to the list's scope read over the evaluation row.
+    fn read_subquery_of(&mut self, expr: Expr) -> Result<Expr> {
+        Ok(match expr {
+            Expr::ScalarSubquery(subquery) => Expr::ScalarSubquery(self.read_subquery(subquery)?),
+            Expr::Exists(Exists { subquery, negated }) => Expr::Exists(Exists {
+                subquery: self.read_subquery(subquery)?,
+                negated,
+            }),
+            Expr::InSubquery(InSubquery {
+                expr,
+                subquery,
+                negated,
+            }) => Expr::InSubquery(InSubquery {
+                expr,
+                subquery: self.read_subquery(subquery)?,
+                negated,
+            }),
+            Expr::AnyExpr(AnyExpr {
+                expr,
+                op,
+                source: QuantifiedSource::Subquery(subquery),
+            }) => Expr::AnyExpr(AnyExpr {
+                expr,
+                op,
+                source: QuantifiedSource::Subquery(self.read_subquery(subquery)?),
+            }),
+            Expr::AllExpr(AllExpr {
+                expr,
+                op,
+                source: QuantifiedSource::Subquery(subquery),
+            }) => Expr::AllExpr(AllExpr {
+                expr,
+                op,
+                source: QuantifiedSource::Subquery(self.read_subquery(subquery)?),
+            }),
+            other => other,
+        })
+    }
+}
+
+/// A RETURNING list's result: each expression named for its result column,
+/// a label an earlier column already has given the field name `label:N`
+/// (which a result label reads back as `label`), since PostgreSQL labels
+/// RETURNING columns as written, repeats included, while a plan schema names
+/// each column once. Returns the expressions and the output schema over
+/// `eval_schema`, the row the list is evaluated over, carrying `metadata`.
+pub(crate) fn returning_output(
+    exprs: Vec<Expr>,
+    labels: &[String],
+    eval_schema: &DFSchema,
+    metadata: HashMap<String, String>,
+) -> Result<(Vec<Expr>, DFSchemaRef)> {
+    if exprs.len() != labels.len() {
+        return internal_err!(
+            "RETURNING has {} expressions for {} labels",
+            exprs.len(),
+            labels.len()
+        );
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut named = Vec::with_capacity(exprs.len());
+    let mut fields = Vec::with_capacity(exprs.len());
+    for (expr, label) in exprs.into_iter().zip(labels) {
+        let repeats = seen.entry(label.as_str()).or_insert(0);
+        let name = match *repeats {
+            0 => label.clone(),
+            repeat => format!("{label}:{repeat}"),
+        };
+        *repeats += 1;
+        let expr = match expr.unalias() {
+            Expr::Column(column) if column.relation.is_none() && column.name == name => {
+                Expr::Column(column)
+            }
+            other => other.alias(name),
+        };
+        let (_, field) = expr.to_field(eval_schema)?;
+        fields.push((None, field));
+        named.push(expr);
+    }
+    Ok((
+        named,
+        Arc::new(DFSchema::new_with_metadata(fields, metadata)?),
+    ))
 }

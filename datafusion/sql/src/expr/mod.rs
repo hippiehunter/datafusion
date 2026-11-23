@@ -24,8 +24,9 @@ use sqlparser::ast::{
     CeilFloorKind,
     DataType as SQLDataType, DateTimeField, Expr as SQLExpr,
     ExprWithAlias as SQLExprWithAlias, Ident, JsonPathElem, ListQuantifier,
-    ObjectName, OracleVectorKeyword, QuantifiedPredicateKind, StructField, Subscript,
-    TrimWhereField, TypedString, Value, ValueWithSpan, VectorDistanceOperator,
+    ObjectName, OracleVectorKeyword, QuantifiedPredicateKind, RowPatternSemantics,
+    StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
+    VectorDistanceOperator,
 };
 
 use datafusion_common::{
@@ -33,18 +34,22 @@ use datafusion_common::{
     plan_datafusion_err, plan_err, sqlstate_datafusion_err,
 };
 
+use datafusion_common::Diagnostic;
+
+use crate::utils::convert_parser_span;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr::{
     AllExpr, AnyExpr, InList, Placeholder, QuantifiedSource, WildcardOptions,
 };
+use datafusion_expr::row_pattern::RowPatternFunction;
 use datafusion_expr::{
     BinaryExpr, Cast, Expr, ExprSchemable, GetFieldAccess, Like, Operator, lit,
 };
 
 use crate::planner::{
     PlannerContext, PlannerResult, RawBinaryExpr, RawCastExpr, RawDistinctFromExpr,
-    RawFieldAccessExpr, RawSubscriptExpr, SqlJsonItemType, SqlSyntaxCall, SqlToRel,
-    SubscriptStep, TrimSide, claimed_cast,
+    RawFieldAccessExpr, RawLikeExpr, RawSubscriptExpr, SqlJsonItemType, SqlSyntaxCall,
+    SqlToRel, SubscriptStep, TrimSide, claimed_cast,
 };
 
 mod binary_op;
@@ -53,11 +58,13 @@ pub(crate) mod grouping_set;
 mod identifier;
 pub use identifier::missing_from_entry_refusal;
 mod order_by;
+pub(crate) use order_by::PositionClause;
 mod sql_json;
 mod subquery;
 mod substring;
 mod unary_op;
 mod value;
+use value::folded_number_constant;
 pub use value::sql_number_literal;
 mod window_frame;
 
@@ -279,6 +286,21 @@ impl SqlToRel<'_> {
             }
             _ => not_impl_err!("OVERLAPS requires tuple arguments"),
         }
+    }
+
+    /// The infix operator `op` over two planned operands, typed against
+    /// `schema` exactly as a written `left op right` is: the registered
+    /// expression planners first, then the built-in operator. A host that
+    /// plans an operator it identified by catalog identity, not by text,
+    /// plans it here.
+    pub fn plan_binary_operator(
+        &self,
+        op: BinaryOperator,
+        left: Expr,
+        right: Expr,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        self.build_logical_expr(op, left, right, schema)
     }
 
     fn build_logical_expr(
@@ -582,17 +604,39 @@ impl SqlToRel<'_> {
         Ok(group)
     }
 
-    /// Run a search condition through the registered expression planners'
-    /// `plan_condition` before it becomes the predicate of a plan node.
-    pub fn plan_condition_expr(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    /// Run an expression standing where the SQL requires a boolean through
+    /// the registered expression planners' `plan_condition`. `construct`
+    /// names the position as PostgreSQL's `coerce_to_boolean` does in its
+    /// diagnostics: `WHERE`, `HAVING`, `JOIN/ON`, `FILTER`, `WHEN`, `CHECK`,
+    /// `POLICY`, or the predicate (`IS TRUE`, ...) whose argument it is.
+    pub fn plan_condition_expr(
+        &self,
+        expr: Expr,
+        construct: &str,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
         let mut condition = expr;
         for planner in self.context_provider.get_expr_planners() {
-            match planner.plan_condition(condition, schema)? {
+            match planner.plan_condition(condition, construct, schema)? {
                 PlannerResult::Planned(expr) => return Ok(expr),
                 PlannerResult::Original(expr) => condition = expr,
             }
         }
         Ok(condition)
+    }
+
+    /// The argument of the boolean test `construct` (`x IS TRUE`, ...), a
+    /// position that requires a boolean.
+    fn boolean_test_argument(
+        &self,
+        argument: &SQLExpr,
+        construct: &str,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Box<Expr>> {
+        let argument = self.sql_expr_to_logical_expr(argument, schema, planner_context)?;
+        let argument = self.plan_condition_expr(argument, construct, schema)?;
+        Ok(Box::new(argument))
     }
 
     pub fn sql_to_expr_with_alias(
@@ -674,6 +718,9 @@ impl SqlToRel<'_> {
         //       Follow the common pattern of extracting into a separate function for
         //       non-trivial arms. See https://github.com/apache/datafusion/pull/12384 for
         //       more context.
+        if let Some(expr) = self.model_rule_expr(sql, planner_context)? {
+            return Ok(expr);
+        }
         match sql {
             SQLExpr::Value(value) => {
                 let expr = self.parse_value(
@@ -785,13 +832,13 @@ impl SqlToRel<'_> {
                 self.finish_cast_expr(value_expr, data_type, CastKind::Cast, None, schema)
             }
 
-            SQLExpr::IsNull { expr, .. } => Ok(Expr::IsNull(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsNull { expr, .. } => {
+                self.sql_null_test_to_expr(expr.as_ref(), false, schema, planner_context)
+            }
 
-            SQLExpr::IsNotNull { expr, .. } => Ok(Expr::IsNotNull(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsNotNull { expr, .. } => {
+                self.sql_null_test_to_expr(expr.as_ref(), true, schema, planner_context)
+            }
 
             SQLExpr::IsDistinctFrom(left, right) => self.sql_distinct_from_to_expr(
                 left.as_ref(),
@@ -809,29 +856,40 @@ impl SqlToRel<'_> {
                 planner_context,
             ),
 
-            SQLExpr::IsTrue { expr, .. } => Ok(Expr::IsTrue(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsTrue { expr, .. } => Ok(Expr::IsTrue(self.boolean_test_argument(
+                expr,
+                "IS TRUE",
+                schema,
+                planner_context,
+            )?)),
 
-            SQLExpr::IsFalse { expr, .. } => Ok(Expr::IsFalse(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsFalse { expr, .. } => Ok(Expr::IsFalse(self.boolean_test_argument(
+                expr,
+                "IS FALSE",
+                schema,
+                planner_context,
+            )?)),
 
-            SQLExpr::IsNotTrue { expr, .. } => Ok(Expr::IsNotTrue(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsNotTrue { expr, .. } => Ok(Expr::IsNotTrue(
+                self.boolean_test_argument(expr, "IS NOT TRUE", schema, planner_context)?,
+            )),
 
-            SQLExpr::IsNotFalse { expr, .. } => Ok(Expr::IsNotFalse(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsNotFalse { expr, .. } => Ok(Expr::IsNotFalse(
+                self.boolean_test_argument(expr, "IS NOT FALSE", schema, planner_context)?,
+            )),
 
-            SQLExpr::IsUnknown { expr, .. } => Ok(Expr::IsUnknown(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsUnknown { expr, .. } => Ok(Expr::IsUnknown(
+                self.boolean_test_argument(expr, "IS UNKNOWN", schema, planner_context)?,
+            )),
 
-            SQLExpr::IsNotUnknown { expr, .. } => Ok(Expr::IsNotUnknown(Box::new(
-                self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?,
-            ))),
+            SQLExpr::IsNotUnknown { expr, .. } => Ok(Expr::IsNotUnknown(
+                self.boolean_test_argument(
+                    expr,
+                    "IS NOT UNKNOWN",
+                    schema,
+                    planner_context,
+                )?,
+            )),
 
             SQLExpr::IsJson {
                 expr,
@@ -1035,9 +1093,16 @@ impl SqlToRel<'_> {
                 }
             }
 
-            SQLExpr::UnaryOp { op, expr, .. } => {
-                self.parse_sql_unary_op(op, expr.as_ref(), schema, planner_context)
-            }
+            // A minus over a numeric constant, also through parentheses and
+            // further minus signs, is the constant its folded sign spells:
+            // `-(2147483648)` is the integer -2147483648, `-(-2147483648)`
+            // the bigint 2147483648 (astrm LANE_B/18 N1).
+            SQLExpr::UnaryOp { op, expr, .. } => match folded_number_constant(sql) {
+                Some((number, negative)) => self.parse_sql_number(number, negative),
+                None => {
+                    self.parse_sql_unary_op(op, expr.as_ref(), schema, planner_context)
+                }
+            },
 
             SQLExpr::Between {
                 expr,
@@ -1246,6 +1311,11 @@ impl SqlToRel<'_> {
                 planner_context,
             ),
 
+            // Oracle's SYS_CONNECT_BY_PATH is an operation of the hierarchy of
+            // its query level.
+            SQLExpr::Function(function) if self.names_hierarchical_path(function) => {
+                self.plan_hierarchical_operation(sql, planner_context)
+            }
             SQLExpr::Function(function) => {
                 self.sql_function_to_expr(function, schema, planner_context)
             }
@@ -1474,15 +1544,34 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             ),
-            // Oracle's hierarchical operators and pseudocolumns belong to a
-            // query block with a CONNECT BY clause; anywhere else Oracle
-            // refuses them, in every clause and at every nesting.
+            // Oracle's hierarchical operators and pseudocolumns belong to the
+            // hierarchy of their query level (ORA-01788 in a level without
+            // CONNECT BY).
             SQLExpr::Prior(_)
             | SQLExpr::ConnectByRoot { .. }
-            | SQLExpr::HierarchicalPseudoColumn { .. } => Err(sqlstate_datafusion_err(
-                "42601",
-                "ORA-01788: CONNECT BY clause required in this query block",
-            )),
+            | SQLExpr::HierarchicalPseudoColumn { .. } => {
+                self.plan_hierarchical_operation(sql, planner_context)
+            }
+            // `RUNNING op` / `FINAL op`, which the parser reads only in a
+            // MATCH_RECOGNIZE clause's MEASURES and DEFINE: the operation
+            // wrapping the call it qualifies, which the clause's planner
+            // folds into that call (and refuses around anything else).
+            SQLExpr::RowPatternSemantics {
+                semantics, expr, ..
+            } => {
+                let operand =
+                    self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?;
+                let function = match semantics {
+                    RowPatternSemantics::Running => RowPatternFunction::Running,
+                    RowPatternSemantics::Final => RowPatternFunction::Final,
+                };
+                Ok(function.call(vec![operand]))
+            }
+            // Oracle's `column(+)`: the column, recorded for the WHERE
+            // conjunct that marks it; refused wherever `(+)` is not allowed.
+            SQLExpr::OuterJoin(column) => {
+                self.plan_outer_join_marked_column(column, schema, planner_context)
+            }
             #[expect(deprecated)]
             SQLExpr::Wildcard(_token) => Ok(Expr::Wildcard {
                 qualifier: None,
@@ -1512,11 +1601,15 @@ impl SqlToRel<'_> {
                 self.plan_json_access(value.as_ref(), &path.path, schema, planner_context)
             }
             // A COLLATE clause names the collation an expression derives, which
-            // a dialect resolves against its catalog. When the context provider
+            // the context provider resolves against its catalog. When it
             // registers the conventional resolver the clause is preserved as a
-            // call to it; otherwise the collation carries no meaning here and
-            // the operand stands alone.
-            SQLExpr::Collate { expr, collation } => {
+            // call to it carrying the resolved collation; otherwise the
+            // collation carries no meaning here and the operand stands alone.
+            SQLExpr::Collate {
+                expr,
+                collate_token,
+                collation,
+            } => {
                 let operand = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
                     schema,
@@ -1524,18 +1617,33 @@ impl SqlToRel<'_> {
                 )?;
                 match self.context_provider.get_function_meta("pg_collate") {
                     Some(func) => {
-                        // A bare name arrives as its identifier value, the
-                        // collation's catalog spelling. A qualified name
-                        // arrives whole as SQL text, whose quoted parts stay
-                        // exact and whose unquoted parts the reader folds. No
-                        // part is re-cased here: the parser already applied
-                        // the dialect's fold.
-                        let name = match collation.0.as_slice() {
-                            [part] => part
+                        // The catalog resolves the name for an operand of the
+                        // type just planned, and a refusal is located at the
+                        // COLLATE keyword, where PostgreSQL reports it (an
+                        // operand type without collations, an unknown or
+                        // misplaced name). A provider that resolves nothing keeps the
+                        // name as written: a bare name as its identifier
+                        // value, a qualified name as SQL text whose quoted
+                        // parts stay exact. No part is re-cased here: the
+                        // parser already applied the dialect's fold.
+                        let (_, operand_field) = operand.to_field(schema)?;
+                        let resolved = self
+                            .context_provider
+                            .resolve_collation(collation, &operand_field)
+                            .map_err(|error| {
+                                let message = error.to_string();
+                                error.with_diagnostic(Diagnostic::new_error(
+                                    message,
+                                    convert_parser_span(collate_token.0),
+                                ))
+                            })?;
+                        let name = match (resolved, collation.0.as_slice()) {
+                            (Some(identity), _) => identity,
+                            (None, [part]) => part
                                 .as_ident()
                                 .map(|ident| ident.value.clone())
                                 .unwrap_or_else(|| collation.to_string()),
-                            _ => collation.to_string(),
+                            (None, _) => collation.to_string(),
                         };
                         Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
                             func,
@@ -1888,9 +1996,29 @@ impl SqlToRel<'_> {
                 }
             },
         };
+        let mut like = RawLikeExpr {
+            negated,
+            expr: self.sql_expr_to_logical_expr(expr, schema, planner_context)?,
+            pattern,
+            escape_char,
+            case_insensitive,
+        };
+        for planner in self.context_provider.get_expr_planners() {
+            match planner.plan_like(like, schema)? {
+                PlannerResult::Planned(planned) => return Ok(planned),
+                PlannerResult::Original(original) => like = original,
+            }
+        }
+        let RawLikeExpr {
+            negated,
+            expr,
+            pattern,
+            escape_char,
+            case_insensitive,
+        } = like;
         Ok(Expr::Like(Like::new(
             negated,
-            Box::new(self.sql_expr_to_logical_expr(expr, schema, planner_context)?),
+            Box::new(expr),
             Box::new(pattern),
             escape_char,
             case_insensitive,
@@ -2193,7 +2321,7 @@ impl SqlToRel<'_> {
         }
     }
 
-    fn finish_cast_expr(
+    pub(crate) fn finish_cast_expr(
         &self,
         expr: Expr,
         sql_data_type: &SQLDataType,
