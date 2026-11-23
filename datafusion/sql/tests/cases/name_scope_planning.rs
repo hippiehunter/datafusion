@@ -21,7 +21,7 @@
 //! drop.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use datafusion_common::config::ConfigOptions;
@@ -311,6 +311,100 @@ fn without_the_dialect_rule_an_item_reads_the_table_of_its_name() {
     .expect("planned");
     assert_eq!(recursive_queries(&plan), 0);
     assert_eq!(scanned_tables(&plan), ["j1"]);
+}
+
+/// A provider that records every relation the planner resolves in its
+/// catalog.
+struct RecordingProvider {
+    inner: MockContextProvider,
+    resolved: Mutex<Vec<String>>,
+}
+
+impl ContextProvider for RecordingProvider {
+    fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> {
+        self.resolved
+            .lock()
+            .expect("the record is not poisoned")
+            .push(name.to_string());
+        self.inner.get_table_source(name)
+    }
+
+    fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+        self.inner.get_function_meta(name)
+    }
+
+    fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
+        self.inner.get_aggregate_meta(name)
+    }
+
+    fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>> {
+        self.inner.get_window_meta(name)
+    }
+
+    fn get_variable_type(&self, variable_names: &[String]) -> Option<DataType> {
+        self.inner.get_variable_type(variable_names)
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        self.inner.options()
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        self.inner.udf_names()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        self.inner.udaf_names()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        self.inner.udwf_names()
+    }
+}
+
+/// The relations planning `sql` resolved in the catalog, and the tables its
+/// plan scans.
+fn catalog_reads(sql: &str) -> (Vec<String>, Vec<String>) {
+    let context = RecordingProvider {
+        inner: MockContextProvider {
+            state: MockSessionState::default(),
+        },
+        resolved: Mutex::new(Vec::new()),
+    };
+    let plan = plan_with(sql, &PostgreSqlDialect {}, &context, Vec::new())
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let resolved = context
+        .resolved
+        .into_inner()
+        .expect("the record is not poisoned");
+    (resolved, scanned_tables(&plan))
+}
+
+/// An unqualified name a WITH query answers to reads that query: the table
+/// it shadows is never resolved, so it is no relation of the statement. A
+/// qualified name never names a WITH query, as PostgreSQL matches one only
+/// when the relation has no schema (`scanNameSpaceForCTE`), even a query
+/// whose quoted name spells the qualified one.
+#[test]
+fn a_with_query_shadows_the_table_of_its_unqualified_name_only() {
+    for sql in [
+        "WITH j1 AS (SELECT 1 AS n) SELECT n FROM j1",
+        "WITH j1 AS (SELECT 1 AS n) SELECT n FROM j1 AS a JOIN j1 AS b USING (n)",
+        "WITH j1 AS (SELECT 1 AS n) SELECT (SELECT n FROM j1)",
+        "WITH j1 AS (SELECT 1 AS n) SELECT 1 WHERE EXISTS (SELECT 1 FROM j1)",
+    ] {
+        let (resolved, scanned) = catalog_reads(sql);
+        assert!(resolved.is_empty(), "{sql}: {resolved:?}");
+        assert!(scanned.is_empty(), "{sql}: {scanned:?}");
+    }
+    for sql in [
+        "WITH j1 AS (SELECT 1 AS n) SELECT j1_id FROM public.j1",
+        "WITH \"public.j1\" AS (SELECT 1 AS n) SELECT j1_id FROM public.j1",
+    ] {
+        let (resolved, scanned) = catalog_reads(sql);
+        assert_eq!(resolved, ["public.j1"], "{sql}");
+        assert_eq!(scanned, ["public.j1"], "{sql}");
+    }
 }
 
 fn parameter(ordinal: usize, data_type: DataType, pg_type: Option<&str>) -> FieldRef {

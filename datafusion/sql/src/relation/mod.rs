@@ -66,6 +66,21 @@ use match_recognize::MatchRecognizeClause;
 use pivot::{PivotClause, UnpivotClause};
 use set_returning::{SetReturningCall, XmlTableClause};
 
+/// The common table expression in scope a FROM item naming `table_ref` reads.
+/// Only an unqualified name can name one, as PostgreSQL's
+/// `scanNameSpaceForCTE` matches a WITH query only when the relation has no
+/// schema: `s.t` names a catalog relation even under a WITH query `t`, or one
+/// spelled `"s.t"`.
+fn cte_read<'a>(
+    planner_context: &'a PlannerContext,
+    table_ref: &TableReference,
+) -> Result<Option<&'a LogicalPlan>> {
+    match table_ref {
+        TableReference::Bare { table } => planner_context.cte_reference(table),
+        TableReference::Partial { .. } | TableReference::Full { .. } => Ok(None),
+    }
+}
+
 fn normalized_json_table_ident(ident: &Ident) -> String {
     if ident.quote_style.is_some() {
         ident.value.clone()
@@ -365,10 +380,9 @@ impl SqlToRel<'_> {
                 ..
             } => {
                 let table_ref = self.object_name_to_table_reference(name.clone())?;
-                let table_name = table_ref.to_string();
-                let cte = planner_context.cte_reference(&table_name).map_err(|error| {
+                let cte = cte_read(planner_context, &table_ref).map_err(|error| {
                     error.with_diagnostic(Diagnostic::new_error(
-                        format!("WITH query \"{table_name}\" is read here"),
+                        format!("WITH query \"{table_ref}\" is read here"),
                         crate::utils::convert_parser_span(relation_span),
                     ))
                 })?;
@@ -379,38 +393,37 @@ impl SqlToRel<'_> {
                     self.context_provider
                         .resolve_table_reference(table_ref.clone())?
                 };
-                let mut plan = match (
-                    cte,
-                    self.relation_table_source(
-                        resolved_table_ref.clone(),
-                        sample.is_some(),
-                    ),
-                ) {
-                    (Some(cte_plan), _) => Ok(cte_plan.clone()),
-                    (_, Ok(provider)) => {
-                        let plan = LogicalPlanBuilder::scan(
-                            resolved_table_ref.clone(),
-                            provider,
-                            None,
-                        )?
-                        .build()?;
-                        if *only {
-                            if let LogicalPlan::TableScan(mut scan) = plan {
-                                scan.only = true;
-                                Ok(LogicalPlan::TableScan(scan))
+                // A name a common table expression answers to is never
+                // resolved in the catalog: the relation it shadows is not
+                // read, so it is no relation of the statement.
+                let mut plan = match cte {
+                    Some(cte_plan) => Ok(cte_plan.clone()),
+                    None => match self
+                        .relation_table_source(resolved_table_ref.clone(), sample.is_some())
+                    {
+                        Ok(provider) => {
+                            let plan = LogicalPlanBuilder::scan(
+                                resolved_table_ref.clone(),
+                                provider,
+                                None,
+                            )?
+                            .build()?;
+                            if *only {
+                                if let LogicalPlan::TableScan(mut scan) = plan {
+                                    scan.only = true;
+                                    Ok(LogicalPlan::TableScan(scan))
+                                } else {
+                                    Ok(plan)
+                                }
                             } else {
                                 Ok(plan)
                             }
-                        } else {
-                            Ok(plan)
                         }
-                    }
-                    (None, Err(error)) => {
-                        Err(error.with_diagnostic(Diagnostic::new_error(
+                        Err(error) => Err(error.with_diagnostic(Diagnostic::new_error(
                             format!("table '{table_ref}' not found"),
                             crate::utils::convert_parser_span(relation_span),
-                        )))
-                    }
+                        ))),
+                    },
                 }?;
                 let qualifier = alias.as_ref().map_or_else(
                     || resolved_table_ref.clone(),
@@ -748,10 +761,9 @@ impl SqlToRel<'_> {
             } => {
                 // Normalize name and alias
                 let table_ref = self.object_name_to_table_reference(name)?;
-                let table_name = table_ref.to_string();
-                let cte = planner_context.cte_reference(&table_name).map_err(|error| {
+                let cte = cte_read(planner_context, &table_ref).map_err(|error| {
                     error.with_diagnostic(Diagnostic::new_error(
-                        format!("WITH query \"{table_name}\" is read here"),
+                        format!("WITH query \"{table_ref}\" is read here"),
                         crate::utils::convert_parser_span(relation_span),
                     ))
                 })?;
@@ -762,42 +774,40 @@ impl SqlToRel<'_> {
                     self.context_provider
                         .resolve_table_reference(table_ref.clone())?
                 };
-                let mut plan = match (
-                    cte,
-                    self.relation_table_source(
-                        resolved_table_ref.clone(),
-                        sample.is_some(),
-                    ),
-                ) {
-                    (Some(cte_plan), _) => Ok(cte_plan.clone()),
-                    (_, Ok(provider)) => {
-                        let plan = LogicalPlanBuilder::scan(
-                            resolved_table_ref.clone(),
-                            provider,
-                            None,
-                        )?
-                        .build()?;
-                        // Preserve the PostgreSQL `FROM ONLY t` modifier on
-                        // the scan so the engine can exclude inheriting
-                        // descendant tables.
-                        if only {
-                            if let LogicalPlan::TableScan(mut scan) = plan {
-                                scan.only = true;
-                                Ok(LogicalPlan::TableScan(scan))
+                // A name a common table expression answers to is never
+                // resolved in the catalog: the relation it shadows is not
+                // read, so it is no relation of the statement.
+                let mut plan = match cte {
+                    Some(cte_plan) => Ok(cte_plan.clone()),
+                    None => match self
+                        .relation_table_source(resolved_table_ref.clone(), sample.is_some())
+                    {
+                        Ok(provider) => {
+                            let plan = LogicalPlanBuilder::scan(
+                                resolved_table_ref.clone(),
+                                provider,
+                                None,
+                            )?
+                            .build()?;
+                            // Preserve the PostgreSQL `FROM ONLY t` modifier on
+                            // the scan so the engine can exclude inheriting
+                            // descendant tables.
+                            if only {
+                                if let LogicalPlan::TableScan(mut scan) = plan {
+                                    scan.only = true;
+                                    Ok(LogicalPlan::TableScan(scan))
+                                } else {
+                                    Ok(plan)
+                                }
                             } else {
                                 Ok(plan)
                             }
-                        } else {
-                            Ok(plan)
                         }
-                    }
-                    (None, Err(e)) => {
-                        let e = e.with_diagnostic(Diagnostic::new_error(
+                        Err(error) => Err(error.with_diagnostic(Diagnostic::new_error(
                             format!("table '{table_ref}' not found"),
                             crate::utils::convert_parser_span(relation_span),
-                        ));
-                        Err(e)
-                    }
+                        ))),
+                    },
                 }?;
                 let qualifier = alias.as_ref().map_or_else(
                     || resolved_table_ref.clone(),

@@ -436,28 +436,31 @@ pub fn carried_presence_column_name(ordinal: usize) -> String {
 /// assigned to it; a joined column keeps its own. A system column of the
 /// target that the input does not carry (an INSERT writes none) follows the
 /// input's columns: RETURNING reads it from the relation the row is stored
-/// in, not from the input.
+/// in, not from the input. The input's columns pair with the target's in
+/// order, passing over each system column the input does not carry where it
+/// stands, wherever the target places it (a catalog relation leads with
+/// `tableoid`).
 pub fn written_row_schema(input: &DFSchema, target: &Schema) -> Result<DFSchema> {
-    let mut fields = input
-        .iter()
-        .enumerate()
-        .map(|(index, (qualifier, field))| {
-            let Some(column) = target.fields().get(index) else {
-                return Ok((qualifier.cloned(), Arc::clone(field)));
-            };
-            if column.name() != field.name() {
-                if is_system_column(column) {
-                    return Ok((qualifier.cloned(), Arc::clone(field)));
-                }
+    let mut columns = target.fields().iter().peekable();
+    let mut fields = Vec::with_capacity(input.fields().len());
+    for (index, (qualifier, field)) in input.iter().enumerate() {
+        while columns
+            .next_if(|column| is_system_column(column) && column.name() != field.name())
+            .is_some()
+        {}
+        let written = match columns.next() {
+            None => Arc::clone(field),
+            Some(column) if column.name() == field.name() => Arc::clone(column),
+            Some(column) => {
                 return internal_err!(
                     "DML input column {index} is {}, not the target column {}",
                     field.name(),
                     column.name()
                 );
             }
-            Ok((qualifier.cloned(), Arc::clone(column)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        };
+        fields.push((qualifier.cloned(), written));
+    }
     for column in target.fields() {
         if is_system_column(column)
             && !input
@@ -1094,4 +1097,84 @@ pub(crate) fn make_count_schema() -> DFSchemaRef {
             .try_into()
             .unwrap(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::SYSTEM_COLUMN_METADATA_KEY;
+
+    fn system(name: &str) -> Field {
+        Field::new(name, DataType::Int32, false).with_metadata(HashMap::from([(
+            SYSTEM_COLUMN_METADATA_KEY.to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    /// A target column carrying an identity the input's field lacks, so the
+    /// written row's field shows which of the two it is.
+    fn stored(name: &str) -> Field {
+        Field::new(name, DataType::Utf8, true).with_metadata(HashMap::from([(
+            "stored".to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    fn input(names: &[&str]) -> DFSchema {
+        DFSchema::try_from_qualified_schema(
+            "t",
+            &Schema::new(
+                names
+                    .iter()
+                    .map(|name| Field::new(*name, DataType::Utf8, true))
+                    .collect::<Vec<_>>(),
+            ),
+        )
+        .unwrap()
+    }
+
+    /// An INSERT's row carries no system column, wherever the target places
+    /// its system columns: before its data columns (a catalog relation's
+    /// `tableoid`) as after them. Each input column takes its target column's
+    /// field, a column past the target's (a joined relation's) keeps its own,
+    /// and the system columns follow in the target's order.
+    #[test]
+    fn the_written_row_pairs_data_columns_past_the_system_columns() {
+        let target = Schema::new(vec![
+            system("tableoid"),
+            stored("oid"),
+            stored("relname"),
+            system("ctid"),
+        ]);
+        let written = written_row_schema(&input(&["oid", "relname", "joined"]), &target)
+            .unwrap();
+        let names = written
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["oid", "relname", "joined", "tableoid", "ctid"]);
+        for index in 0..2 {
+            assert!(written.field(index).metadata().contains_key("stored"));
+        }
+        assert!(!written.field(2).metadata().contains_key("stored"));
+        assert!(is_system_column(written.field(3)));
+        assert!(is_system_column(written.field(4)));
+
+        // An input that carries a system column pairs it where it stands.
+        let carried = written_row_schema(
+            &input(&["tableoid", "oid", "relname"]),
+            &target,
+        )
+        .unwrap();
+        assert!(is_system_column(carried.field(0)));
+        assert_eq!(carried.fields().len(), 4);
+    }
+
+    /// A data column out of the target's order is a defect of the input.
+    #[test]
+    fn a_data_column_out_of_order_is_refused() {
+        let target = Schema::new(vec![system("tableoid"), stored("oid"), stored("relname")]);
+        assert!(written_row_schema(&input(&["relname", "oid"]), &target).is_err());
+    }
 }
