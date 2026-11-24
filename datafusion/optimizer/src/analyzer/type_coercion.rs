@@ -1412,9 +1412,13 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
 /// **Processing order**: The function starts with the base schema (first input) and then
 /// processes remaining inputs sequentially, with later inputs taking precedence in merging.
 ///
-/// **Schema-level metadata merging**: Later schemas take precedence for duplicate keys.
+/// **Schema-level metadata**: only what every input's schema agrees on is kept.
 ///
-/// **Field-level metadata merging**: Later fields take precedence for duplicate metadata keys.
+/// **Field-level metadata**: only what every input's field agrees on is kept, as
+/// `Union::try_new` keeps it (`intersect_metadata_for_union`), so a type
+/// identity one branch states and another does not is no identity of the
+/// result: PostgreSQL's `select_common_typmod` keeps a typmod only where every
+/// input has it.
 ///
 /// **Type coercion precedence**: The coerced type is determined by iteratively applying
 /// `comparison_coercion()` between the accumulated type and each new input's type. The
@@ -1424,8 +1428,7 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
 /// Once any input field is nullable, the result field becomes nullable permanently.
 /// Later inputs can make a field nullable but cannot make it non-nullable.
 ///
-/// **Field precedence**: Field names come from the first (base) schema, but the field properties
-/// (nullability and field-level metadata) have later schemas taking precedence.
+/// **Field precedence**: Field names come from the first (base) schema.
 ///
 /// **Example**:
 /// ```sql
@@ -1436,13 +1439,13 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
 /// SELECT a, b FROM table3  -- a: Int32, metadata {"encoding": "utf8"}, nullable=false
 /// -- Result:
 /// -- a: Int64 (from type coercion), nullable=true (from table2),
-/// -- metadata: {"source": "t2", "encoding": "utf8"} (later inputs take precedence)
+/// -- metadata: {} (no key every input agrees on)
 /// ```
 ///
 /// **Precedence Summary**:
 /// - **Datatypes**: Determined by `comparison_coercion()` rules, not input order
 /// - **Nullability**: Later inputs can add nullability but cannot remove it (logical OR)
-/// - **Metadata**: Later inputs take precedence for same keys (HashMap::extend semantics)
+/// - **Metadata**: Only entries every input agrees on are kept
 pub fn coerce_union_schema(inputs: &[Arc<LogicalPlan>]) -> Result<DFSchema> {
     coerce_union_schema_with_schema(&inputs[1..], inputs[0].schema())
 }
@@ -1470,7 +1473,7 @@ fn coerce_union_schema_with_schema(
 
     for (i, plan) in inputs.iter().enumerate() {
         let plan_schema = plan.schema();
-        metadata.extend(plan_schema.metadata().clone());
+        metadata.retain(|key, value| plan_schema.metadata().get(key) == Some(value));
 
         if plan_schema.fields().len() != base_schema.fields().len() {
             return plan_err!(
@@ -1504,7 +1507,7 @@ fn coerce_union_schema_with_schema(
 
             *union_datatype = coerced_type;
             *union_nullable = *union_nullable || plan_field.is_nullable();
-            union_field_map.extend(plan_field.metadata().clone());
+            union_field_map.retain(|key, value| plan_field.metadata().get(key) == Some(value));
         }
     }
     let union_qualified_fields = izip!(
