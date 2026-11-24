@@ -566,6 +566,9 @@ impl TreeNodeRewriter for ConstEvaluator<'_> {
 
     fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         match self.can_evaluate.pop() {
+            // A typed NULL cast stays as written; an expression over it is
+            // still evaluated, its own type saying what its result is.
+            Some(true) if Self::is_typed_null_cast(&expr) => Ok(Transformed::no(expr)),
             // Certain expressions such as `CASE` and `COALESCE` are short-circuiting
             // and may not evaluate all their sub expressions. Thus, if
             // any error is countered during simplification, return the original
@@ -716,17 +719,6 @@ impl<'a> ConstEvaluator<'a> {
             {
                 false
             }
-            // A cast the statement wrote to a type whose field names nothing
-            // is what says a NULL under it has that type. A NULL constant in
-            // its place would read as an untyped NULL wherever a result's
-            // type is chosen from its members, so the cast stays.
-            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
-                if !is_type_only_cast_target(field)
-                    && field.metadata().is_empty()
-                    && is_null_or_cast(expr) =>
-            {
-                false
-            }
             // An array cast between shapes keeps each value's own shape, which
             // a literal of the cast's type could not hold.
             Expr::Cast(cast)
@@ -757,6 +749,25 @@ impl<'a> ConstEvaluator<'a> {
             | Expr::TryCast { .. }
             | Expr::InList { .. } => true,
         }
+    }
+
+    /// A cast the statement wrote to a type whose field names nothing, over a
+    /// NULL, with the aliases that mark it: the cast is what says the NULL has
+    /// that type. A NULL constant in its place would read as an untyped NULL
+    /// wherever a result's type is chosen from its members, so the cast is
+    /// never replaced by the constant it evaluates to.
+    fn is_typed_null_cast(expr: &Expr) -> bool {
+        let mut expr = expr;
+        while let Expr::Alias(alias) = expr {
+            expr = alias.expr.as_ref();
+        }
+        matches!(
+            expr,
+            Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })
+                if !is_type_only_cast_target(field)
+                    && field.metadata().is_empty()
+                    && is_null_or_cast(expr)
+        )
     }
 
     /// Whether the constant expression `expr` is a list, a PostgreSQL array.
@@ -5243,6 +5254,18 @@ mod tests {
             Arc::new(Field::new("", DataType::Utf8, false)),
         ));
         assert_eq!(simplify(written_unnamed.clone()), written_unnamed);
+
+        // An expression over that cast is evaluated all the same: a
+        // comparison says its result is a boolean.
+        let written_int = Expr::Cast(Cast::new_from_field(
+            Box::new(Expr::Literal(ScalarValue::Null, None)),
+            Arc::new(Field::new("", DataType::Int32, true)),
+        ));
+        assert_eq!(simplify(written_int.clone()), written_int);
+        assert!(matches!(
+            simplify(written_int.gt_eq(lit(10i32))),
+            Expr::Literal(ScalarValue::Boolean(None), _)
+        ));
     }
 
     #[test]
