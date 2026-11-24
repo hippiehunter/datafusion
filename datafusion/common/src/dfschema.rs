@@ -1294,11 +1294,10 @@ impl<P: AsRef<DFSchema> + std::fmt::Debug> ExprSchema for P {
 }
 
 impl ExprSchema for DFSchema {
+    /// The column's field. A column the schema lacks is reported with the
+    /// column's own spans, so the error points at the reference.
     fn field_from_column(&self, col: &Column) -> Result<&FieldRef> {
-        match &col.relation {
-            Some(r) => self.field_with_qualified_name(r, &col.name),
-            None => self.field_with_unqualified_name(&col.name),
-        }
+        self.qualified_field_from_column(col).map(|(_, field)| field)
     }
 }
 
