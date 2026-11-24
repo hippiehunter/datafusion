@@ -1561,8 +1561,10 @@ fn initial_depth() -> SQLExpr {
 /// record carries in its first field.
 fn next_depth(sequence: &Ident) -> SQLExpr {
     SQLExpr::BinaryOp {
+        // Parenthesized, the sequence is the value whose field is read;
+        // `sequence.f1` would name a relation `sequence`.
         left: SQLBox::new(SQLExpr::CompoundFieldAccess {
-            root: SQLBox::new(identifier(sequence)),
+            root: SQLBox::new(SQLExpr::Nested(SQLBox::new(identifier(sequence)))),
             access_chain: vec![AccessExpr::Dot(SQLExpr::Identifier(Ident::new("f1")))],
             suffix_token: AttachedToken::empty(),
         }),
