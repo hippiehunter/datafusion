@@ -2125,6 +2125,9 @@ pub struct RawCaseExpr {
 pub struct RawFieldAccessExpr {
     pub field_access: GetFieldAccess,
     pub expr: Expr,
+    /// Where the accessed value was written, which an error about the
+    /// access points at; `None` for an access the SQL did not write.
+    pub span: Option<Span>,
 }
 
 /// One subscript of a run written together on one value: `[i]`, or
@@ -2145,6 +2148,9 @@ pub enum SubscriptStep {
 pub struct RawSubscriptExpr {
     pub expr: Expr,
     pub subscripts: Vec<SubscriptStep>,
+    /// Where the subscripted value was written, which an error about the
+    /// subscripts points at; `None` for subscripts the SQL did not write.
+    pub span: Option<Span>,
 }
 
 /// One step of an assignment target's path below its column: `col[i]`,

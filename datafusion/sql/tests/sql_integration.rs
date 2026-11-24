@@ -6134,6 +6134,7 @@ mod postgres_planning_semantics {
                 field_access => Ok(PlannerResult::Original(RawFieldAccessExpr {
                     field_access,
                     expr: expr.expr,
+                    span: expr.span,
                 })),
             }
         }

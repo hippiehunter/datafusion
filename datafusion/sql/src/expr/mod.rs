@@ -30,15 +30,16 @@ use sqlparser::ast::{
     StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
     VectorDistanceOperator,
 };
+use sqlparser::ast::Spanned;
 
 use datafusion_common::{
-    DFSchema, Result, ScalarValue, internal_datafusion_err, internal_err, not_impl_err,
+    DFSchema, Result, ScalarValue, Span, internal_datafusion_err, internal_err, not_impl_err,
     plan_datafusion_err, plan_err, sqlstate_datafusion_err,
 };
 
 use datafusion_common::Diagnostic;
 
-use crate::utils::convert_parser_span;
+use crate::utils::{convert_parser_location, convert_parser_span};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr::{
     AllExpr, AnyExpr, InList, Placeholder, QuantifiedSource, WildcardOptions,
@@ -2647,6 +2648,10 @@ impl SqlToRel<'_> {
                 );
             }
         }
+        // Every access in the chain reads a value whose location is the
+        // root's, as PostgreSQL locates a field access or subscript at its
+        // leftmost operand.
+        let span = convert_parser_location(root.location(), root.span());
         let (root, access_chain) = self.extract_root_and_access_chain(
             root,
             access_chain,
@@ -2772,10 +2777,14 @@ impl SqlToRel<'_> {
             .into_iter()
             .try_fold(root, |expr, access| match access {
                 ChainAccess::Field(field_access) => {
-                    self.plan_one_field_access(expr, field_access, schema)
+                    self.plan_one_field_access(expr, field_access, schema, span)
                 }
                 ChainAccess::Subscripts(subscripts) => {
-                    let mut run = RawSubscriptExpr { expr, subscripts };
+                    let mut run = RawSubscriptExpr {
+                        expr,
+                        subscripts,
+                        span,
+                    };
                     for planner in self.context_provider.get_expr_planners() {
                         match planner.plan_subscripts(run, schema)? {
                             PlannerResult::Planned(expr) => return Ok(expr),
@@ -2789,6 +2798,7 @@ impl SqlToRel<'_> {
                                 expr,
                                 subscript_field_access(subscript),
                                 schema,
+                                span,
                             )
                         })
                 }
@@ -2801,8 +2811,13 @@ impl SqlToRel<'_> {
         expr: Expr,
         field_access: GetFieldAccess,
         schema: &DFSchema,
+        span: Option<Span>,
     ) -> Result<Expr> {
-        let mut field_access_expr = RawFieldAccessExpr { expr, field_access };
+        let mut field_access_expr = RawFieldAccessExpr {
+            expr,
+            field_access,
+            span,
+        };
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_field_access(field_access_expr, schema)? {
                 PlannerResult::Planned(expr) => return Ok(expr),
