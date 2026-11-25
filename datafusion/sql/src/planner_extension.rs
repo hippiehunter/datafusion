@@ -60,6 +60,17 @@ use crate::planner::{PlannerContext, SqlToRel};
 /// a FROM item, read as a value, is that column.
 pub const FUNCTION_SCALAR_COLUMN_METADATA_KEY: &str = "pg_function_scalar_column";
 
+/// What a positional call of one argument under a type's name is, where no
+/// function answers to the name ([`ContextProvider::type_named_call_cast`]).
+#[derive(Debug, Clone)]
+pub enum TypeNamedCall {
+    /// The cast of the argument to the type, planned as
+    /// `CAST(argument AS type)` is.
+    Cast(sqlparser::ast::DataType),
+    /// The argument itself: a value already of the type the name names.
+    Value,
+}
+
 /// Row expansion supplied by an embedding. List columns zip by position;
 /// a list of records evaluates a multi-column function and its arguments once.
 #[derive(Debug, Clone)]
@@ -1340,20 +1351,20 @@ pub trait ContextProvider {
         Ok(None)
     }
 
-    /// The type a positional call of one `argument`, written `name_parts`
-    /// (each part as the identifier folding read it), casts that argument
-    /// to when no function answers to the name: PostgreSQL's
-    /// `func_get_detail` reads `typename(value)` as the cast to the type the
-    /// name names when the argument is an untyped constant or its explicit
-    /// cast to the type relabels it or passes it through text. The cast
-    /// plans as `CAST(argument AS type)` does. `None` leaves the call to
+    /// What a positional call of one `argument`, written `name_parts` (each
+    /// part as the identifier folding read it), is when no function answers
+    /// to the name: PostgreSQL's `func_get_detail` reads `typename(value)`
+    /// as the cast to the type the name names when the argument is an
+    /// untyped constant or its explicit cast to the type relabels it or
+    /// passes it through text, and `coerce_type` leaves a value already of
+    /// that type as it is. `None` leaves the call to
     /// [`Self::undefined_function_error`].
     fn type_named_call_cast(
         &self,
         _name_parts: &[String],
         _argument: &Expr,
         _schema: &DFSchema,
-    ) -> Result<Option<sqlparser::ast::DataType>> {
+    ) -> Result<Option<TypeNamedCall>> {
         Ok(None)
     }
 

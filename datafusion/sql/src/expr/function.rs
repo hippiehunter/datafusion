@@ -18,7 +18,7 @@
 use crate::definition_plan::{SetReturningCall, WithQuery, as_definition_node};
 use crate::planner::{
     PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm, RawWindowExpr,
-    RoutineCallKind, SqlToRel,
+    RoutineCallKind, SqlToRel, TypeNamedCall,
 };
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -1490,11 +1490,21 @@ impl SqlToRel<'_> {
             && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = args
         {
             let argument = self.sql_expr_to_logical_expr(argument, schema, planner_context)?;
-            if let Some(target) =
-                self.context_provider
-                    .type_named_call_cast(&name_parts, &argument, schema)?
+            match self
+                .context_provider
+                .type_named_call_cast(&name_parts, &argument, schema)?
             {
-                return self.finish_cast_expr(argument, &target, CastKind::Cast, None, schema);
+                Some(TypeNamedCall::Cast(target)) => {
+                    return self.finish_cast_expr(
+                        argument,
+                        &target,
+                        CastKind::Cast,
+                        None,
+                        schema,
+                    );
+                }
+                Some(TypeNamedCall::Value) => return Ok(argument),
+                None => {}
             }
         }
 
