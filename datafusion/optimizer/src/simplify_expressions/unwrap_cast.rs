@@ -115,13 +115,18 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_binary<
     match (expr, literal) {
         (
             Expr::TryCast(TryCast {
-                expr: left_expr, ..
+                expr: left_expr,
+                field,
             })
             | Expr::Cast(Cast {
-                expr: left_expr, ..
+                expr: left_expr,
+                field,
             }),
             Expr::Literal(lit_val, _),
         ) => {
+            if !info.unwraps_cast(left_expr, field) {
+                return false;
+            }
             let Ok(expr_type) = info.get_data_type(left_expr) else {
                 return false;
             };
@@ -150,14 +155,19 @@ pub(super) fn is_cast_expr_and_support_unwrap_cast_in_comparison_for_inlist<
     list: &[Expr],
 ) -> bool {
     let (Expr::TryCast(TryCast {
-        expr: left_expr, ..
+        expr: left_expr,
+        field,
     })
     | Expr::Cast(Cast {
-        expr: left_expr, ..
+        expr: left_expr,
+        field,
     })) = expr
     else {
         return false;
     };
+    if !info.unwraps_cast(left_expr, field) {
+        return false;
+    }
 
     let Ok(expr_type) = info.get_data_type(left_expr) else {
         return false;

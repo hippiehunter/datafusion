@@ -17,7 +17,7 @@
 
 //! Structs and traits to provide the information needed for expression simplification.
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{DFSchemaRef, Result, internal_datafusion_err};
 
 use crate::{Expr, ExprSchemable, execution_props::ExecutionProps};
@@ -40,6 +40,15 @@ pub trait SimplifyInfo {
 
     /// Returns data type of this expr needed for determining optimized int type of a value
     fn get_data_type(&self, expr: &Expr) -> Result<DataType>;
+
+    /// Whether a comparison of `operand` cast to `cast` with a constant may
+    /// be rewritten as `operand` compared with the constant converted to
+    /// `operand`'s type. A type system whose comparison of the cast's type
+    /// orders values differently from `operand`'s answers false for that
+    /// cast.
+    fn unwraps_cast(&self, _operand: &Expr, _cast: &FieldRef) -> bool {
+        true
+    }
 }
 
 /// Provides simplification information based on DFSchema and
