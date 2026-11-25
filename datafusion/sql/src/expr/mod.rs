@@ -2486,6 +2486,30 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
         let arg = self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
+        self.regclass_cast_of(arg, schema)
+    }
+
+    /// The cast the SQL writes of `operand`, a value already planned, to
+    /// `data_type`, planned as `CAST(operand AS data_type)` is: `regclass`
+    /// through its input or text function, any other type through the
+    /// expression planners' cast. A host that plans a written cast over a
+    /// value it bound itself plans it here.
+    pub fn plan_written_cast(
+        &self,
+        operand: Expr,
+        data_type: &SQLDataType,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        if Self::is_regclass_sql_type(data_type) {
+            return self.regclass_cast_of(operand, schema);
+        }
+        self.finish_cast_expr(operand, data_type, CastKind::Cast, None, schema)
+    }
+
+    /// `arg` cast to `regclass`: a `text` or `character varying` value
+    /// names a relation (`regclass(text)`); any other value is read by
+    /// `regclassin`.
+    fn regclass_cast_of(&self, arg: Expr, schema: &DFSchema) -> Result<Expr> {
         if Self::is_text_typed_value(&arg, schema)? {
             return self.regclass_function_call("__dbl_regclass_from_text", arg);
         }
