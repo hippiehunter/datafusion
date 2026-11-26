@@ -294,9 +294,25 @@ impl SqlToRel<'_> {
         parts.is_some_and(|parts| self.context_provider.names_hierarchical_path_function(&parts))
     }
 
-    /// A PRIOR or CONNECT_BY_ROOT operand (or an ORDER SIBLINGS BY key),
-    /// planned over the hierarchy's input row in `clause`.
+    /// A PRIOR or CONNECT_BY_ROOT operand, planned over the hierarchy's
+    /// input row in `clause`. No aggregate is allowed there (ORA-00934).
     fn plan_hierarchy_operand(
+        &self,
+        operand: &SQLExpr,
+        clause: HierarchyClause,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let planned = self.plan_over_hierarchy_input(operand, clause, planner_context)?;
+        if !find_aggregate_exprs(std::slice::from_ref(&planned)).is_empty() {
+            return Err(oradb(ORA_00934));
+        }
+        Ok(planned)
+    }
+
+    /// `operand` (a hierarchical operator's operand, an ORDER SIBLINGS BY
+    /// key) planned over the hierarchy's input row in `clause`, where ROWNUM
+    /// is not allowed (ORA-00976).
+    fn plan_over_hierarchy_input(
         &self,
         operand: &SQLExpr,
         clause: HierarchyClause,
@@ -312,11 +328,7 @@ impl SqlToRel<'_> {
             _ => self.sql_to_expr_ref(operand, &input, planner_context),
         };
         hierarchy_mut(planner_context)?.clause = enclosing;
-        let planned = planned?;
-        if !find_aggregate_exprs(std::slice::from_ref(&planned)).is_empty() {
-            return Err(oradb(ORA_00934));
-        }
-        Ok(planned)
+        planned
     }
 
     /// The rows of the hierarchical query block `select`, connected by
@@ -547,7 +559,10 @@ impl SqlToRel<'_> {
     }
 
     /// ORDER SIBLINGS BY: each key an expression of the input row, or the
-    /// select-list item a position or an alias names.
+    /// select-list item a position or an alias names. A key naming an item
+    /// that aggregates orders nothing: the aggregate makes the block one
+    /// row, which has no siblings to order. An aggregate written as the key
+    /// itself is not allowed there (ORA-00934).
     fn plan_sibling_keys(
         &self,
         select: &Select,
@@ -580,8 +595,17 @@ impl SqlToRel<'_> {
                 Some(item) => (item, true),
                 None => (&key.expr, false),
             };
-            let expr =
-                self.plan_hierarchy_operand(written, HierarchyClause::SiblingKey, planner_context)?;
+            let expr = self.plan_over_hierarchy_input(
+                written,
+                HierarchyClause::SiblingKey,
+                planner_context,
+            )?;
+            if !find_aggregate_exprs(std::slice::from_ref(&expr)).is_empty() {
+                if named {
+                    continue;
+                }
+                return Err(oradb(ORA_00934));
+            }
             // A key naming a select-list item evaluates the item's
             // expression again for the key; an item that is not the same
             // each time it is evaluated cannot be read that way.

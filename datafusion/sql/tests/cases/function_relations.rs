@@ -19,7 +19,9 @@
 //! a column of an earlier FROM item, whichever way the item is joined, plans
 //! as a correlated function relation the join resolves, and its columns are
 //! named by PostgreSQL's rule (the function's name, a bare table alias for a
-//! one-column result, the alias column list, `ordinality`).
+//! one-column result, the alias column list, `ordinality`). Oracle's table
+//! collection expression `TABLE(operand)` reads earlier FROM items the same
+//! way.
 
 use std::sync::Arc;
 
@@ -74,6 +76,19 @@ impl ContextProvider for UnnestProvider {
         _column_definitions: Option<&[arrow::datatypes::FieldRef]>,
     ) -> Result<Option<SetReturningColumns>> {
         Ok(None)
+    }
+
+    /// `TABLE(collection)` over an array: its elements, as the column
+    /// `column_value`.
+    fn plan_table_collection(
+        &self,
+        collection: Expr,
+        _schema: &DFSchema,
+    ) -> Result<SetReturningColumns> {
+        Ok(SetReturningColumns::Lists(vec![(
+            "column_value".to_string(),
+            collection,
+        )]))
     }
 
     fn create_cte_work_table(
@@ -317,6 +332,23 @@ fn unnest_of_a_composite_array_returns_its_fields() {
         let plan = plan(sql);
         assert_eq!(column_names(&plan), names, "{sql}");
         assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64, "{sql}");
+    }
+}
+
+/// `TABLE(operand)` over an operand that is no call is a table collection
+/// expression: the rows the provider expands the collection into, reading
+/// the earlier FROM items as a function's arguments do. Unaliased, the item
+/// is named `table`.
+#[test]
+fn a_table_collection_expression_reads_an_earlier_from_item() {
+    for sql in [
+        format!("SELECT column_value FROM unnest_table, TABLE({ARRAY})"),
+        format!("SELECT \"table\".column_value FROM unnest_table, TABLE({ARRAY})"),
+        "SELECT column_value FROM unnest_table AS t, TABLE(t.array_col)".to_string(),
+    ] {
+        let planned = plan(&sql);
+        assert!(reads_earlier_item(&planned), "{sql}:\n{}", planned.display_indent());
+        assert_eq!(column_names(&planned), vec!["column_value"], "{sql}");
     }
 }
 

@@ -84,7 +84,10 @@ fn multi_cell_reference() -> DataFusionError {
     oradb("42000", 32622, "illegal multi-cell reference")
 }
 
-fn column_not_allowed() -> DataFusionError {
+/// Oracle's ORA-00984: a column where the clause allows none, such as a
+/// column of a FROM item of a MODEL query block in the block's select list
+/// or ORDER BY.
+pub(crate) fn column_not_allowed() -> DataFusionError {
     oradb("42000", 984, "column not allowed here")
 }
 
@@ -641,8 +644,12 @@ impl Canonical<'_> {
     }
 }
 
-/// `expr` of `field`'s type: an untyped bind takes it, another type is cast
-/// to it.
+/// `expr` of `field`'s type, its declaration (the metadata that carries a
+/// declared length or precision) included: an untyped bind takes it, a
+/// value of another type or declaration is cast to it. A rule's value is
+/// thereby converted to the measure's declared field, as Oracle converts
+/// the value a rule assigns (a value too long for the measure is ORA-25137),
+/// never kept at its own length.
 fn typed_as(expr: Expr, field: &FieldRef, schema: &DFSchema) -> Result<Expr> {
     if let Expr::Placeholder(Placeholder {
         id, field: None, ..
@@ -654,7 +661,8 @@ fn typed_as(expr: Expr, field: &FieldRef, schema: &DFSchema) -> Result<Expr> {
         )));
     }
     let (expr, _) = expr.infer_placeholder_types(schema)?;
-    if expr.get_type(schema)? == *field.data_type() {
+    let (_, typed) = expr.to_field(schema)?;
+    if typed.data_type() == field.data_type() && typed.metadata() == field.metadata() {
         return Ok(expr);
     }
     Ok(Expr::Cast(Cast::new_from_field(Box::new(expr), Arc::clone(field))))
@@ -852,6 +860,7 @@ impl SqlToRel<'_> {
         source_select.distinct = None;
         source_select.into = None;
         let source = self.select_to_plan_ref(&source_select, None, planner_context)?;
+        let block_relations = from_item_range_variables(&source)?;
         // The model's columns are the node's input columns of their names.
         let named = source
             .schema()
@@ -1139,7 +1148,9 @@ impl SqlToRel<'_> {
             node: Arc::new(node),
         });
 
-        // The select list over the model's columns.
+        // The select list over the model's columns. It and the query's
+        // ORDER BY name no FROM item of the block (ORA-00984).
+        planner_context.set_model_block_relations(Arc::from(block_relations));
         let prepared =
             self.prepare_select_exprs_ref(&plan, &select.projection, false, planner_context)?;
         for item in &prepared.exprs {
@@ -2071,6 +2082,30 @@ fn dimension_field(columns: &ScopeColumns, index: usize) -> Result<FieldRef> {
     }
 }
 
+/// The range variables of the FROM items `rows`, a query block's rows as
+/// planned, reads: the qualifiers of the columns its plan carries, down to
+/// each FROM item, named by its alias or a table's own name.
+fn from_item_range_variables(rows: &LogicalPlan) -> Result<Vec<TableReference>> {
+    let mut found: Vec<TableReference> = Vec::new();
+    rows.apply(|node| {
+        for (qualifier, _) in node.schema().iter() {
+            if let Some(qualifier) = qualifier
+                && !found.contains(qualifier)
+            {
+                found.push(qualifier.clone());
+            }
+        }
+        // What a FROM item reads is no FROM item of the block.
+        Ok(match node {
+            LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => {
+                TreeNodeRecursion::Jump
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
+}
+
 /// The select list of a MODEL query block reads only the model's columns,
 /// and neither aggregates nor windows them.
 fn check_model_select_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
@@ -2183,6 +2218,29 @@ mod tests {
         let (name, coordinates) = subscripted_name(&root, &chain).expect("a cell");
         assert_eq!(*name, root);
         assert_eq!(coordinates.len(), 2);
+    }
+
+    /// A value takes a model column's whole field: one of the column's Arrow
+    /// type but not its declaration (a character value beside a measure of
+    /// declared length) is cast to the column's field, which checks its
+    /// length; one of the column's declaration is kept as it is.
+    #[test]
+    fn a_value_takes_its_column_declaration() {
+        let declared = Arc::new(Field::new("s", DataType::Utf8, true).with_metadata(
+            HashMap::from([("declared_length".to_string(), "1".to_string())]),
+        ));
+        let schema = DFSchema::empty();
+        let longer = Expr::Literal(ScalarValue::Utf8(Some("abcdef".to_string())), None);
+        let typed = typed_as(longer, &declared, &schema).unwrap();
+        assert!(
+            matches!(&typed, Expr::Cast(cast) if cast.field == declared),
+            "{typed}"
+        );
+        let same = Expr::Literal(
+            ScalarValue::Utf8(Some("a".to_string())),
+            Some(FieldMetadata::new_from_field(&declared)),
+        );
+        assert_eq!(typed_as(same.clone(), &declared, &schema).unwrap(), same);
     }
 
     #[test]

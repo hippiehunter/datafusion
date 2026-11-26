@@ -18,7 +18,8 @@
 //! Oracle DML planning: a multitable INSERT reads its source once, every
 //! condition and sequence draw computed once per source row; a MERGE draws
 //! its sequences once per source row and reads ROWNUM as 0 in its WHEN
-//! clauses; IGNORE_ROW_ON_DUPKEY_INDEX names one unique index of an INSERT's
+//! clauses; an UPDATE carries the ROWNUM each target row took for its
+//! recheck; IGNORE_ROW_ON_DUPKEY_INDEX names one unique index of an INSERT's
 //! target and is refused on other writes.
 
 use std::sync::Arc;
@@ -35,8 +36,8 @@ use datafusion_expr::logical_plan::multitable_insert::{
     MultiTableInsertNode, MultiTableInsertSource,
 };
 use datafusion_expr::{
-    AggregateUDF, Expr, LogicalPlan, ScalarUDF, TableSource, Volatility, WindowUDF,
-    WriteOp, create_udf,
+    AggregateUDF, CarriedJunkColumns, Expr, LogicalPlan, ScalarUDF, TableSource,
+    Volatility, WindowUDF, WriteOp, create_udf,
 };
 use datafusion_sql::parser::DFParser;
 use datafusion_sql::planner::{ContextProvider, ParserOptions, SqlToRel};
@@ -321,6 +322,25 @@ fn rownum_in_a_merge_when_clause_is_zero() {
             .expect("walk")
     });
     assert!(!reads_counter);
+}
+
+/// An UPDATE whose SET list reads ROWNUM carries the number each target row
+/// took, as the column of one more carried relation: a recheck of one row
+/// reads the number the statement gave it.
+#[test]
+fn an_update_reading_rownum_carries_the_number_each_row_took() {
+    let plan = planned("UPDATE j1 SET j1_id = ROWNUM + 100 WHERE j1_string = 'a'");
+    let LogicalPlan::Dml(dml) = &plan else {
+        panic!("an UPDATE: {plan}");
+    };
+    assert_eq!(
+        dml.carried,
+        vec![CarriedJunkColumns {
+            relation: TableReference::bare("__carried_row_number"),
+            columns: vec!["__carried_0_rownum".to_string()],
+            presence: "__carried_0_present".to_string(),
+        }]
+    );
 }
 
 #[test]

@@ -361,6 +361,11 @@ pub struct PlannerContext {
     /// references, `CV`, `PRESENTV`, `PRESENTNNV`, `PREVIOUS` and
     /// `ITERATION_NUMBER` are in scope.
     model_scope: Option<ModelScope>,
+    /// The range variables of the FROM items of the MODEL query block whose
+    /// select list and ORDER BY are being planned at this level, which those
+    /// clauses cannot name: they read the model's columns only. Empty at a
+    /// level without a MODEL clause, including every query nested in one.
+    model_block_relations: Arc<[TableReference]>,
     /// The windows the WINDOW clause of the query level being planned
     /// defines, in order. Empty at a level without a WINDOW clause,
     /// including every query nested in one that has one.
@@ -443,6 +448,7 @@ impl PlannerContext {
             in_graph_table: false,
             in_row_pattern: false,
             model_scope: None,
+            model_block_relations: Arc::from([]),
             window_clause: Arc::from([]),
             grouping_outputs: Arc::from([]),
             resolve_unknowns: true,
@@ -555,6 +561,22 @@ impl PlannerContext {
         scope: Option<ModelScope>,
     ) -> Option<ModelScope> {
         std::mem::replace(&mut self.model_scope, scope)
+    }
+
+    /// The range variables of the FROM items of the MODEL query block whose
+    /// select list and ORDER BY are being planned at this level.
+    pub(crate) fn model_block_relations(&self) -> &[TableReference] {
+        &self.model_block_relations
+    }
+
+    /// Plan the select list and ORDER BY of a MODEL query block whose FROM
+    /// items are `relations` (empty: a level without one), returning the
+    /// previous ones.
+    pub(crate) fn set_model_block_relations(
+        &mut self,
+        relations: Arc<[TableReference]>,
+    ) -> Arc<[TableReference]> {
+        std::mem::replace(&mut self.model_block_relations, relations)
     }
 
     /// Hand an aggregate whose arguments belong to the query at `level` to
@@ -941,8 +963,14 @@ impl<'a> SqlToRel<'a> {
     /// whose generation expression determines it (Oracle's virtual column
     /// `c AS (expr)`), takes the field
     /// [`ContextProvider::generation_expression_field`] gives that
-    /// expression bound over the columns that declare their types.
-    pub fn build_schema(&self, columns: &[SQLColumnDef]) -> Result<Schema> {
+    /// expression bound over the columns that declare their types, qualified
+    /// by `table`, the relation the columns are created in: the expression
+    /// may name a column as `table.column`, as it may once the table exists.
+    pub fn build_schema(
+        &self,
+        columns: &[SQLColumnDef],
+        table: &TableReference,
+    ) -> Result<Schema> {
         let mut fields = Vec::with_capacity(columns.len());
         let mut derived = Vec::new();
         for (position, column) in columns.iter().enumerate() {
@@ -959,11 +987,15 @@ impl<'a> SqlToRel<'a> {
                 .iter()
                 .map(|(_, field)| field.clone())
                 .collect::<Vec<_>>();
-            let scope = DFSchema::try_from(Schema::new(declared.clone()))?;
+            let scope = DFSchema::try_from_qualified_schema(
+                table.clone(),
+                &Schema::new(declared.clone()),
+            )?;
             for position in derived {
                 let column = &columns[position];
-                let expression =
-                    self.bind_type_determining_expression(column, columns, &declared)?;
+                let expression = self.bind_type_determining_expression(
+                    column, columns, &declared, table,
+                )?;
                 let data_type = self
                     .context_provider
                     .generation_expression_field(&expression, &scope)?;
@@ -1010,16 +1042,17 @@ impl<'a> SqlToRel<'a> {
 
     /// The generation expression of `column`, one of `columns` that declares
     /// no type, bound over the fields of the columns that declare theirs
-    /// (`declared`). A generation expression cannot read a generated
-    /// column, so an expression that fails to bind because it reads a column
-    /// whose type is itself still to be derived -- another such column or
-    /// itself -- is refused as reading a generated column, not as reading a
-    /// missing one.
+    /// (`declared`), qualified by `table`, the relation being created. A
+    /// generation expression cannot read a generated column, so an
+    /// expression that fails to bind because it reads a column whose type is
+    /// itself still to be derived -- another such column or itself -- is
+    /// refused as reading a generated column, not as reading a missing one.
     fn bind_type_determining_expression(
         &self,
         column: &SQLColumnDef,
         columns: &[SQLColumnDef],
         declared: &[Field],
+        table: &TableReference,
     ) -> Result<Expr> {
         let Some(expression) = column.options.iter().find_map(|option| match &option
             .option
@@ -1037,7 +1070,10 @@ impl<'a> SqlToRel<'a> {
         };
         let error = match self.sql_expr_to_logical_expr(
             expression,
-            &DFSchema::try_from(Schema::new(declared.to_vec()))?,
+            &DFSchema::try_from_qualified_schema(
+                table.clone(),
+                &Schema::new(declared.to_vec()),
+            )?,
             &mut PlannerContext::without_parameters(),
         ) {
             Ok(bound) => return Ok(bound),
@@ -1056,7 +1092,11 @@ impl<'a> SqlToRel<'a> {
                 .iter()
                 .map(|name| Field::new(name, DataType::Null, true)),
         );
-        let Ok(read) = DFSchema::try_from(Schema::new(scope)).and_then(|scope| {
+        let Ok(read) = DFSchema::try_from_qualified_schema(
+            table.clone(),
+            &Schema::new(scope),
+        )
+        .and_then(|scope| {
             self.sql_expr_to_logical_expr(
                 expression,
                 &scope,

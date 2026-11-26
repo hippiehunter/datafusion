@@ -17,8 +17,9 @@
 
 //! Oracle's query-block operators planned as typed plans: the `(+)`
 //! outer-join operator of a WHERE clause becomes the joins it states over
-//! the planned FROM items, and the counts of a row-limiting clause reach the
-//! Limit as the dialect reads them.
+//! the planned FROM items, the counts of a row-limiting clause reach the
+//! Limit as the dialect reads them, and the select list and ORDER BY of a
+//! MODEL query block name the model's columns, never a FROM item's.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -576,4 +577,29 @@ fn postgresql_keeps_the_written_count_and_refuses_ties_without_order() {
         .downcast_ref::<DataFusionSqlStateError>()
         .unwrap_or_else(|| panic!("{sql}: no SQLSTATE in {error}"));
     assert_eq!(refusal.sqlstate, "42601", "{sql}");
+}
+
+// ----------------------------------------------------------------------------
+// MODEL: the select list and ORDER BY read the model's columns
+// ----------------------------------------------------------------------------
+
+/// The select list and ORDER BY of a MODEL query block read the model's
+/// columns only: a column qualified by a FROM item of the block is not
+/// allowed there (ORA-00984).
+#[test]
+fn a_model_block_select_list_and_order_by_name_no_from_item() {
+    for sql in [
+        "SELECT t.id FROM person t MODEL DIMENSION BY (id) MEASURES (age) \
+         RULES (age[1] = 2)",
+        "SELECT id FROM person t MODEL DIMENSION BY (id) MEASURES (age) \
+         RULES (age[1] = 2) ORDER BY t.id",
+    ] {
+        let refusal = refused(sql);
+        assert_eq!(refusal.sqlstate, "42000", "{sql}: {}", refusal.message);
+        assert!(refusal.message.starts_with("ORA-00984"), "{sql}: {}", refusal.message);
+    }
+    planned(
+        "SELECT id, age FROM person t MODEL DIMENSION BY (id) MEASURES (age) \
+         RULES (age[1] = 2) ORDER BY id",
+    );
 }

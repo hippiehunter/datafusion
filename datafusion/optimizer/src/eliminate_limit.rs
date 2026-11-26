@@ -67,6 +67,13 @@ impl OptimizerRule for EliminateLimit {
 
                 if let Some(v) = fetch {
                     if v == 0 {
+                        // `LIMIT 0` reads no row, but its OFFSET is still
+                        // evaluated: a negative literal is refused here
+                        // (2201X), and an OFFSET that is no literal keeps the
+                        // Limit for execution to evaluate and check.
+                        if !matches!(limit.get_skip_type()?, SkipType::Literal(_)) {
+                            return Ok(Transformed::no(LogicalPlan::Limit(limit)));
+                        }
                         return Ok(Transformed::yes(LogicalPlan::EmptyRelation(
                             EmptyRelation {
                                 produce_one_row: false,
@@ -94,7 +101,7 @@ mod tests {
     use crate::test::*;
     use datafusion_common::Column;
     use datafusion_expr::{
-        col,
+        col, lit,
         logical_plan::{JoinType, builder::LogicalPlanBuilder},
     };
     use std::sync::Arc;
@@ -150,6 +157,31 @@ mod tests {
             plan,
             @ "EmptyRelation: rows=0"
         )
+    }
+
+    /// `LIMIT 0` still evaluates its OFFSET: a negative literal is refused,
+    /// and an OFFSET that is no literal keeps the Limit for execution.
+    #[test]
+    fn limit_0_keeps_an_offset_it_must_evaluate() -> Result<()> {
+        let config = OptimizerContext::new();
+        let negative = LogicalPlanBuilder::from(test_table_scan()?)
+            .limit_by_expr(Some(lit(-1i64)), Some(lit(0i64)))?
+            .build()?;
+        let error = EliminateLimit::new()
+            .rewrite(negative, &config)
+            .expect_err("a negative OFFSET is refused");
+        assert!(
+            error.to_string().contains("OFFSET must not be negative"),
+            "{error}"
+        );
+
+        let computed = LogicalPlanBuilder::from(test_table_scan()?)
+            .limit_by_expr(Some(lit(1i64) + lit(1i64)), Some(lit(0i64)))?
+            .build()?;
+        let rewritten = EliminateLimit::new().rewrite(computed, &config)?;
+        assert!(!rewritten.transformed);
+        assert!(matches!(rewritten.data, LogicalPlan::Limit(_)));
+        Ok(())
     }
 
     #[test]

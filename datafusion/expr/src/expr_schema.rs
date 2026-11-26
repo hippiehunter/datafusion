@@ -166,8 +166,8 @@ impl ExprSchemable for Expr {
                 Ok(return_type)
             }
             Expr::WindowFunction(window_function) => self
-                .data_type_and_nullable_with_window_function(schema, window_function)
-                .map(|(return_type, _)| return_type),
+                .window_function_field(schema, window_function)
+                .map(|field| field.data_type().clone()),
             Expr::AggregateFunction(AggregateFunction {
                 func,
                 params: AggregateFunctionParams { args, .. },
@@ -367,11 +367,8 @@ impl ExprSchemable for Expr {
                 Ok(func.is_nullable())
             }
             Expr::WindowFunction(window_function) => self
-                .data_type_and_nullable_with_window_function(
-                    input_schema,
-                    window_function,
-                )
-                .map(|(_, nullable)| nullable),
+                .window_function_field(input_schema, window_function)
+                .map(|field| field.is_nullable()),
             Expr::ScalarVariable(field, _) => Ok(field.is_nullable()),
             Expr::TryCast { .. } | Expr::Unnest(_) | Expr::Placeholder(_) => Ok(true),
             Expr::IsNull(_)
@@ -506,7 +503,9 @@ impl ExprSchemable for Expr {
     ///   with the default implementation returning empty field metadata
     /// - **Aggregate functions**: Generate metadata via function's [`return_field`] method,
     ///   with the default implementation returning empty field metadata
-    /// - **Window functions**: field metadata is empty
+    /// - **Window functions**: the metadata of the field the function declares
+    ///   ([`return_field`] for an aggregate,
+    ///   [`WindowUDF::field`](crate::WindowUDF::field) otherwise)
     ///
     /// ## Table Reference Scoping
     /// - Establishes proper qualified field references when columns belong to specific tables
@@ -593,13 +592,11 @@ impl ExprSchemable for Expr {
                     lhs_nullable || rhs_nullable,
                 )))
             }
-            Expr::WindowFunction(window_function) => {
-                let (dt, nullable) = self.data_type_and_nullable_with_window_function(
-                    schema,
-                    window_function,
-                )?;
-                Ok(Arc::new(Field::new(&schema_name, dt, nullable)))
-            }
+            // The field the function declares, its metadata included,
+            // named as the expression.
+            Expr::WindowFunction(window_function) => self
+                .window_function_field(schema, window_function)
+                .map(|field| field.renamed(&schema_name)),
             Expr::AggregateFunction(aggregate_function) => {
                 let AggregateFunction {
                     func,
@@ -904,16 +901,20 @@ impl Expr {
     /// to all arguments of the window function to check if it matches
     /// its signature.
     ///
-    /// If successful, this method returns the data type and
-    /// nullability of the window function's result.
+    /// If successful, this method returns the field the function declares
+    /// for its result (an aggregate's [`return_field`], a window function's
+    /// [`field`]): its type, nullability and metadata.
     ///
     /// Otherwise, returns an error if there's a type mismatch between
     /// the window function's signature and the provided arguments.
-    fn data_type_and_nullable_with_window_function(
+    ///
+    /// [`return_field`]: crate::AggregateUDF::return_field
+    /// [`field`]: crate::WindowUDF::field
+    fn window_function_field(
         &self,
         schema: &dyn ExprSchema,
         window_function: &WindowFunction,
-    ) -> Result<(DataType, bool)> {
+    ) -> Result<FieldRef> {
         let WindowFunction {
             fun,
             params: WindowFunctionParams { args, .. },
@@ -938,9 +939,7 @@ impl Expr {
                     .into_iter()
                     .collect::<Vec<_>>();
 
-                let return_field = udaf.return_field(&new_fields)?;
-
-                Ok((return_field.data_type().clone(), return_field.is_nullable()))
+                udaf.return_field(&new_fields)
             }
             WindowFunctionDefinition::WindowUDF(udwf) => {
                 let data_types = fields
@@ -958,7 +957,6 @@ impl Expr {
                 let field_args = WindowUDFFieldArgs::new(&new_fields, &function_name);
 
                 udwf.field(field_args)
-                    .map(|field| (field.data_type().clone(), field.is_nullable()))
             }
         }
     }
@@ -1035,9 +1033,11 @@ mod tests {
     use crate::logical_plan::table_scan;
     use crate::planning_values::{BoundValue, PlanningValues};
     use crate::{
-        ColumnarValue, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-        Volatility, and, col, lit, not, or, out_ref_col_with_metadata, when,
+        ColumnarValue, Operator, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF,
+        ScalarUDFImpl, Volatility, WindowUDF, WindowUDFImpl, and, col, lit, not, or,
+        out_ref_col_with_metadata, when,
     };
+    use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
 
     use arrow::datatypes::Schema;
 
@@ -1613,5 +1613,58 @@ mod tests {
         let schema = MockExprSchema::new();
 
         assert_eq!(meta, expr.metadata(&schema).unwrap());
+    }
+
+    /// A window function whose declared result field carries metadata.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TaggedRank {
+        signature: Signature,
+    }
+
+    impl WindowUDFImpl for TaggedRank {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "tagged_rank"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn partition_evaluator(
+            &self,
+            _args: PartitionEvaluatorArgs,
+        ) -> Result<Box<dyn PartitionEvaluator>> {
+            plan_err!("tagged_rank is only typed")
+        }
+
+        fn field(&self, field_args: WindowUDFFieldArgs) -> Result<FieldRef> {
+            let metadata = HashMap::from([("pg_type".to_string(), "int8".to_string())]);
+            Ok(Arc::new(
+                Field::new(field_args.name(), DataType::Int64, false)
+                    .with_metadata(metadata),
+            ))
+        }
+    }
+
+    /// A window function's field is the one the function declares, its
+    /// metadata included, named as the expression.
+    #[test]
+    fn a_window_function_keeps_its_declared_field() {
+        let function = Arc::new(WindowUDF::new_from_impl(TaggedRank {
+            signature: Signature::nullary(Volatility::Immutable),
+        }));
+        let expr = Expr::from(WindowFunction::new(function, vec![]));
+        let (_, field) = expr.to_field(&MockExprSchema::new()).unwrap();
+        assert_eq!(field.name(), &expr.schema_name().to_string());
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert!(!field.is_nullable());
+        assert_eq!(
+            field.metadata().get("pg_type").map(String::as_str),
+            Some("int8")
+        );
     }
 }

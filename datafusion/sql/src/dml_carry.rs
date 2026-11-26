@@ -39,6 +39,11 @@
 //! the main plan's value. Every other sublink stays a sub-plan the recheck
 //! evaluates again.
 //!
+//! Oracle's ROWNUM over an UPDATE's or DELETE's target rows numbers the rows
+//! of the whole statement, which a recheck of one row cannot count again.
+//! The number a row took, when the SET list or the WHERE clause reads it, is
+//! carried as a column of one more carried relation, as an initplan value is.
+//!
 //! Each locking query level (`SELECT ... FOR UPDATE OF t`, at the statement's
 //! top or inside it) pulls up the same sublinks and carries the columns of
 //! each relation it does not lock that a predicate linking it to a locked
@@ -75,6 +80,7 @@ use datafusion_expr::dml::{ReturningContext, TargetSelectRights};
 use datafusion_expr::expr::{
     AllExpr, AnyExpr, Case, Exists, InSubquery, QuantifiedSource, ScalarFunction,
 };
+use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
     conjunction, is_system_column, split_conjunction, split_conjunction_owned,
@@ -97,6 +103,10 @@ const SEMI_IN_COLUMN: &str = "__c_in";
 /// The carried relation whose columns are the values of a DML statement's
 /// uncorrelated sublinks.
 const INIT_PLAN_RELATION: &str = "__carried_initplan";
+
+/// The carried relation whose columns are the numbers a DML statement's row
+/// counter (Oracle's ROWNUM) gave its target rows.
+const ROW_NUMBER_RELATION: &str = "__carried_row_number";
 
 /// The column the value of the uncorrelated sublink numbered `ordinal` is
 /// computed and carried under.
@@ -143,7 +153,9 @@ pub(crate) struct CarriedDmlInput {
 /// the columns of it the WHERE clause and the SET list read. Each
 /// uncorrelated scalar or `EXISTS` sublink of the WHERE clause and of
 /// `set_exprs` is computed below the clause, read as a column there (in
-/// `set_exprs` too), and carried.
+/// `set_exprs` too), and carried. The number a row counter of `source`
+/// (Oracle's ROWNUM) gave a row is carried when the WHERE clause or
+/// `set_exprs` read it.
 pub(crate) fn carry_dml_input(
     source: LogicalPlan,
     target: &TableReference,
@@ -226,36 +238,87 @@ pub(crate) fn carry_dml_input(
             presence: presence_name,
         });
     }
-    if !init_plans.values.is_empty() {
-        let relation = TableReference::bare(INIT_PLAN_RELATION);
-        let ordinal = carried.len();
-        let mut junk_names = Vec::with_capacity(init_plans.values.len());
-        for (column, _) in &init_plans.values {
-            let name = carried_junk_column_name(ordinal, column);
-            junk.push(
-                Expr::Column(Column::new_unqualified(column)).alias_with_metadata(
-                    name.clone(),
-                    Some(junk_metadata(&relation, Some(column.as_str()))),
-                ),
-            );
-            junk_names.push(name);
-        }
-        let presence_name = carried_presence_column_name(ordinal);
-        junk.push(lit(true).alias_with_metadata(
-            presence_name.clone(),
-            Some(junk_metadata(&relation, None)),
-        ));
-        carried.push(CarriedJunkColumns {
-            relation,
-            columns: junk_names,
-            presence: presence_name,
-        });
-    }
+    let init_plan_columns = init_plans
+        .values
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect::<Vec<_>>();
+    carry_unqualified_columns(
+        INIT_PLAN_RELATION,
+        &init_plan_columns,
+        &mut junk,
+        &mut carried,
+    );
+    let row_numbers = row_number_columns_read(&source, &reads)?;
+    carry_unqualified_columns(ROW_NUMBER_RELATION, &row_numbers, &mut junk, &mut carried);
     Ok(CarriedDmlInput {
         source,
         junk,
         carried,
     })
+}
+
+/// Carry `columns`, unqualified columns of a DML input, as the columns of one
+/// more carried relation named `relation`, present for every row. Nothing is
+/// carried when `columns` is empty.
+fn carry_unqualified_columns(
+    relation: &str,
+    columns: &[String],
+    junk: &mut Vec<Expr>,
+    carried: &mut Vec<CarriedJunkColumns>,
+) {
+    if columns.is_empty() {
+        return;
+    }
+    let relation = TableReference::bare(relation);
+    let ordinal = carried.len();
+    let mut junk_names = Vec::with_capacity(columns.len());
+    for column in columns {
+        let name = carried_junk_column_name(ordinal, column);
+        junk.push(
+            Expr::Column(Column::new_unqualified(column)).alias_with_metadata(
+                name.clone(),
+                Some(junk_metadata(&relation, Some(column.as_str()))),
+            ),
+        );
+        junk_names.push(name);
+    }
+    let presence_name = carried_presence_column_name(ordinal);
+    junk.push(lit(true).alias_with_metadata(
+        presence_name.clone(),
+        Some(junk_metadata(&relation, None)),
+    ));
+    carried.push(CarriedJunkColumns {
+        relation,
+        columns: junk_names,
+        presence: presence_name,
+    });
+}
+
+/// The counter columns of the row counters of `source` (Oracle's ROWNUM over
+/// an UPDATE's or DELETE's target rows) that `reads` reads, as unqualified
+/// columns of `source`'s output. The number a row took is the main plan's:
+/// a recheck of one row cannot count the rows again, so it reads the number
+/// the row carries.
+fn row_number_columns_read(
+    source: &LogicalPlan,
+    reads: &[Column],
+) -> Result<Vec<String>> {
+    let mut counters: Vec<String> = Vec::new();
+    source.apply(|node| {
+        if let Some(counter) = RowCounter::of(node) {
+            let name = counter.counter_field().name();
+            let column = Column::new_unqualified(name);
+            if reads.contains(&column)
+                && source.schema().has_column(&column)
+                && !counters.contains(name)
+            {
+                counters.push(name.clone());
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(counters)
 }
 
 /// The uncorrelated sublinks of a DML statement's WHERE clause and SET list,

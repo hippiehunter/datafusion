@@ -341,3 +341,18 @@ fn order_siblings_by_names_select_list_items_by_position_and_alias() {
         .collect();
     assert_eq!(keys, vec!["j1.j1_id DESC NULLS FIRST", "j1.j1_string ASC NULLS LAST"]);
 }
+
+/// An aggregate in the select list makes the block one row, which has no
+/// siblings to order: a key naming that item orders nothing, while an
+/// aggregate written as the key itself is not allowed there.
+#[test]
+fn order_siblings_by_an_aggregate_item_orders_nothing() {
+    let counted = hierarchy(
+        "SELECT COUNT(*) c FROM j1 CONNECT BY PRIOR j1_id = j1_id - 1 ORDER SIBLINGS BY 1, c",
+    );
+    assert!(counted.spec().siblings.is_empty());
+    let message = refused(
+        "SELECT COUNT(*) FROM j1 CONNECT BY PRIOR j1_id = j1_id - 1 ORDER SIBLINGS BY COUNT(*)",
+    );
+    assert!(message.contains("ORA-00934"), "{message}");
+}

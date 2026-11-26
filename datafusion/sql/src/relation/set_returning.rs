@@ -126,6 +126,18 @@ const FUNCTION_RESULT_NAME_METADATA_KEY: &str = "pg_function_result_name";
 /// The mark's value on a field of a composite result.
 const FUNCTION_RESULT_FIELD: &str = "field";
 const ORDINALITY_COLUMN: &str = "ordinality";
+/// The name an unaliased table collection expression `TABLE(operand)` is
+/// addressed by.
+const TABLE_COLLECTION_RELATION: &str = "table";
+
+/// The lists a FROM item unnests side by side: each column's name and list
+/// expression, the declared-name mark of each, and the positions of the
+/// lists of records, which spread into one column per field.
+struct UnnestedColumns {
+    columns: Vec<(String, Expr)>,
+    declared_names: Vec<Option<FieldMetadata>>,
+    record_columns: Vec<usize>,
+}
 
 /// Split a provider's declared-name mark off the list expression it aliases.
 fn declared_result_name(list: Expr) -> (Expr, Option<FieldMetadata>) {
@@ -364,6 +376,44 @@ impl SqlToRel<'_> {
         let Some(relation_name) = relation_name else {
             return plan_err!("ROWS FROM needs at least one function");
         };
+        let definition_calls = self
+            .context_provider
+            .plans_definitions_as_written()
+            .then_some(definition_calls);
+        self.unnest_function_columns(
+            UnnestedColumns {
+                columns,
+                declared_names,
+                record_columns,
+            },
+            &relation_name,
+            single_call,
+            with_ordinality,
+            alias,
+            definition_calls,
+        )
+    }
+
+    /// The relation of the lists `unnested` names, unnested side by side as
+    /// `Project → Unnest → Project`: a list of records spreads into one
+    /// column per field, and `with_ordinality` adds the ordinality column.
+    /// `definition_calls` are the calls a definition planned to be printed
+    /// records the relation by. Unaliased, the relation is named
+    /// `relation_name`.
+    fn unnest_function_columns(
+        &self,
+        unnested: UnnestedColumns,
+        relation_name: &str,
+        single_call: bool,
+        with_ordinality: bool,
+        alias: Option<TableAlias>,
+        definition_calls: Option<Vec<FunctionRelationCall>>,
+    ) -> Result<(LogicalPlan, Option<TableAlias>)> {
+        let UnnestedColumns {
+            columns,
+            declared_names,
+            record_columns,
+        } = unnested;
         if columns.is_empty() {
             return plan_err!("{relation_name} produces no columns");
         }
@@ -460,10 +510,70 @@ impl SqlToRel<'_> {
             }
         }
         let mut plan = unnested.project(output)?.build()?;
-        if self.context_provider.plans_definitions_as_written() {
+        if let Some(definition_calls) = definition_calls {
             plan = FunctionRelation::new(plan, definition_calls, with_ordinality).into_plan();
         }
-        self.qualify_function_relation(plan, alias, &relation_name)
+        self.qualify_function_relation(plan, alias, relation_name)
+    }
+
+    /// Oracle's table collection expression `TABLE(operand)` over an operand
+    /// that is no function call: the rows of the collection the operand
+    /// evaluates to, as the provider expands it
+    /// (`ContextProvider::plan_table_collection`). The operand reads the FROM
+    /// items before it, as a function's arguments do. Unaliased, the item is
+    /// named `table`. A definition planned to be printed records its FROM
+    /// items as calls, which this item is not, so it is refused there.
+    pub(super) fn plan_table_collection(
+        &self,
+        operand: &SQLExpr,
+        alias: Option<TableAlias>,
+        planner_context: &mut PlannerContext,
+    ) -> Result<(LogicalPlan, Option<TableAlias>)> {
+        if self.context_provider.plans_definitions_as_written() {
+            return not_impl_err!("a definition reading TABLE({operand}) is not supported");
+        }
+        let (planned, siblings) =
+            with_sibling_scope(planner_context, |argument_schema, planner_context| {
+                let collection = self.sql_expr_to_logical_expr(
+                    operand,
+                    &DFSchema::empty(),
+                    planner_context,
+                )?;
+                let unnested = match self
+                    .context_provider
+                    .plan_table_collection(collection, argument_schema)?
+                {
+                    SetReturningColumns::Lists(output) => {
+                        let (columns, declared_names) = output
+                            .into_iter()
+                            .map(|(column, list)| {
+                                let (list, declared) = declared_result_name(list);
+                                ((column, list), declared)
+                            })
+                            .unzip();
+                        UnnestedColumns {
+                            columns,
+                            declared_names,
+                            record_columns: Vec::new(),
+                        }
+                    }
+                    SetReturningColumns::Rows(rows) => UnnestedColumns {
+                        columns: vec![(TABLE_COLLECTION_RELATION.to_owned(), rows)],
+                        declared_names: vec![None],
+                        record_columns: vec![0],
+                    },
+                };
+                self.unnest_function_columns(
+                    unnested,
+                    TABLE_COLLECTION_RELATION,
+                    true,
+                    false,
+                    alias,
+                    None,
+                )
+            });
+        let (plan, alias) = planned?;
+        Ok((correlated_with_siblings(plan, siblings.as_deref()), alias))
     }
 
     /// A function the provider plans as a table source of its own.

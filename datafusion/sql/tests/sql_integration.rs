@@ -59,6 +59,7 @@ use datafusion_functions_aggregate::{
     count::count_udaf,
     grouping::grouping_udaf,
     min_max::{max_udaf, min_udaf},
+    percentile_cont::percentile_cont_udaf,
 };
 
 // Note: Tests that require datafusion_functions, datafusion_functions_nested,
@@ -927,6 +928,30 @@ fn within_group_rejected_for_non_ordered_set_udaf() {
         err,
         "WITHIN GROUP is only supported for ordered-set aggregate functions"
     );
+}
+
+/// WITHIN GROUP is an ordered-set aggregate's clause: a call that writes it
+/// is the aggregate of its name even where a scalar function of that name
+/// takes the arguments.
+#[test]
+fn within_group_resolves_to_the_aggregate_beside_a_scalar_of_its_name() {
+    let state = MockSessionState::default()
+        .with_scalar_function(Arc::new(make_udf(
+            "percentile_cont",
+            vec![DataType::Float64],
+            DataType::Float64,
+        )))
+        .with_aggregate_function(percentile_cont_udaf());
+    let context = MockContextProvider { state };
+    let mut statements = DFParser::parse_sql_with_dialect(
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY age) FROM person",
+        &PostgreSqlDialect {},
+    )
+    .unwrap();
+    let plan = SqlToRel::new(&context)
+        .statement_to_plan(statements.pop_front().unwrap())
+        .unwrap();
+    assert_contains!(plan.to_string(), "Aggregate:");
 }
 
 #[test]
@@ -2529,6 +2554,28 @@ fn plan_oracle_data_types() {
             DataType::Interval(IntervalUnit::MonthDayNano),
         ]
     );
+}
+
+/// A virtual column whose generation expression determines its type may
+/// qualify a column with the table being created, as it may once the table
+/// exists: `v GENERATED ALWAYS AS (t.n) VIRTUAL` is of `n`'s type.
+#[test]
+fn plan_oracle_virtual_column_reading_a_column_qualified_by_its_table() {
+    let plan = logical_plan_with_dialect(
+        "CREATE TABLE t (n INT, v GENERATED ALWAYS AS (t.n) VIRTUAL)",
+        &OracleDialect {},
+    )
+    .unwrap();
+    let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
+        input,
+        ..
+    })) = plan
+    else {
+        panic!("Expected CreateMemoryTable plan");
+    };
+    let fields = input.schema().fields();
+    assert!(fields[1].name().eq_ignore_ascii_case("v"), "{fields:?}");
+    assert_eq!(fields[1].data_type(), fields[0].data_type());
 }
 
 #[test]

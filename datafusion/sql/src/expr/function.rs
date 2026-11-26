@@ -910,8 +910,16 @@ impl SqlToRel<'_> {
         // aggregate family shares this name and the scalar family cannot
         // accept the written argument types, the call belongs to aggregate
         // resolution below rather than failing inside the scalar family's
-        // coercion.
+        // coercion. WITHIN GROUP is an ordered-set aggregate's clause, which
+        // no scalar function takes: a call that writes it belongs to the
+        // aggregate family of its name whatever its argument types.
         let scalar_udf = match self.context_provider.get_function_meta(&name) {
+            Some(_)
+                if !within_group.is_empty()
+                    && self.context_provider.get_aggregate_meta(&name).is_some() =>
+            {
+                None
+            }
             Some(fm) if self.context_provider.get_aggregate_meta(&name).is_some() => {
                 let (probe_args, _) =
                     self.function_args_to_expr_with_names(args, schema, planner_context)?;

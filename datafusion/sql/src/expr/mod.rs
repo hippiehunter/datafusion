@@ -931,6 +931,50 @@ impl SqlToRel<'_> {
                 not_impl_err!("IS DANGLING is not supported by this planner")
             }
 
+            // `element MEMBER OF collection` is `element = ANY` over the
+            // collection's elements, which an expression planner lists.
+            SQLExpr::OracleMemberOf {
+                expr,
+                collection,
+                negated,
+            } => {
+                let element = self.sql_expr_to_logical_expr_internal(
+                    expr.as_ref(),
+                    schema,
+                    planner_context,
+                )?;
+                let mut collection = self.sql_expr_to_logical_expr_internal(
+                    collection.as_ref(),
+                    schema,
+                    planner_context,
+                )?;
+                let mut elements = None;
+                for planner in self.context_provider.get_expr_planners() {
+                    match planner.plan_collection_elements(collection, schema)? {
+                        PlannerResult::Planned(list) => {
+                            elements = Some(list);
+                            break;
+                        }
+                        PlannerResult::Original(original) => collection = original,
+                    }
+                }
+                let Some(elements) = elements else {
+                    return not_impl_err!("MEMBER OF is not supported by this planner");
+                };
+                let member = self.plan_scalar_quantified(
+                    &BinaryOperator::Eq,
+                    element,
+                    QuantifiedSource::Array(Box::new(elements)),
+                    false,
+                    schema,
+                )?;
+                Ok(if *negated {
+                    Expr::Not(Box::new(member))
+                } else {
+                    member
+                })
+            }
+
             SQLExpr::IsDistinctFrom(left, right) => self.sql_distinct_from_to_expr(
                 left.as_ref(),
                 right.as_ref(),

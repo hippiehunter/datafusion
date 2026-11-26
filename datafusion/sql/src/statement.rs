@@ -1745,7 +1745,10 @@ impl SqlToRel<'_> {
                     declared_options.iter().copied(),
                     planner_context,
                 )?;
-                let explicit_schema = self.build_schema(&columns)?;
+                let explicit_schema = self.build_schema(
+                    &columns,
+                    &self.object_name_to_table_reference(name.clone())?,
+                )?;
                 let explicit_schema_metadata = explicit_schema.metadata().clone();
                 let mut fields =
                     explicit_schema.fields().iter().cloned().collect::<Vec<_>>();
@@ -2604,14 +2607,14 @@ impl SqlToRel<'_> {
             .into_iter()
             .collect();
 
-        let schema = self.build_schema(&columns)?;
+        let name = self.object_name_to_table_reference(name)?;
+        let schema = self.build_schema(&columns, &name)?;
         let df_schema = schema.to_dfschema_ref()?;
         df_schema.check_names()?;
 
         let ordered_exprs =
             self.build_order_by(order_exprs, &df_schema, &mut planner_context)?;
 
-        let name = self.object_name_to_table_reference(name)?;
         let constraints =
             self.new_constraint_from_table_constraints(&all_constraints, &df_schema)?;
         Ok(LogicalPlan::Ddl(DdlStatement::CreateExternalTable(

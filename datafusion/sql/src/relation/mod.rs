@@ -544,12 +544,21 @@ impl SqlToRel<'_> {
                 alias.clone(),
                 planner_context,
             )?,
-            TableFactor::TableFunction { expr, alias } => self.plan_function_relations(
+            // `TABLE(f(args))` is the call's rows; `TABLE(operand)` over any
+            // other expression is Oracle's table collection expression, the
+            // rows of the collection the operand evaluates to.
+            TableFactor::TableFunction {
+                expr: expr @ SQLExpr::Function(_),
+                alias,
+            } => self.plan_function_relations(
                 vec![SetReturningCall::from_function_expr(expr, &[])?],
                 false,
                 alias.clone(),
                 planner_context,
             )?,
+            TableFactor::TableFunction { expr, alias } => {
+                self.plan_table_collection(expr, alias.clone(), planner_context)?
+            }
             TableFactor::RowsFrom {
                 functions,
                 with_ordinality,

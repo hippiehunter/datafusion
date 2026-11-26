@@ -703,6 +703,17 @@ pub trait ContextProvider {
         None
     }
 
+    /// Gantry: the function a qualified name written without parentheses
+    /// calls where no column, PL variable or sequence pseudo-column answers
+    /// to it, when the dialect calls one there (Oracle calls a function that
+    /// takes no argument by `dbms_random.value` or `app.pkg.f`). `name` is
+    /// the written parts, normalized as identifiers are and joined with `.`.
+    /// The function takes no argument. `None`, the default, leaves the name
+    /// an unresolved column, refused where it is bound.
+    fn qualified_name_value_function(&self, _name: &str) -> Option<Arc<ScalarUDF>> {
+        None
+    }
+
     /// Gantry: the result column name an unaliased select-list item that
     /// reads the system column `field_name` takes, when that column carries a
     /// pseudocolumn of the dialect (Oracle's ROWID is a result column `ROWID`
@@ -788,6 +799,20 @@ pub trait ContextProvider {
         _column_definitions: Option<&[FieldRef]>,
     ) -> Result<Option<SetReturningColumns>> {
         Ok(None)
+    }
+
+    /// Gantry: the rows of Oracle's table collection expression
+    /// `TABLE(collection)` over an operand that is no function call (a column
+    /// of a FROM item before it, a bind, a subquery): the collection's
+    /// elements, as lists the planner unnests. `collection` was planned with
+    /// the FROM items before it as outer references, which `schema` holds.
+    /// The default refuses the operand.
+    fn plan_table_collection(
+        &self,
+        collection: Expr,
+        _schema: &DFSchema,
+    ) -> Result<SetReturningColumns> {
+        not_impl_err!("TABLE() over the expression {collection} is not supported")
     }
 
     /// Provides an intermediate table that is used to store the results of a CTE during execution
@@ -1542,6 +1567,20 @@ pub trait ExprPlanner: Debug + Send + Sync {
         _schema: &DFSchema,
     ) -> Result<PlannerResult<Expr>> {
         Ok(PlannerResult::Original(operand))
+    }
+
+    /// Gantry: the elements Oracle's `element MEMBER OF collection` compares
+    /// `element` with, as a list expression over the planned `collection`:
+    /// the condition is `element = ANY` over that list, so a NULL list makes
+    /// it NULL and an empty one FALSE. A planner refuses an operand that is
+    /// no collection the condition takes. The default plans nothing; with no
+    /// planner the condition is refused.
+    fn plan_collection_elements(
+        &self,
+        collection: Expr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        Ok(PlannerResult::Original(collection))
     }
 
     /// Gantry: plan Oracle's `operand IS DANGLING` over the planned operand,

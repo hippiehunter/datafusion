@@ -17,8 +17,9 @@
 
 //! Names and arguments the catalog's scope decides while a statement is
 //! planned: a schema alias in a relation's qualifier, a WITH item recursive
-//! by reading itself, and a call's argument the provider's parameter types
-//! drop.
+//! by reading itself, a call's argument the provider's parameter types
+//! drop, and a qualified name that calls a function written without
+//! parentheses.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Result, TableReference};
+use datafusion_common::{Result, ScalarValue, TableReference};
 use datafusion_expr::{
     AggregateUDF, ColumnarValue, Expr, LogicalPlan, ScalarUDF, TableSource, Volatility,
     WindowUDF, create_udf,
@@ -38,8 +39,9 @@ use sqlparser::dialect::{Dialect, OracleDialect, PostgreSqlDialect};
 use crate::{MockContextProvider, MockSessionState};
 
 /// A provider whose catalog has a session temporary schema `pg_temp_7`,
-/// whose WITH items recurse by reading themselves, and whose `void`
-/// parameters calls drop.
+/// whose WITH items recurse by reading themselves, whose `void` parameters
+/// calls drop, and whose package function `pkg.f0`, which takes no
+/// argument, a qualified name calls.
 struct ScopedProvider(MockContextProvider);
 
 impl ContextProvider for ScopedProvider {
@@ -95,6 +97,14 @@ impl ContextProvider for ScopedProvider {
         true
     }
 
+    fn qualified_name_value_function(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+        if name == "pkg.f0" {
+            self.0.get_function_meta(name)
+        } else {
+            None
+        }
+    }
+
     fn call_discards_argument(&self, argument: &Expr) -> bool {
         matches!(
             argument,
@@ -114,8 +124,19 @@ fn scoped() -> ScopedProvider {
         Volatility::Immutable,
         Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
     );
+    let f0 = create_udf(
+        "pkg.f0",
+        vec![],
+        DataType::Int32,
+        Volatility::Volatile,
+        Arc::new(|_: &[ColumnarValue]| {
+            Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(0))))
+        }),
+    );
     ScopedProvider(MockContextProvider {
-        state: MockSessionState::default().with_scalar_function(Arc::new(f1)),
+        state: MockSessionState::default()
+            .with_scalar_function(Arc::new(f1))
+            .with_scalar_function(Arc::new(f0)),
     })
 }
 
@@ -213,6 +234,17 @@ fn a_schema_the_catalog_reads_as_no_alias_is_the_schema_written() {
     assert_eq!(scanned_tables(&plan), ["public.j1"]);
     let bare = postgres("SELECT j1_id FROM j1").expect("planned");
     assert_eq!(scanned_tables(&bare), ["j1"]);
+}
+
+/// A qualified name no column, variable or sequence answers to calls the
+/// function that takes no argument the provider gives the name, as Oracle
+/// calls `dbms_random.value`; a name the provider gives none stays a column
+/// reference, refused as one.
+#[test]
+fn a_qualified_name_calls_a_function_written_without_parentheses() {
+    let plan = postgres("SELECT pkg.f0 FROM j1").expect("planned");
+    assert!(plan.to_string().contains("pkg.f0()"), "{plan}");
+    assert!(postgres("SELECT pkg.f9 FROM j1").is_err());
 }
 
 #[test]

@@ -15,25 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Oracle's `IS [NOT] DANGLING` and a dialect's `AT TIME ZONE` reach the
-//! expression planners with their operands planned once
-//! (`ExprPlanner::plan_dangling_test`, `ExprPlanner::plan_at_time_zone`):
-//! the predicate and the operator are planned from the parsed expression,
-//! never by the name of a function standing for them.
+//! Oracle's `IS [NOT] DANGLING`, `[NOT] MEMBER OF` and a dialect's `AT TIME
+//! ZONE` reach the expression planners with their operands planned once
+//! (`ExprPlanner::plan_dangling_test`, `ExprPlanner::plan_collection_elements`,
+//! `ExprPlanner::plan_at_time_zone`): the predicate and the operator are
+//! planned from the parsed expression, never by the name of a function
+//! standing for them.
 
 use std::sync::Arc;
 
 use datafusion_common::{DFSchema, Result};
-use datafusion_expr::{Expr, LogicalPlan, lit};
+use datafusion_expr::expr::{AnyExpr, QuantifiedSource};
+use datafusion_expr::{Expr, LogicalPlan, Operator, lit};
 use datafusion_sql::parser::DFParser;
 use datafusion_sql::planner::{ExprPlanner, ParserOptions, PlannerResult, SqlToRel};
 use sqlparser::dialect::OracleDialect;
 
 use crate::{MockContextProvider, MockSessionState};
 
-/// Plans the dangling test of `age` and moves `birth_date` to the zone
-/// `first_name` names, each as a marker naming its operands; declines every
-/// other operand.
+/// Plans the dangling test of `age`, lists the elements of `first_name` as a
+/// collection, and moves `birth_date` to the zone `first_name` names, each as
+/// a marker naming its operands; declines every other operand.
 #[derive(Debug)]
 struct TypedOperators;
 
@@ -51,6 +53,18 @@ impl ExprPlanner for TypedOperators {
             Ok(PlannerResult::Planned(lit("age dangles")))
         } else {
             Ok(PlannerResult::Original(operand))
+        }
+    }
+
+    fn plan_collection_elements(
+        &self,
+        collection: Expr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        if is_column(&collection, "first_name") {
+            Ok(PlannerResult::Planned(lit("first_name elements")))
+        } else {
+            Ok(PlannerResult::Original(collection))
         }
     }
 
@@ -109,6 +123,40 @@ fn a_dangling_test_no_planner_claims_is_refused() {
     let error = projection("SELECT age IS DANGLING FROM person", None)
         .expect_err("no planner at all");
     assert!(error.to_string().contains("IS DANGLING"), "{error}");
+}
+
+#[test]
+fn member_of_compares_with_the_elements_a_planner_lists() -> Result<()> {
+    let tests = projection(
+        "SELECT age MEMBER OF first_name, age NOT MEMBER OF first_name FROM person",
+        Some(Arc::new(TypedOperators)),
+    )?;
+    let member = |expr: &Expr| {
+        matches!(expr, Expr::AnyExpr(AnyExpr { expr, op: Operator::Eq, source })
+            if is_column(expr, "age")
+                && matches!(source, QuantifiedSource::Array(list)
+                    if **list == lit("first_name elements")))
+    };
+    assert!(member(&tests[0]), "{}", tests[0]);
+    assert!(
+        matches!(&tests[1], Expr::Not(negated) if member(negated.as_ref())),
+        "{}",
+        tests[1]
+    );
+    Ok(())
+}
+
+#[test]
+fn member_of_no_planner_lists_is_refused() {
+    let error = projection(
+        "SELECT age MEMBER OF last_name FROM person",
+        Some(Arc::new(TypedOperators)),
+    )
+    .expect_err("no planner lists last_name");
+    assert!(error.to_string().contains("MEMBER OF"), "{error}");
+    let error = projection("SELECT age MEMBER OF first_name FROM person", None)
+        .expect_err("no planner at all");
+    assert!(error.to_string().contains("MEMBER OF"), "{error}");
 }
 
 #[test]

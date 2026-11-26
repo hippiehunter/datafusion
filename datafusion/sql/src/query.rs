@@ -115,6 +115,10 @@ impl SqlToRel<'_> {
         // A `(+)` of an enclosing WHERE conjunct marks nothing in a query
         // nested in it.
         planner_context.replace_outer_join_marks(None);
+        // Nor do the FROM items an enclosing MODEL query block hides from
+        // its select list and ORDER BY hide anything from a nested query,
+        // whose own FROM items its names reach first.
+        planner_context.set_model_block_relations(Arc::from([]));
 
         // Combine FETCH clause with LIMIT/OFFSET handling
         let limit_info = self.combine_limit_and_fetch(

@@ -38,6 +38,7 @@ use crate::planner::{
     PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult, RawCaseExpr,
     SqlToRel,
 };
+use crate::relation::model::column_not_allowed;
 use crate::row_presence::row_presence_field;
 use datafusion_expr::UNNAMED_TABLE;
 
@@ -806,9 +807,39 @@ impl SqlToRel<'_> {
                     {
                         return Ok(pseudo_column);
                     }
+                    // Nor that, it can call a function that takes no
+                    // argument, written without parentheses (Oracle's
+                    // `dbms_random.value`), named as a call's name is.
+                    let function_name = written
+                        .iter()
+                        .map(|id| self.ident_normalizer.normalize(id.clone()))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    if let Some(function) = self
+                        .context_provider
+                        .qualified_name_value_function(&function_name)
+                    {
+                        return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+                            function,
+                            Vec::new(),
+                        )));
+                    }
                     // No match found in any outer schema, return as a regular column
                     let (relation, column_name) = form_identifier(&ids)?;
                     if let Some(relation) = &relation {
+                        // The select list and ORDER BY of a MODEL query block
+                        // read the model's columns, which no FROM item of the
+                        // block qualifies (ORA-00984).
+                        let names_block_item = |item: &TableReference| {
+                            reference_names_range_variable(relation, item, planner_context)
+                        };
+                        if planner_context
+                            .model_block_relations()
+                            .iter()
+                            .any(names_block_item)
+                        {
+                            return Err(column_not_allowed());
+                        }
                         self.check_from_entry_reference(
                             relation,
                             Some(column_name.as_str()),
