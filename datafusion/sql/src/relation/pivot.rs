@@ -264,6 +264,30 @@ fn written_value_name(value: &SQLExpr) -> String {
     }
 }
 
+/// `values`, each read as `field`: a value of another type or declaration is
+/// cast to the field.
+fn read_as_field(
+    values: Vec<Expr>,
+    field: &FieldRef,
+    schema: &DFSchema,
+) -> Result<Vec<Expr>> {
+    values
+        .into_iter()
+        .map(|value| {
+            let (_, written) = value.to_field(schema)?;
+            Ok(
+                if written.data_type() == field.data_type()
+                    && written.metadata() == field.metadata()
+                {
+                    value
+                } else {
+                    Expr::Cast(Cast::new_from_field(Box::new(value), Arc::clone(field)))
+                },
+            )
+        })
+        .collect()
+}
+
 fn ambiguous_column(name: &str) -> DataFusionError {
     sqlstate_datafusion_err(
         "42702",
@@ -618,7 +642,9 @@ impl SqlToRel<'_> {
         }
 
         let measure_fields =
-            self.unpivot_measure_fields(&input, &measure_names, &cells, entry_count)?;
+            self.unpivot_unified_fields(&input, &measure_names, &cells, entry_count)?;
+        let label_fields =
+            self.unpivot_unified_fields(&input, &label_names, &labels, entry_count)?;
 
         let mut names = InternalNames::new(&schema);
         let entry_name = names.fresh("unpivot_entry");
@@ -654,7 +680,9 @@ impl SqlToRel<'_> {
             .into_iter()
             .map(|(column, name)| Expr::Column(column).alias(name))
             .collect();
-        for (name, values) in label_names.iter().zip(labels) {
+        // Each entry's label, read as the label column's unified field.
+        for ((name, values), field) in label_names.iter().zip(labels).zip(&label_fields) {
+            let values = read_as_field(values, field, &schema)?;
             output.push(renamed(
                 self.plan_entry_case(entry.clone(), values, &expanded_schema)?,
                 name.clone(),
@@ -663,20 +691,7 @@ impl SqlToRel<'_> {
         let measures = measure_names.iter().zip(cells).zip(&measure_fields);
         for ((name, measure), field) in measures {
             // Each entry's column, read as the measure's unified field.
-            let mut results = Vec::with_capacity(measure.len());
-            for cell in measure {
-                let (_, written) = cell.to_field(&schema)?;
-                results.push(
-                    if written.data_type() == field.data_type()
-                        && written.metadata() == field.metadata()
-                    {
-                        cell
-                    } else {
-                        let field = Arc::clone(field);
-                        Expr::Cast(Cast::new_from_field(Box::new(cell), field))
-                    },
-                );
-            }
+            let results = read_as_field(measure, field, &schema)?;
             output.push(renamed(
                 self.plan_entry_case(entry.clone(), results, &expanded_schema)?,
                 name.clone(),
@@ -696,26 +711,28 @@ impl SqlToRel<'_> {
         }
     }
 
-    /// The field each UNPIVOT measure takes: its columns, one per IN entry
-    /// (`cells[measure][entry]` over `input`), unified as the dialect unifies
-    /// a column of a set operation's inputs, since each output row reads one
-    /// entry's columns as a UNION ALL branch would. A measure mixing type
-    /// groups is the set operation's refusal (Oracle's ORA-01790).
-    fn unpivot_measure_fields(
+    /// The field each UNPIVOT output column named in `names` takes, a
+    /// measure or a FOR column: its values, one per IN entry
+    /// (`values[column][entry]` over `input`: a measure's columns, a FOR
+    /// column's labels), unified as the dialect unifies a column of a set
+    /// operation's inputs, since each output row reads one entry's values as
+    /// a UNION ALL branch would. A column mixing type groups is the set
+    /// operation's refusal (Oracle's ORA-01790).
+    fn unpivot_unified_fields(
         &self,
         input: &LogicalPlan,
-        measure_names: &[String],
-        cells: &[Vec<Expr>],
+        names: &[String],
+        values: &[Vec<Expr>],
         entry_count: usize,
     ) -> Result<Vec<FieldRef>> {
         let mut unified: Option<LogicalPlan> = None;
         for entry in 0..entry_count {
             let branch = LogicalPlanBuilder::from(input.clone())
                 .project(
-                    measure_names
+                    names
                         .iter()
-                        .zip(cells)
-                        .map(|(name, measure)| measure[entry].clone().alias(name)),
+                        .zip(values)
+                        .map(|(name, column)| column[entry].clone().alias(name)),
                 )?
                 .build()?;
             unified = Some(match unified {

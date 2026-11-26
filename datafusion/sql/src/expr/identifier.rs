@@ -160,6 +160,7 @@ impl SqlToRel<'_> {
         if let Ok((qualifier, _)) =
             schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
         {
+            refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
             let mut column = Column::new(
                 qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
                 normalize_ident.clone(),
@@ -180,6 +181,7 @@ impl SqlToRel<'_> {
             if let Ok((qualifier, _)) =
                 schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
+                refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
                 let mut column = Column::new(
                     qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
                     normalize_ident.clone(),
@@ -199,6 +201,7 @@ impl SqlToRel<'_> {
             if let Ok((qualifier, field)) =
                 outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
+                refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
                 // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
                 return Ok((
                     Some(Expr::OuterReferenceColumn(
@@ -1115,6 +1118,7 @@ impl SqlToRel<'_> {
                     format!("column reference \"{column}\" is ambiguous"),
                 ));
             }
+            refuse_ambiguous_column(qualifier, column.as_str(), planner_context)?;
             let mut column = Column::from((qualifier, field));
             if !outer
                 && self.options.collect_spans
@@ -1236,6 +1240,26 @@ fn column_named_in_scope(
             .outer_query_schema_stack()
             .iter()
             .any(|outer| outer.has_column_with_unqualified_name(name))
+}
+
+/// PostgreSQL's refusal (42702) of a reference to `name`, a column of the
+/// FROM item whose range variable is `relation`, where that item gives
+/// several columns the name: a derived table or common table expression
+/// whose select list repeats it (`(SELECT t.id, u.id FROM t, u) q`).
+fn refuse_ambiguous_column(
+    relation: Option<&TableReference>,
+    name: &str,
+    planner_context: &PlannerContext,
+) -> Result<()> {
+    match relation {
+        Some(relation) if planner_context.names_ambiguous_column(relation, name) => {
+            Err(datafusion_common::sqlstate_datafusion_err(
+                "42702",
+                format!("column reference \"{name}\" is ambiguous"),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// PL/pgSQL's refusal under `variable_conflict = error` of a name that both

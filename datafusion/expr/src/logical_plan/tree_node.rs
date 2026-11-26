@@ -186,11 +186,13 @@ impl TreeNode for LogicalPlan {
                 input,
                 alias,
                 schema,
+                ambiguous_columns,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::SubqueryAlias(SubqueryAlias {
                     input,
                     alias,
                     schema,
+                    ambiguous_columns,
                 })
             }),
             LogicalPlan::Extension(extension) => rewrite_extension_inputs(extension, f)?

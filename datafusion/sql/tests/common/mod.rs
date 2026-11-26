@@ -33,8 +33,8 @@ use datafusion_expr::{
 };
 use datafusion_sql::planner::{
     ContextProvider, CreateTableLikeOptions, CreateTableLikeSource, DmlGeneratedColumns,
-    ExprPlanner, SqlJsonAggregate, SqlJsonFunction, SqlJsonItemType, SqlJsonKeyword,
-    SqlJsonKeywordCall, TypePlanner,
+    ExprPlanner, OnNullDefault, SqlJsonAggregate, SqlJsonFunction, SqlJsonItemType,
+    SqlJsonKeyword, SqlJsonKeywordCall, TypePlanner,
 };
 use sqlparser::ast::ObjectName;
 
@@ -197,6 +197,7 @@ impl ContextProvider for MockContextProvider {
                 identity_always: Vec::new(),
                 identity: Vec::new(),
                 explicit_default_overrides: Vec::new(),
+                on_null_defaults: Vec::new(),
             }));
         }
         if table_name == Some("virtual_rows") {
@@ -220,6 +221,35 @@ impl ContextProvider for MockContextProvider {
                 identity_always: Vec::new(),
                 identity: Vec::new(),
                 explicit_default_overrides: Vec::new(),
+                on_null_defaults: Vec::new(),
+            }));
+        }
+        if table_name == Some("on_null_rows") {
+            // `i` is `DEFAULT ON NULL 7`, which replaces an INSERT's NULL;
+            // `u` is `DEFAULT ON NULL FOR INSERT AND UPDATE 8`, which replaces
+            // an UPDATE's too, named in another case than the table's.
+            let on_null = |column: &str, default: i32, on_update: bool| OnNullDefault {
+                column: column.to_string(),
+                default: BoundSqlExpression::new(Expr::Literal(
+                    ScalarValue::Int32(Some(default)),
+                    None,
+                )),
+                on_update,
+            };
+            return Ok(Some(DmlGeneratedColumns {
+                columns: Vec::new(),
+                generated_expressions: Vec::new(),
+                virtual_columns: Vec::new(),
+                positional_columns: vec![
+                    "a".to_string(),
+                    "i".to_string(),
+                    "u".to_string(),
+                ],
+                table_name: "on_null_rows".to_string(),
+                identity_always: Vec::new(),
+                identity: Vec::new(),
+                explicit_default_overrides: Vec::new(),
+                on_null_defaults: vec![on_null("i", 7, false), on_null("U", 8, true)],
             }));
         }
         if table_name == Some("identity_rows") {
@@ -241,6 +271,7 @@ impl ContextProvider for MockContextProvider {
                         None,
                     )),
                 )],
+                on_null_defaults: Vec::new(),
             }));
         }
         if table_name != Some("sequence_rows") {
@@ -264,6 +295,7 @@ impl ContextProvider for MockContextProvider {
                     None,
                 )),
             )],
+            on_null_defaults: Vec::new(),
         }))
     }
 
@@ -372,6 +404,11 @@ impl ContextProvider for MockContextProvider {
                 Field::new("a", DataType::Int32, true),
                 Field::new("b", DataType::Int32, true),
                 Field::new("v", DataType::Int32, true),
+            ])),
+            "on_null_rows" => Ok(Schema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("i", DataType::Int32, true),
+                Field::new("u", DataType::Int32, true),
             ])),
             "test_decimal" => Ok(Schema::new(vec![
                 Field::new("id", DataType::Int32, false),

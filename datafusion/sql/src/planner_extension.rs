@@ -2593,9 +2593,40 @@ pub struct DmlGeneratedColumns {
     /// A MERGE INSERT row, which its arm writes as planned, draws it for an
     /// omitted column and under `OVERRIDING USER VALUE` as well.
     pub explicit_default_overrides: Vec<(String, BoundSqlExpression)>,
+    /// The Oracle `DEFAULT ON NULL` columns: each stores its default where a
+    /// write stores NULL.
+    pub on_null_defaults: Vec<OnNullDefault>,
+}
+
+/// An Oracle `DEFAULT ON NULL` column of a DML target: an INSERT (a MERGE
+/// INSERT and a multitable INSERT included) that stores NULL in `column`
+/// stores `default` instead, and so does an UPDATE (a MERGE UPDATE included)
+/// when `on_update` is set (`FOR INSERT AND UPDATE`).
+#[derive(Debug, Clone)]
+pub struct OnNullDefault {
+    /// The column's name.
+    pub column: String,
+    /// The column's default, bound with no columns in scope.
+    pub default: BoundSqlExpression,
+    /// Whether an UPDATE's NULL is replaced too.
+    pub on_update: bool,
 }
 
 impl DmlGeneratedColumns {
+    /// The default that replaces a NULL a write stores in `column`, if the
+    /// column is declared `DEFAULT ON NULL` for that write: an INSERT's when
+    /// `update` is false, an UPDATE's when the column replaces an UPDATE's
+    /// NULL too. The column name matches case-insensitively.
+    pub fn on_null_default(&self, column: &str, update: bool) -> Option<Expr> {
+        self.on_null_defaults
+            .iter()
+            .find(|default| {
+                default.column.eq_ignore_ascii_case(column)
+                    && (!update || default.on_update)
+            })
+            .map(|default| default.default.expression().clone())
+    }
+
     /// The value an explicit `DEFAULT` written to `column` takes in place of
     /// the column's planner default, if the column is sequence-backed.
     pub fn explicit_default(&self, column: &str) -> Option<Expr> {

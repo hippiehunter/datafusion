@@ -285,6 +285,7 @@ impl SqlToRel<'_> {
         if anonymous_source {
             register_anonymous_source(&plan, function_source, planner_context);
         }
+        register_ambiguous_columns(&plan, planner_context);
         self.with_row_presence(plan, planner_context)
     }
 
@@ -343,6 +344,7 @@ impl SqlToRel<'_> {
         if anonymous_source {
             register_anonymous_source(&plan, function_source, planner_context);
         }
+        register_ambiguous_columns(&plan, planner_context);
         self.with_row_presence(plan, planner_context)
     }
 
@@ -1939,6 +1941,34 @@ impl SqlToRel<'_> {
             .collect();
 
         DFSchema::from_unqualified_fields(fields.into(), HashMap::new())
+    }
+}
+
+/// Record the column names each range variable of `plan`, a FROM item,
+/// gives more than one column: those a derived table or common table
+/// expression records ([`SubqueryAlias::ambiguous_columns`]), and none for
+/// any other item, which hides what an enclosing query recorded for its
+/// name. A join's items recorded their own when they were planned.
+fn register_ambiguous_columns(plan: &LogicalPlan, planner_context: &mut PlannerContext) {
+    if matches!(plan, LogicalPlan::Join(_)) {
+        return;
+    }
+    let mut relations: Vec<&TableReference> = Vec::new();
+    for (qualifier, _) in plan.schema().iter() {
+        if let Some(qualifier) = qualifier
+            && !relations.contains(&qualifier)
+        {
+            relations.push(qualifier);
+        }
+    }
+    for relation in relations {
+        let names = match plan {
+            LogicalPlan::SubqueryAlias(alias) if alias.alias == *relation => {
+                alias.ambiguous_columns.clone()
+            }
+            _ => Vec::new(),
+        };
+        planner_context.set_ambiguous_columns(relation.clone(), names);
     }
 }
 

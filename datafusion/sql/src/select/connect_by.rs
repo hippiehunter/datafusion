@@ -668,7 +668,8 @@ impl SqlToRel<'_> {
 
     /// Plans every PRIOR, CONNECT_BY_ROOT and SYS_CONNECT_BY_PATH the
     /// clauses above the hierarchy write, so the hierarchy computes them.
-    /// SYS_CONNECT_BY_PATH is allowed in the select list only.
+    /// SYS_CONNECT_BY_PATH is allowed in the select list only: one in GROUP
+    /// BY is ORA-30002 even where the select list writes it too.
     fn plan_written_operations(
         &self,
         select: &Select,
@@ -685,6 +686,13 @@ impl SqlToRel<'_> {
             GroupByExpr::Quantified { expressions, .. } => expressions,
             GroupByExpr::All(_) | GroupByExpr::OracleVector(_) => &[],
         };
+        if group_by.iter().any(|expr| {
+            self.own_level_operations(expr, false)
+                .iter()
+                .any(|operation| matches!(operation, SQLExpr::Function(_)))
+        }) {
+            return Err(oradb(ORA_30002));
+        }
         let distinct_on: &[SQLExpr] = match &select.distinct {
             Some(Distinct::On(exprs)) => exprs,
             _ => &[],

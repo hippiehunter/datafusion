@@ -482,6 +482,23 @@ fn unpivot_measures_are_typed_as_set_operation_columns() {
     assert_eq!(output_names(&plan), ["id", "k", "v"]);
 }
 
+/// Each UNPIVOT FOR column's labels are typed as the measures are, as a
+/// column of a set operation's inputs, one input per IN entry: labels the
+/// set operation refuses together (Oracle's ORA-01790, not ORA-00932) are
+/// refused.
+#[test]
+fn unpivot_labels_are_typed_as_set_operation_columns() {
+    let context = SetOperationTyping(mock());
+    let sql = "SELECT * FROM (SELECT id, age, age AS age2 FROM person) \
+               UNPIVOT (v FOR k IN (age AS 1, age2 AS 'b'))";
+    let error = plan_in(sql, &context).expect_err(sql);
+    assert!(error.to_string().contains("ORA-01790"), "{sql}: {error}");
+    let sql = "SELECT * FROM (SELECT id, age, age AS age2 FROM person) \
+               UNPIVOT (v FOR (k1, k2) IN (age AS ('x', 1), age2 AS ('y', 2)))";
+    let plan = plan_in(sql, &context).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(output_names(&plan), ["id", "k1", "k2", "v"]);
+}
+
 #[test]
 fn unpivot_labels_unaliased_entries_with_their_column_names() {
     let plan = planned(

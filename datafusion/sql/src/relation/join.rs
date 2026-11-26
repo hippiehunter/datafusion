@@ -20,6 +20,7 @@ use arrow::datatypes::DataType;
 use datafusion_common::error::sqlstate_datafusion_err_with_detail;
 use datafusion_common::{
     Column, Result, TableReference, not_impl_err, plan_datafusion_err,
+    sqlstate_datafusion_err,
 };
 use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::type_coercion::binary::comparison_coercion;
@@ -185,9 +186,13 @@ impl SqlToRel<'_> {
                     self.plan_using_join(left, right, join_type, &ordered, None)
                 }
             }
-            JoinConstraint::None => LogicalPlanBuilder::from(left)
-                .join_on(right, join_type, [])?
-                .build(),
+            // A join other than CROSS JOIN takes ON, USING or NATURAL. One
+            // written without them ends where its relation does, which
+            // PostgreSQL's grammar refuses as a syntax error there (42601).
+            JoinConstraint::None => Err(sqlstate_datafusion_err(
+                "42601",
+                "syntax error at end of input",
+            )),
         }
     }
 

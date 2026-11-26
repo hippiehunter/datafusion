@@ -757,6 +757,81 @@ fn merge_insert_row(plan: &LogicalPlan) -> Vec<datafusion_expr::Expr> {
     row.clone()
 }
 
+/// An Oracle `DEFAULT ON NULL` column stores its default where a write
+/// stores NULL: the value it is given is `coalesce(value, default)`. An
+/// INSERT and a MERGE INSERT give it every column so declared; an UPDATE and
+/// a MERGE UPDATE only the columns declared `FOR INSERT AND UPDATE`.
+#[test]
+fn writes_replace_null_with_the_default_on_null_default() {
+    let state = MockSessionState::default().with_scalar_function(Arc::new(make_udf(
+        "coalesce",
+        vec![DataType::Int32, DataType::Int32],
+        DataType::Int32,
+    )));
+    let context = MockContextProvider { state };
+    let planner = SqlToRel::new(&context);
+    let plan = |sql: &str| {
+        let mut statements =
+            DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}).expect(sql);
+        planner
+            .statement_to_plan(statements.pop_front().expect(sql))
+            .expect(sql)
+    };
+    // The defaults of the coalesce calls in `text`, in order.
+    let defaults = |text: &str| {
+        text.match_indices("coalesce(")
+            .map(|(start, _)| {
+                let call = &text[start..];
+                call[..call.find("))").expect(call) + 1]
+                    .rsplit(", ")
+                    .next()
+                    .expect(call)
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let LogicalPlan::Dml(insert) =
+        plan("insert into on_null_rows (a, i, u) values (1, NULL, NULL)")
+    else {
+        panic!("expected an INSERT plan");
+    };
+    assert_eq!(
+        defaults(&insert.input.display_indent().to_string()),
+        ["Int32(7)", "Int32(8)"]
+    );
+    let LogicalPlan::Dml(update) = plan("update on_null_rows set i = NULL, u = NULL")
+    else {
+        panic!("expected an UPDATE plan");
+    };
+    assert_eq!(
+        defaults(&update.input.display_indent().to_string()),
+        ["Int32(8)"]
+    );
+
+    let row = merge_insert_row(&plan(
+        "MERGE INTO on_null_rows t USING orders o ON t.a = o.qty \
+         WHEN NOT MATCHED THEN INSERT (a, i, u) VALUES (o.qty, NULL, NULL)",
+    ));
+    let row = row.iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(defaults(&row.join(" ")), ["Int32(7)", "Int32(8)"]);
+    let LogicalPlan::Merge(merge) = plan(
+        "MERGE INTO on_null_rows t USING orders o ON t.a = o.qty \
+         WHEN MATCHED THEN UPDATE SET i = NULL, u = NULL",
+    ) else {
+        panic!("expected MERGE plan");
+    };
+    let LogicalMergeAction::Update(set) = &merge.clauses[0].action else {
+        panic!("expected an UPDATE arm");
+    };
+    let values = set
+        .assignments
+        .iter()
+        .map(|assignment| assignment.value.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(defaults(&values.join(" ")), ["Int32(8)"]);
+}
+
 #[test]
 fn parse_decimals_1() {
     let sql = "SELECT 1";
@@ -1508,6 +1583,39 @@ fn plan_create_table_interval_day_to_second() {
         }
         other => panic!("Expected CreateMemoryTable plan, got {other:?}"),
     }
+}
+
+/// An Oracle `DEFAULT ON NULL` column is NOT NULL, as its default takes the
+/// place of every NULL a write stores, and its default is the column's
+/// default as a plain `DEFAULT`'s is.
+#[test]
+fn plan_create_table_default_on_null_column_is_not_null_with_its_default() {
+    let plan = logical_plan_with_dialect(
+        "CREATE TABLE t (a NUMBER(5), \
+         b NUMBER(5) DEFAULT ON NULL FOR INSERT AND UPDATE 7, c NUMBER(5) DEFAULT 8)",
+        &OracleDialect {},
+    )
+    .unwrap();
+    let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(table)) = plan else {
+        panic!("expected CreateMemoryTable plan");
+    };
+    let nullable = table
+        .input
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.is_nullable())
+        .collect::<Vec<_>>();
+    assert_eq!(nullable, [true, false, true]);
+    let defaults = table
+        .spec
+        .column_defaults
+        .iter()
+        .map(|(_, default)| default.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(defaults.len(), 2);
+    assert_contains!(&defaults[0], "7");
+    assert_contains!(&defaults[1], "8");
 }
 
 #[test]
@@ -5788,6 +5896,70 @@ fn planning_sqlstate(sql: &str) -> (String, String) {
     (error.sqlstate.clone(), error.message.clone())
 }
 
+/// A derived table, common table expression or aliased join that gives
+/// several columns one name makes a reference to that name ambiguous
+/// (42702), written qualified or not and through another alias of the
+/// relation, as PostgreSQL refuses it. Its other columns, a `*` over it and
+/// the one column a USING join merges its copies into stay readable.
+#[test]
+fn a_name_several_columns_of_a_derived_relation_share_is_ambiguous() {
+    for (sql, name) in [
+        ("SELECT j1_id FROM (SELECT a.j1_id, b.j1_id FROM j1 a, j1 b) q", "j1_id"),
+        ("SELECT q.j1_id FROM (SELECT a.j1_id, b.j1_id FROM j1 a, j1 b) q", "j1_id"),
+        (
+            "WITH c AS (SELECT a.j1_id, b.j1_id FROM j1 a, j1 b) SELECT j1_id FROM c",
+            "j1_id",
+        ),
+        (
+            "WITH c AS (SELECT a.j1_id, b.j1_id FROM j1 a, j1 b) SELECT x.j1_id FROM c x",
+            "j1_id",
+        ),
+        (
+            "SELECT j.j1_string FROM (j1 JOIN j1 AS b USING (j1_id)) AS j",
+            "j1_string",
+        ),
+    ] {
+        assert_eq!(
+            planning_sqlstate(sql),
+            (
+                "42702".to_string(),
+                format!("column reference \"{name}\" is ambiguous")
+            ),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT j1_string FROM (SELECT a.j1_id, b.j1_id, a.j1_string FROM j1 a, j1 b) q",
+        "SELECT * FROM (SELECT a.j1_id, b.j1_id FROM j1 a, j1 b) q",
+        "SELECT j.j1_id FROM (j1 JOIN j1 AS b USING (j1_id)) AS j",
+    ] {
+        logical_plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
+/// A join that takes a condition, written without ON, USING or NATURAL, is
+/// a syntax error (42601), as PostgreSQL's grammar refuses it; CROSS JOIN, a
+/// comma join and NATURAL JOIN take none.
+#[test]
+fn a_join_written_without_its_condition_is_a_syntax_error() {
+    for sql in [
+        "SELECT * FROM j1 JOIN j2",
+        "SELECT * FROM j1 INNER JOIN j2",
+        "SELECT * FROM j1 LEFT JOIN j2",
+        "SELECT * FROM j1 RIGHT JOIN j2",
+        "SELECT * FROM j1 FULL JOIN j2",
+    ] {
+        assert_eq!(planning_sqlstate(sql).0, "42601", "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM j1 CROSS JOIN j2",
+        "SELECT * FROM j1, j2",
+        "SELECT * FROM j1 NATURAL JOIN j2",
+    ] {
+        logical_plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+}
+
 /// Each table scan of a plan with the lock mode it carries, by table name.
 fn scan_lock_modes(sql: &str) -> Vec<(String, Option<TableScanRowLockMode>)> {
     let plan = logical_plan(sql).unwrap();
@@ -9189,7 +9361,7 @@ mod postgres_clause_analysis {
         ExprPlanner, PlannerResult, RawCastExpr, SqlJsonAggregate, SqlJsonFunction,
         SqlJsonItemType, SqlJsonKeyword, SqlJsonKeywordCall, SqlToRel,
     };
-    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
 
     use super::{logical_plan, make_udf};
     use crate::common::{MockContextProvider, MockSessionState};
@@ -9706,6 +9878,26 @@ mod postgres_clause_analysis {
         assert_eq!(sort_keys(&plan), vec![(person("age"), false, true)]);
         let plan = logical_plan("SELECT age FROM person ORDER BY age USING <")?;
         assert_eq!(sort_keys(&plan), vec![(person("age"), true, false)]);
+        Ok(())
+    }
+
+    /// A `key VALUE value` member's key is a value expression, as SQL/JSON
+    /// defines it. OraDB parses `k VALUE v` as a named argument, and its key
+    /// still reads the column `k`, not the text of the name.
+    #[test]
+    fn a_named_member_key_reads_its_column() -> Result<()> {
+        let context = MockContextProvider {
+            state: sql_json_state(),
+        };
+        let mut statements = DFParser::parse_sql_with_dialect(
+            "SELECT JSON_OBJECTAGG(\"first_name\" VALUE age) FROM person",
+            &OracleDialect {},
+        )?;
+        let statement = statements.pop_front().expect("one statement");
+        let plan = SqlToRel::new(&context).statement_to_plan(statement)?;
+        let shown = format!("{plan}");
+        assert!(shown.contains("person.first_name"), "{shown}");
+        assert!(!shown.contains("Utf8(\"first_name\")"), "{shown}");
         Ok(())
     }
 

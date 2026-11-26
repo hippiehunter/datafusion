@@ -44,8 +44,8 @@ use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, DataFusionError, Result, ScalarValue, TableReference, internal_err,
-    sqlstate_datafusion_err,
+    Column, DFSchema, DataFusionError, Result, ScalarValue, SchemaError, TableReference,
+    internal_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::expr::{Case, Cast, Placeholder, ScalarFunction};
 use datafusion_expr::model::{
@@ -89,6 +89,12 @@ fn multi_cell_reference() -> DataFusionError {
 /// or ORDER BY.
 pub(crate) fn column_not_allowed() -> DataFusionError {
     oradb("42000", 984, "column not allowed here")
+}
+
+/// Oracle's ORA-32614: a MODEL query block's select list reads a column
+/// the model does not carry.
+fn illegal_model_select_expression() -> DataFusionError {
+    oradb("42000", 32614, "illegal MODEL SELECT expression")
 }
 
 fn invalid_identifier(name: &str) -> DataFusionError {
@@ -646,10 +652,8 @@ impl Canonical<'_> {
 
 /// `expr` of `field`'s type, its declaration (the metadata that carries a
 /// declared length or precision) included: an untyped bind takes it, a
-/// value of another type or declaration is cast to it. A rule's value is
-/// thereby converted to the measure's declared field, as Oracle converts
-/// the value a rule assigns (a value too long for the measure is ORA-25137),
-/// never kept at its own length.
+/// value of another type or declaration is cast to it. A cell coordinate
+/// thereby compares as a value of its dimension.
 fn typed_as(expr: Expr, field: &FieldRef, schema: &DFSchema) -> Result<Expr> {
     if let Expr::Placeholder(Placeholder {
         id, field: None, ..
@@ -861,6 +865,7 @@ impl SqlToRel<'_> {
         source_select.into = None;
         let source = self.select_to_plan_ref(&source_select, None, planner_context)?;
         let block_relations = from_item_range_variables(&source)?;
+        let block_columns = from_item_column_names(&source)?;
         // The model's columns are the node's input columns of their names.
         let named = source
             .schema()
@@ -1151,8 +1156,17 @@ impl SqlToRel<'_> {
         // The select list over the model's columns. It and the query's
         // ORDER BY name no FROM item of the block (ORA-00984).
         planner_context.set_model_block_relations(Arc::from(block_relations));
-        let prepared =
-            self.prepare_select_exprs_ref(&plan, &select.projection, false, planner_context)?;
+        // A column of the block's rows the model does not carry is no column
+        // the select list reads (ORA-32614).
+        let prepared = self
+            .prepare_select_exprs_ref(&plan, &select.projection, false, planner_context)
+            .map_err(|error| {
+                if names_missing_column_of(&error, &block_columns) {
+                    illegal_model_select_expression()
+                } else {
+                    error
+                }
+            })?;
         for item in &prepared.exprs {
             if let SelectExpr::Expression(expr) = item {
                 check_model_select_expr(expr, plan.schema())?;
@@ -1164,6 +1178,30 @@ impl SqlToRel<'_> {
             Some(Distinct::Distinct) => LogicalPlanBuilder::from(plan).distinct()?.build(),
             Some(_) => Err(unsupported("DISTINCT ON")),
         }
+    }
+
+    /// `value`, which a rule assigns to a cell of the measure of `field`, as
+    /// the measure holds it, `value` typed over `schema`: an untyped bind
+    /// takes the measure's field, and any other value reaches the measure by
+    /// assignment ([`Self::assign_to_column`]), as a value an INSERT writes
+    /// into a column of the measure's declaration does, not by a CAST.
+    fn assigned_to_measure(
+        &self,
+        value: Expr,
+        field: &FieldRef,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        if let Expr::Placeholder(Placeholder {
+            id, field: None, ..
+        }) = &value
+        {
+            return Ok(Expr::Placeholder(Placeholder::new_with_field(
+                id.clone(),
+                Some(Arc::clone(field)),
+            )));
+        }
+        let (value, _) = value.infer_placeholder_types(schema)?;
+        self.assign_to_column(value, field, schema)
     }
 
     /// The rules, ITERATE and the FOR loop subqueries, with the accessors
@@ -1224,7 +1262,8 @@ impl SqlToRel<'_> {
             let value =
                 self.sql_expr_to_logical_expr(&rule.value, &columns.main_schema, planner_context)?;
             let measure_field = columns.measure_field(ModelId::Main, measure)?;
-            let value = canonical.typed(value, ColumnContext::Nothing, &measure_field)?;
+            let value = canonical.expr(value, ColumnContext::Nothing)?;
+            let value = self.assigned_to_measure(value, &measure_field, &columns.slots)?;
             rules.push(ModelRule {
                 measure,
                 mode,
@@ -2106,6 +2145,39 @@ fn from_item_range_variables(rows: &LogicalPlan) -> Result<Vec<TableReference>> 
     Ok(found)
 }
 
+/// The names of the columns of the rows a MODEL query block's FROM clause
+/// makes: every column of each FROM item, those a join combines included.
+fn from_item_column_names(rows: &LogicalPlan) -> Result<Vec<String>> {
+    let mut found: Vec<String> = Vec::new();
+    rows.apply(|node| {
+        for (qualifier, field) in node.schema().iter() {
+            if qualifier.is_some() && !found.contains(field.name()) {
+                found.push(field.name().clone());
+            }
+        }
+        // What a FROM item reads is no column of the block's rows.
+        Ok(match node {
+            LogicalPlan::SubqueryAlias(_) | LogicalPlan::TableScan(_) => {
+                TreeNodeRecursion::Jump
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
+}
+
+/// Whether `error` is a reference to a column that is missing where it is
+/// read and is one of `columns`.
+fn names_missing_column_of(error: &DataFusionError, columns: &[String]) -> bool {
+    match error.find_root() {
+        DataFusionError::SchemaError(error, _) => matches!(
+            error.as_ref(),
+            SchemaError::FieldNotFound { field, .. } if columns.contains(&field.name)
+        ),
+        _ => false,
+    }
+}
+
 /// The select list of a MODEL query block reads only the model's columns,
 /// and neither aggregates nor windows them.
 fn check_model_select_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
@@ -2125,7 +2197,7 @@ fn check_model_select_expr(expr: &Expr, schema: &DFSchema) -> Result<()> {
             Err(if column.relation.is_some() && schema.has_column_with_unqualified_name(&column.name) {
                 column_not_allowed()
             } else {
-                oradb("42000", 32614, "illegal MODEL SELECT expression")
+                illegal_model_select_expression()
             })
         }
         _ => Ok(TreeNodeRecursion::Continue),
@@ -2248,6 +2320,38 @@ mod tests {
         assert!(is_any_selector(&SQLExpr::Identifier(Ident::new("any"))));
         assert!(!is_any_selector(&SQLExpr::Identifier(Ident::with_quote('"', "ANY"))));
         assert!(!is_any_selector(&number("1")));
+    }
+
+    /// The select list of a MODEL query block that reads a column of the
+    /// block's rows the model does not carry is ORA-32614: the block's rows
+    /// are the FROM item's columns, not what the block makes of them, and a
+    /// missing column is recognized through the context around its error.
+    #[test]
+    fn a_missing_column_of_the_block_rows_is_recognized() {
+        let table = arrow::datatypes::Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let rows = datafusion_expr::logical_plan::builder::table_scan(
+            Some("t"),
+            &table,
+            None,
+        )
+        .unwrap()
+        .project(vec![datafusion_expr::col("t.a").alias("k")])
+        .unwrap()
+        .build()
+        .unwrap();
+        let columns = from_item_column_names(&rows).unwrap();
+        assert_eq!(columns, ["a", "b"]);
+
+        let missing = |name: &str| {
+            datafusion_common::unqualified_field_not_found(name, rows.schema())
+                .context("planning the select list")
+        };
+        assert!(names_missing_column_of(&missing("b"), &columns));
+        assert!(!names_missing_column_of(&missing("z"), &columns));
+        assert!(!names_missing_column_of(&illegal_model_select_expression(), &columns));
     }
 
     #[test]

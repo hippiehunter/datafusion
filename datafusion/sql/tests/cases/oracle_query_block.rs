@@ -31,6 +31,7 @@ use datafusion_common::{
     DataFusionError, DataFusionSqlStateError, Result, TableReference, internal_err,
 };
 use datafusion_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
+use datafusion_expr::model::ModelNode;
 use datafusion_expr::{
     AggregateUDF, ColumnarValue, Expr, JoinType, Limit, LogicalPlan, PartitionEvaluator,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableSource, Volatility,
@@ -602,4 +603,98 @@ fn a_model_block_select_list_and_order_by_name_no_from_item() {
         "SELECT id, age FROM person t MODEL DIMENSION BY (id) MEASURES (age) \
          RULES (age[1] = 2) ORDER BY id",
     );
+}
+
+/// A column of a MODEL query block's FROM item that the model does not
+/// carry is no column of the select list (ORA-32614).
+#[test]
+fn a_model_block_select_list_reads_no_column_outside_the_model() {
+    let sql = "SELECT first_name FROM person t MODEL DIMENSION BY (id) MEASURES (age) \
+               RULES (age[1] = 2)";
+    let refusal = refused(sql);
+    assert_eq!(refusal.sqlstate, "42000", "{sql}: {}", refusal.message);
+    assert!(refusal.message.starts_with("ORA-32614"), "{sql}: {}", refusal.message);
+}
+
+/// A provider whose assignment of a value to a column is a call of
+/// `assigned`, which shows where a value reaches its column by assignment.
+struct AssignmentProbe(MockContextProvider);
+
+impl ContextProvider for AssignmentProbe {
+    fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> {
+        self.0.get_table_source(name)
+    }
+
+    fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+        self.0.get_function_meta(name)
+    }
+
+    fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
+        self.0.get_aggregate_meta(name)
+    }
+
+    fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>> {
+        self.0.get_window_meta(name)
+    }
+
+    fn get_variable_type(&self, variable_names: &[String]) -> Option<DataType> {
+        self.0.get_variable_type(variable_names)
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        self.0.options()
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        self.0.udf_names()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        self.0.udaf_names()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        self.0.udwf_names()
+    }
+
+    fn plan_assignment_coercion(
+        &self,
+        expr: &Expr,
+        _target: &FieldRef,
+        _schema: &datafusion_common::DFSchema,
+    ) -> Result<Option<Expr>> {
+        let assigned = ScalarUDF::new_from_impl(ReadCount {
+            name: "assigned",
+            signature: Signature::variadic_any(Volatility::Immutable),
+        });
+        Ok(Some(assigned.call(vec![expr.clone()])))
+    }
+}
+
+/// A MODEL rule assigns its value to the measure's cell as an INSERT
+/// assigns a value to a column, through the provider's assignment, not by a
+/// CAST to the measure's type.
+#[test]
+fn a_model_rule_assigns_its_value_to_the_measure() {
+    let context = AssignmentProbe(MockContextProvider {
+        state: MockSessionState::default(),
+    });
+    let sql = "SELECT id, age FROM person t MODEL DIMENSION BY (id) MEASURES (age) \
+               RULES (age[1] = 2)";
+    let plan = plan_with(sql, &OracleDialect {}, &context)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let mut values = Vec::new();
+    plan.apply(|node| {
+        if let LogicalPlan::Extension(extension) = node
+            && let Some(model) = extension.node.as_any().downcast_ref::<ModelNode>()
+        {
+            values.extend(model.rules.iter().map(|rule| rule.value.clone()));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("walk the plan");
+    let [Expr::ScalarFunction(call)] = values.as_slice() else {
+        panic!("{sql}: expected one rule assigned by a call, got {values:?}");
+    };
+    assert_eq!(call.func.name(), "assigned", "{sql}");
 }

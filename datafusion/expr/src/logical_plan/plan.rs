@@ -45,7 +45,8 @@ use crate::logical_plan::{
 };
 use crate::utils::{
     enumerate_grouping_sets, exprlist_to_fields, find_out_reference_exprs,
-    grouping_set_expr_count, grouping_set_to_exprlist, split_conjunction,
+    grouping_set_expr_count, grouping_set_to_exprlist, is_system_column,
+    split_conjunction,
 };
 use crate::{
     BinaryExpr, BoundSqlExpression, CreateMemoryTable, CreateView, Expr, ExprSchemable,
@@ -1212,11 +1213,19 @@ impl LogicalPlan {
                 }))
             }
             LogicalPlan::Subquery(_) => Ok(self),
+            // The input already names its duplicate columns apart, so the
+            // ambiguous names are the ones recorded when they were renamed.
             LogicalPlan::SubqueryAlias(SubqueryAlias {
                 input,
                 alias,
                 schema: _,
-            }) => SubqueryAlias::try_new(input, alias).map(LogicalPlan::SubqueryAlias),
+                ambiguous_columns,
+            }) => SubqueryAlias::try_new(input, alias).map(|recomputed| {
+                LogicalPlan::SubqueryAlias(SubqueryAlias {
+                    ambiguous_columns,
+                    ..recomputed
+                })
+            }),
             LogicalPlan::Limit(_) => Ok(self),
             LogicalPlan::Ddl(_) => Ok(self),
             LogicalPlan::Extension(Extension { node }) => {
@@ -3262,6 +3271,45 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
     Ok(Arc::new(schema))
 }
 
+/// The names several columns of `plan` that a name can read share. No name
+/// reads a system column, and the copies of a USING join's column are one
+/// column: the merged one where the plan carries it, which hides the copies,
+/// else the copies themselves.
+fn ambiguous_column_names(plan: &LogicalPlan) -> Result<Vec<String>> {
+    let readable = || {
+        plan.schema()
+            .iter()
+            .filter(|(_, field)| !is_system_column(field))
+    };
+    let mut names = HashSet::new();
+    if readable().all(|(_, field)| names.insert(field.name())) {
+        return Ok(Vec::new());
+    }
+    let mut merged = HashSet::new();
+    let mut seen = HashSet::new();
+    for using in plan.using_columns()? {
+        if using.hidden.is_empty() {
+            if let Some(copy) = using.columns.iter().next() {
+                seen.insert(copy.name.clone());
+            }
+            merged.extend(using.columns);
+        } else {
+            merged.extend(using.hidden);
+        }
+    }
+    let mut ambiguous = Vec::new();
+    for (qualifier, field) in readable() {
+        if merged.contains(&Column::from((qualifier, field))) {
+            continue;
+        }
+        let name = field.name();
+        if !seen.insert(name.clone()) && !ambiguous.contains(name) {
+            ambiguous.push(name.clone());
+        }
+    }
+    Ok(ambiguous)
+}
+
 /// Aliased subquery
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 // mark non_exhaustive to encourage use of try_new/new()
@@ -3273,6 +3321,11 @@ pub struct SubqueryAlias {
     pub alias: TableReference,
     /// The schema with qualified field names
     pub schema: DFSchemaRef,
+    /// The column names the input gives more than one column, which a
+    /// reference by name cannot tell apart (PostgreSQL's 42702 `column
+    /// reference "id" is ambiguous`). The schema names each such column
+    /// after the first apart (`id:1`), so the names are recorded here.
+    pub ambiguous_columns: Vec<String>,
 }
 
 impl SubqueryAlias {
@@ -3281,6 +3334,16 @@ impl SubqueryAlias {
         alias: impl Into<TableReference>,
     ) -> Result<Self> {
         let alias = alias.into();
+
+        let mut ambiguous_columns = ambiguous_column_names(&plan)?;
+        // Renaming a relation leaves its columns as ambiguous as they were.
+        if let LogicalPlan::SubqueryAlias(input) = plan.as_ref() {
+            for name in &input.ambiguous_columns {
+                if !ambiguous_columns.contains(name) {
+                    ambiguous_columns.push(name.clone());
+                }
+            }
+        }
 
         // Since SubqueryAlias will replace all field qualification for the output schema of `plan`,
         // no field must share the same column name as this would lead to ambiguity when referencing
@@ -3328,6 +3391,7 @@ impl SubqueryAlias {
             input: plan,
             alias,
             schema,
+            ambiguous_columns,
         })
     }
 
@@ -5583,6 +5647,25 @@ mod tests {
             TableScan: employee_csv projection=[state]
           TableScan: employee_csv projection=[id, state]
         ");
+        Ok(())
+    }
+
+    /// An alias records the names several columns of its input share, which
+    /// its schema names apart, and keeps those an aliased input records.
+    #[test]
+    fn subquery_alias_records_the_names_its_columns_share() -> Result<()> {
+        let employees = |name: &str| table_scan(Some(name), &employee_schema(), None);
+        let joined = employees("a")?
+            .cross_join(employees("b")?.build()?)?
+            .project(vec![col("a.id"), col("b.id"), col("a.state")])?
+            .build()?;
+        let aliased = SubqueryAlias::try_new(Arc::new(joined), "q")?;
+        assert_eq!(aliased.ambiguous_columns, ["id"]);
+        let realiased =
+            SubqueryAlias::try_new(Arc::new(LogicalPlan::SubqueryAlias(aliased)), "r")?;
+        assert_eq!(realiased.ambiguous_columns, ["id"]);
+        let plain = SubqueryAlias::try_new(Arc::new(employees("a")?.build()?), "x")?;
+        assert!(plain.ambiguous_columns.is_empty());
         Ok(())
     }
 

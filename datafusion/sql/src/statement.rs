@@ -67,7 +67,7 @@ use datafusion_expr::dml::{
     written_row_schema,
 };
 use datafusion_expr::expr::{
-    AllExpr, AnyExpr, Cast, Exists, InSubquery, QuantifiedSource,
+    AllExpr, AnyExpr, Cast, Exists, InSubquery, QuantifiedSource, ScalarFunction,
 };
 use datafusion_expr::expr_rewriter::{
     normalize_col_with_schemas_and_ambiguity_check, unnormalize_col,
@@ -1108,6 +1108,7 @@ fn inline_constraints<'a>(
                 }
                 // Other options are not constraint related.
                 ast::ColumnOption::Default(..)
+                | ast::ColumnOption::DefaultOnNull(_)
                 | ast::ColumnOption::Null
                 | ast::ColumnOption::NotNull
                 | ast::ColumnOption::DialectSpecific(_)
@@ -3549,6 +3550,36 @@ impl SqlToRel<'_> {
         }
     }
 
+    /// `assigned`, a value a write stores in `column` after its assignment,
+    /// as the column stores it: in an Oracle `DEFAULT ON NULL` column
+    /// declared for this write (an UPDATE's when `update`, else an
+    /// INSERT's), `coalesce(assigned, default)`, the column's default
+    /// reaching the column by assignment; in any other column, `assigned`.
+    fn with_on_null_default(
+        &self,
+        assigned: Expr,
+        column: &FieldRef,
+        generated: Option<&DmlGeneratedColumns>,
+        update: bool,
+    ) -> Result<Expr> {
+        let Some(default) = generated
+            .and_then(|generated| generated.on_null_default(column.name(), update))
+        else {
+            return Ok(assigned);
+        };
+        let Some(coalesce) = self.context_provider.get_function_meta("coalesce") else {
+            return internal_err!(
+                "DEFAULT ON NULL column \"{}\" needs the coalesce function",
+                column.name()
+            );
+        };
+        let default = self.assign_to_column(default, column, &DFSchema::empty())?;
+        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+            coalesce,
+            vec![assigned, default],
+        )))
+    }
+
     /// Restate one MERGE `INSERT` value row as the complete target row in its
     /// own column order, as PostgreSQL's rewriter completes an INSERT target
     /// list: a column the statement does not name, or writes as `DEFAULT`
@@ -3615,7 +3646,9 @@ impl SqlToRel<'_> {
             // rather than as an unresolved null.
             let expr = match written {
                 Some(value) => {
-                    self.assign_to_column(value.clone(), field, value_schema)?
+                    let assigned =
+                        self.assign_to_column(value.clone(), field, value_schema)?;
+                    self.with_on_null_default(assigned, field, defaults.generated, false)?
                 }
                 None => self.assign_to_column(
                     defaults.column_default(field.name()),
@@ -4207,7 +4240,14 @@ impl SqlToRel<'_> {
                                 target_schema.fields().find(name).ok_or_else(|| {
                                     unknown_target_column(name, &table_ref, reference_span)
                                 })?;
-                            value = self.assign_to_column(value, field, value_schema)?;
+                            let assigned =
+                                self.assign_to_column(value, field, value_schema)?;
+                            value = self.with_on_null_default(
+                                assigned,
+                                field,
+                                generated_columns.as_ref(),
+                                true,
+                            )?;
                         }
                         assignments.push(MergeAssignment { target, value });
                     }
@@ -5043,7 +5083,14 @@ impl SqlToRel<'_> {
                                 .take()
                                 .or_else(|| Some(Arc::clone(field)));
                         }
-                        self.assign_to_column(expr, field, source.schema())?
+                        let assigned =
+                            self.assign_to_column(expr, field, source.schema())?;
+                        self.with_on_null_default(
+                            assigned,
+                            field,
+                            generated_columns.as_ref(),
+                            true,
+                        )?
                     }
                     None => stored_column(),
                 };
@@ -6113,7 +6160,14 @@ impl SqlToRel<'_> {
                         let value = Expr::Column(Column::from(
                             source.schema().qualified_field(*v),
                         ));
-                        self.assign_to_column(value, target_field, source.schema())?
+                        let assigned =
+                            self.assign_to_column(value, target_field, source.schema())?;
+                        self.with_on_null_default(
+                            assigned,
+                            target_field,
+                            generated_columns.as_ref(),
+                            false,
+                        )?
                     }
                     // The value is not specified. Fill in the default value for the column.
                     [] => {

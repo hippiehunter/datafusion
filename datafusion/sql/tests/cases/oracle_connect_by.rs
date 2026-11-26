@@ -301,6 +301,18 @@ fn oracle_refuses_an_operator_where_its_clause_does_not_allow_it() {
         ("SELECT j1_id FROM j1 START WITH CONNECT_BY_ROOT j1_id = 1 CONNECT BY PRIOR j1_id = j1_id", "ORA-30007"),
         ("SELECT CONNECT_BY_ISCYCLE FROM j1 CONNECT BY PRIOR j1_id = j1_id", "ORA-30930"),
         ("SELECT j1_id FROM j1 WHERE SYS_CONNECT_BY_PATH(j1_string, '/') IS NULL CONNECT BY PRIOR j1_id = j1_id", "ORA-30002"),
+        // SYS_CONNECT_BY_PATH is no grouping key, whether or not the select
+        // list writes it too.
+        (
+            "SELECT COUNT(*) FROM j1 CONNECT BY PRIOR j1_id = j1_id \
+             GROUP BY SYS_CONNECT_BY_PATH(j1_string, '/')",
+            "ORA-30002",
+        ),
+        (
+            "SELECT SYS_CONNECT_BY_PATH(j1_string, '/') p FROM j1 \
+             CONNECT BY PRIOR j1_id = j1_id GROUP BY SYS_CONNECT_BY_PATH(j1_string, '/')",
+            "ORA-30002",
+        ),
         ("SELECT SYS_CONNECT_BY_PATH(j1_string, NULL) FROM j1 CONNECT BY PRIOR j1_id = j1_id", "ORA-30003"),
         ("SELECT SYS_CONNECT_BY_PATH(j1_string, '') FROM j1 CONNECT BY PRIOR j1_id = j1_id", "ORA-30003"),
         ("SELECT j1_id FROM j1 ORDER SIBLINGS BY j1_id", "ORA-30929"),

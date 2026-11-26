@@ -213,17 +213,15 @@ impl SqlJsonArguments {
                     arg: FunctionArgExpr::Expr(value),
                     ..
                 } => collected.pairs.push((name.clone(), value.clone())),
+                // A member's key is a value expression: `k VALUE v`, which
+                // OraDB parses as a named argument, reads the column `k`.
                 FunctionArg::Named {
                     name,
                     arg: FunctionArgExpr::Expr(value),
                     ..
-                } => collected.pairs.push((
-                    SQLExpr::Value(
-                        sqlparser::ast::Value::SingleQuotedString(name.value.clone())
-                            .into(),
-                    ),
-                    value.clone(),
-                )),
+                } => collected
+                    .pairs
+                    .push((SQLExpr::Identifier(name.clone()), value.clone())),
                 FunctionArg::Unnamed(FunctionArgExpr::Query(query)) => {
                     collected.subquery =
                         Some(SQLExpr::Subquery(query.clone(), AttachedToken::empty()));

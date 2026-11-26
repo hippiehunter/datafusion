@@ -323,6 +323,10 @@ pub struct PlannerContext {
     /// The range variables of base relations that their FROM item names by
     /// an alias, which hides the relation's own name.
     aliased_relations: HashSet<TableReference>,
+    /// For each range variable in scope whose FROM item (a derived table or
+    /// a common table expression) gives several columns one name, those
+    /// names: a reference to one is ambiguous (42702).
+    ambiguous_columns: HashMap<TableReference, Vec<String>>,
     /// The function relations that return a scalar, by the SELECT whose
     /// FROM clause wrote them.
     scalar_function_relations: ScalarFunctionRelations,
@@ -437,6 +441,7 @@ impl PlannerContext {
             null_extended_whole_rows: HashSet::new(),
             whole_row_sources: HashMap::new(),
             aliased_relations: HashSet::new(),
+            ambiguous_columns: HashMap::new(),
             scalar_function_relations: ScalarFunctionRelations::default(),
             outer_query_schema_stack: Vec::new(),
             outer_from_schema: None,
@@ -706,6 +711,34 @@ impl PlannerContext {
     /// Whether the FROM clause wrote `relation` as an alias of a base relation.
     pub(crate) fn is_relation_alias(&self, relation: &TableReference) -> bool {
         self.aliased_relations.contains(relation)
+    }
+
+    /// Record the column names the FROM item whose range variable is
+    /// `relation` gives more than one column, none for most items. It
+    /// replaces what an enclosing query recorded for a relation of that
+    /// name, which the item hides.
+    pub(super) fn set_ambiguous_columns(
+        &mut self,
+        relation: TableReference,
+        names: Vec<String>,
+    ) {
+        if names.is_empty() {
+            self.ambiguous_columns.remove(&relation);
+        } else {
+            self.ambiguous_columns.insert(relation, names);
+        }
+    }
+
+    /// Whether `name` is one of the column names the FROM item whose range
+    /// variable is `relation` gives more than one column.
+    pub(crate) fn names_ambiguous_column(
+        &self,
+        relation: &TableReference,
+        name: &str,
+    ) -> bool {
+        self.ambiguous_columns
+            .get(relation)
+            .is_some_and(|names| names.iter().any(|ambiguous| ambiguous == name))
     }
 
     /// Update the PlannerContext with provided prepare_param_data_types
@@ -1012,7 +1045,8 @@ impl<'a> SqlToRel<'a> {
 
     /// `column`'s field of type `data_type`: named as the column, NOT NULL
     /// when the column or its type (`type_not_null`) declares it, with the
-    /// identity the column declares.
+    /// identity the column declares. An Oracle `DEFAULT ON NULL` column is
+    /// NOT NULL: its default takes the place of every NULL a write stores.
     fn column_field(
         &self,
         column: &SQLColumnDef,
@@ -1023,7 +1057,9 @@ impl<'a> SqlToRel<'a> {
             || column.options.iter().any(|x| {
                 matches!(
                     x.option,
-                    ColumnOption::NotNull | ColumnOption::NotNullNoInherit
+                    ColumnOption::NotNull
+                        | ColumnOption::NotNullNoInherit
+                        | ColumnOption::DefaultOnNull(_)
                 )
             });
         let mut field = data_type
@@ -1125,8 +1161,8 @@ impl<'a> SqlToRel<'a> {
     }
 
     /// The DEFAULT each of `columns`, a column's name and its options,
-    /// declares, bound with no columns in scope, as (column_name,
-    /// default_expr) pairs.
+    /// declares (`DEFAULT <expr>` or Oracle `DEFAULT ON NULL <expr>`), bound
+    /// with no columns in scope, as (column_name, default_expr) pairs.
     pub(super) fn build_column_defaults<'c>(
         &self,
         columns: impl IntoIterator<Item = (&'c Ident, &'c [ColumnOptionDef])>,
@@ -1148,10 +1184,9 @@ impl<'a> SqlToRel<'a> {
         };
 
         for (name, options) in columns {
-            if let Some(default_sql_expr) = options.iter().find_map(|o| match &o.option {
-                ColumnOption::Default(expr, _) => Some(expr),
-                _ => None,
-            }) {
+            if let Some((default_sql_expr, _)) =
+                options.iter().find_map(|o| o.option.default_value())
+            {
                 let default_expr = self
                     .sql_to_expr(default_sql_expr.clone(), &empty_schema, planner_context)
                     .map_err(error_desc)?;
