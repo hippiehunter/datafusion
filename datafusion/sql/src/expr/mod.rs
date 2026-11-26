@@ -778,11 +778,10 @@ impl SqlToRel<'_> {
         if let Some(expr) = self.model_rule_expr(sql, planner_context)? {
             return Ok(expr);
         }
-        // A collection element of the statement's PL unit (`v(i)`,
-        // `v(i).f`) is the unit's bind.
-        if matches!(sql, SQLExpr::Function(_) | SQLExpr::CompoundFieldAccess { .. })
-            && let Some(expr) = self.context_provider.pl_unit_expression(sql)?
-        {
+        // An expression the statement's PL unit supplies (a collection
+        // element `v(i)` or `v(i).f`, an identifier or an attribute) is the
+        // unit's bind, whatever kind of expression it is written as.
+        if let Some(expr) = self.context_provider.pl_unit_expression(sql)? {
             return Ok(expr);
         }
         match sql {

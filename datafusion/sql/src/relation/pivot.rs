@@ -37,8 +37,12 @@
 //! → Filter`. The input row is computed once and the `Unnest` of the entry
 //! ordinals repeats it; each output measure reads the column its entry names
 //! (`CASE entry WHEN 0 THEN a WHEN 1 THEN b END`), typed as the dialect types
-//! a CASE over those columns. EXCLUDE NULLS, the default, then drops the
-//! rows whose measures are all NULL.
+//! a column of a set operation's inputs (each entry is a UNION ALL branch),
+//! and each label as the dialect types a CASE over the labels. EXCLUDE NULLS,
+//! the default, then drops the rows whose measures are all NULL.
+//!
+//! A PIVOT IN value is converted to the type of its FOR column before the
+//! two are compared.
 //!
 //! Neither result is qualified by the relation it reads: only an alias
 //! written after the clause names it.
@@ -46,7 +50,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -56,10 +60,13 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::Case;
 use datafusion_expr::utils::find_aggregate_exprs;
-use datafusion_expr::{BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator};
+use datafusion_expr::{
+    BinaryExpr, Cast, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator,
+};
 use sqlparser::ast::{
     BinaryOperator, Expr as SQLExpr, ExprWithAlias, Ident, NullInclusion,
-    PivotValueSource, TableFactor, UnaryOperator, UnpivotInEntry, Value, ValueWithSpan,
+    PivotValueSource, SetOperator, TableFactor, UnaryOperator, UnpivotInEntry, Value,
+    ValueWithSpan,
 };
 
 use crate::planner::{
@@ -307,6 +314,13 @@ impl SqlToRel<'_> {
                     .map(Expr::Column)
             })
             .collect::<Result<Vec<_>>>()?;
+        // Oracle converts each IN value to the type of its FOR column before
+        // comparing them: a CHAR(3) column matches a shorter value
+        // blank-padded, and a VARCHAR2 column compares `IN (1)` as text.
+        let key_fields = keys
+            .iter()
+            .map(|key| key.to_field(&schema).map(|(_, field)| field))
+            .collect::<Result<Vec<_>>>()?;
 
         let mut inputs = RowInputs::default();
         let mut measures = Vec::with_capacity(aggregates.len());
@@ -384,8 +398,10 @@ impl SqlToRel<'_> {
                     .join("_"),
             };
             let mut condition = None;
-            for (key, element) in keys.iter().zip(elements) {
+            for ((key, field), element) in keys.iter().zip(&key_fields).zip(elements) {
                 let value = self.pivot_value(element, &schema, planner_context)?;
+                let value =
+                    Expr::Cast(Cast::new_from_field(Box::new(value), Arc::clone(field)));
                 let equal = self.pivot_match(key.clone(), value, null_safe, &schema)?;
                 condition = Some(match condition {
                     Some(condition) => Expr::and(condition, equal),
@@ -601,6 +617,9 @@ impl SqlToRel<'_> {
             }
         }
 
+        let measure_fields =
+            self.unpivot_measure_fields(&input, &measure_names, &cells, entry_count)?;
+
         let mut names = InternalNames::new(&schema);
         let entry_name = names.fresh("unpivot_entry");
         let ordinals = (0..entry_count)
@@ -641,9 +660,25 @@ impl SqlToRel<'_> {
                 name.clone(),
             ));
         }
-        for (name, measure) in measure_names.iter().zip(cells) {
+        let measures = measure_names.iter().zip(cells).zip(&measure_fields);
+        for ((name, measure), field) in measures {
+            // Each entry's column, read as the measure's unified field.
+            let mut results = Vec::with_capacity(measure.len());
+            for cell in measure {
+                let (_, written) = cell.to_field(&schema)?;
+                results.push(
+                    if written.data_type() == field.data_type()
+                        && written.metadata() == field.metadata()
+                    {
+                        cell
+                    } else {
+                        let field = Arc::clone(field);
+                        Expr::Cast(Cast::new_from_field(Box::new(cell), field))
+                    },
+                );
+            }
             output.push(renamed(
-                self.plan_entry_case(entry.clone(), measure, &expanded_schema)?,
+                self.plan_entry_case(entry.clone(), results, &expanded_schema)?,
                 name.clone(),
             ));
         }
@@ -659,6 +694,46 @@ impl SqlToRel<'_> {
             Some(present) => plan.filter(present)?.build(),
             None => internal_err!("UNPIVOT has no measure column"),
         }
+    }
+
+    /// The field each UNPIVOT measure takes: its columns, one per IN entry
+    /// (`cells[measure][entry]` over `input`), unified as the dialect unifies
+    /// a column of a set operation's inputs, since each output row reads one
+    /// entry's columns as a UNION ALL branch would. A measure mixing type
+    /// groups is the set operation's refusal (Oracle's ORA-01790).
+    fn unpivot_measure_fields(
+        &self,
+        input: &LogicalPlan,
+        measure_names: &[String],
+        cells: &[Vec<Expr>],
+        entry_count: usize,
+    ) -> Result<Vec<FieldRef>> {
+        let mut unified: Option<LogicalPlan> = None;
+        for entry in 0..entry_count {
+            let branch = LogicalPlanBuilder::from(input.clone())
+                .project(
+                    measure_names
+                        .iter()
+                        .zip(cells)
+                        .map(|(name, measure)| measure[entry].clone().alias(name)),
+                )?
+                .build()?;
+            unified = Some(match unified {
+                None => branch,
+                Some(left) => {
+                    let (left, right) = self.context_provider.plan_set_operation_inputs(
+                        SetOperator::Union,
+                        left,
+                        branch,
+                    )?;
+                    LogicalPlanBuilder::from(left).union(right)?.build()?
+                }
+            });
+        }
+        let Some(unified) = unified else {
+            return internal_err!("UNPIVOT has no IN entry");
+        };
+        Ok(unified.schema().fields().iter().cloned().collect())
     }
 
     /// A pivot alias as the output column name it gives. A string literal

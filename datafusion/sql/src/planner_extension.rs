@@ -435,7 +435,8 @@ pub trait ContextProvider {
     /// read the FROM items before the XMLTABLE as outer references;
     /// `schema` holds those items. The embedding evaluates paths, so it
     /// decides what a path may say and how the context item, variables and
-    /// path results are typed.
+    /// path results are typed, and whether its dialect takes a DEFAULT
+    /// namespace, `RETURNING SEQUENCE BY REF` and a clause without columns.
     fn plan_xml_table(&self, _table: XmlTable, _schema: &DFSchema) -> Result<LogicalPlan> {
         not_impl_err!("XMLTABLE needs an embedding that evaluates XML paths")
     }
@@ -1459,12 +1460,13 @@ pub trait ContextProvider {
 
     /// Gantry: the typed bind of `expr` when it is one of the expressions
     /// of the PL unit whose statement is being planned: an element of the
-    /// unit's collection (`v(i)`, `v(i).f`, `v(i)(j)`). PL/SQL evaluates
-    /// such an expression itself before the statement runs and the statement
-    /// reads it as one bind, so the unit answers by where `expr` is written,
-    /// never by what its names would denote in SQL. The planner asks before
-    /// planning a call, or a field or subscript access, as SQL. The default
-    /// answers no expression: a statement outside a PL unit has none.
+    /// unit's collection (`v(i)`, `v(i).f`, `v(i)(j)`), or an identifier or
+    /// attribute the unit supplies. PL/SQL evaluates such an expression itself
+    /// before the statement runs and the statement reads it as one bind, so
+    /// the unit answers by where `expr` is written, never by what its names
+    /// would denote in SQL. The planner asks before planning any expression
+    /// as SQL. The default answers no expression: a statement outside a PL
+    /// unit has none.
     fn pl_unit_expression(&self, _expr: &SQLExpr) -> Result<Option<Expr>> {
         Ok(None)
     }

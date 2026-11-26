@@ -3622,6 +3622,26 @@ impl SqlToRel<'_> {
             };
             row.push(expr);
         }
+        // The arm's kernel writes the row as it stands, so the row holds each
+        // generated column's value: its generation expression over the row's
+        // other values, reaching the column by assignment as an UPDATE's
+        // recomputed value does.
+        if let Some(generated) = defaults.generated {
+            let row_values = target_schema
+                .fields()
+                .iter()
+                .zip(&row)
+                .map(|(field, value)| (field.name().clone(), value.clone()))
+                .collect::<HashMap<_, _>>();
+            for (column, expression) in &generated.generated_expressions {
+                let position = target_schema.index_of(column)?;
+                row[position] = self.assign_to_column(
+                    substitute_bound_row_columns(expression, &row_values)?,
+                    &target_schema.fields()[position],
+                    value_schema,
+                )?;
+            }
+        }
         Ok(row)
     }
 

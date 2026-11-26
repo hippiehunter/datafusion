@@ -327,6 +327,18 @@ impl SqlToRel<'_> {
                     None if name == "unnest" => {
                         for arg in args {
                             Self::check_unnest_arg(&arg, argument_schema)?;
+                            // An array of a composite type unnests to the
+                            // composite's fields, each a column of the
+                            // relation, as PostgreSQL's `unnest` does.
+                            if matches!(
+                                arg.get_type(argument_schema)?,
+                                DataType::List(element)
+                                    | DataType::LargeList(element)
+                                    | DataType::FixedSizeList(element, _)
+                                    if matches!(element.data_type(), DataType::Struct(_))
+                            ) {
+                                record_columns.push(columns.len());
+                            }
                             declared_names.push(None);
                             columns.push((name.to_string(), arg));
                         }
@@ -689,33 +701,18 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<XmlTable> {
         let local = DFSchema::empty();
-        // OraDB's RETURNING SEQUENCE BY REF and an XMLTABLE without a
-        // COLUMNS clause (one COLUMN_VALUE column) are not planned.
-        if clause.returning_sequence_by_ref {
-            return Err(sqlstate_datafusion_err(
-                "0A000",
-                "XMLTABLE RETURNING SEQUENCE BY REF is not supported",
-            ));
-        }
-        if clause.columns.is_empty() {
-            return Err(sqlstate_datafusion_err(
-                "0A000",
-                "XMLTABLE without a COLUMNS clause is not supported",
-            ));
-        }
+        // OraDB's RETURNING SEQUENCE BY REF, its XMLTABLE without a COLUMNS
+        // clause and a DEFAULT namespace are bound as written; the embedding
+        // that plans the row source decides which of them its dialect takes.
         let row_expression =
             self.sql_expr_to_logical_expr(clause.row_expression, &local, planner_context)?;
         let mut namespaces = Vec::with_capacity(clause.namespaces.len());
         for namespace in clause.namespaces {
-            // PostgreSQL refuses a default namespace.
-            let Some(name) = &namespace.name else {
-                return Err(sqlstate_datafusion_err(
-                    "0A000",
-                    "DEFAULT namespace is not supported",
-                ));
-            };
             namespaces.push(XmlTableNamespace {
-                name: self.ident_normalizer.normalize(name.clone()),
+                name: namespace
+                    .name
+                    .clone()
+                    .map(|name| self.ident_normalizer.normalize(name)),
                 uri: self.sql_expr_to_logical_expr(&namespace.uri, &local, planner_context)?,
             });
         }
@@ -816,6 +813,7 @@ impl SqlToRel<'_> {
             namespaces,
             row_expression,
             passing,
+            returning_sequence_by_ref: clause.returning_sequence_by_ref,
             columns,
         })
     }

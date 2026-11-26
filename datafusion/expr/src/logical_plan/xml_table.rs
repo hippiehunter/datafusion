@@ -48,11 +48,12 @@ use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err};
 use crate::Expr;
 use crate::logical_plan::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
 
-/// One `uri AS name` of an XMLNAMESPACES clause.
+/// One `uri AS name` of an XMLNAMESPACES clause, or its `DEFAULT uri`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct XmlTableNamespace {
-    /// The prefix, as the identifier folding read it.
-    pub name: String,
+    /// The prefix, as the identifier folding read it; `None` for the
+    /// `DEFAULT` namespace, which binds the empty prefix.
+    pub name: Option<String>,
     pub uri: Expr,
 }
 
@@ -105,6 +106,11 @@ pub struct XmlTable {
     pub namespaces: Vec<XmlTableNamespace>,
     pub row_expression: Expr,
     pub passing: Vec<XmlTablePassing>,
+    /// Written OraDB `RETURNING SEQUENCE BY REF`: each row item is a
+    /// reference into the document it was selected from.
+    pub returning_sequence_by_ref: bool,
+    /// The columns declared; empty when an OraDB XMLTABLE wrote no COLUMNS
+    /// clause, whose one column is each row item.
     pub columns: Vec<XmlTableColumn>,
 }
 

@@ -1368,12 +1368,12 @@ impl SqlToRel<'_> {
                 }
                 // A DISTINCT aggregate with an ORDER BY sorts its rows by
                 // those keys and then by the arguments they leave out, and
-                // tells duplicates by that whole list. A constant argument
-                // distinguishes no rows.
+                // tells duplicates by that whole list. A constant argument,
+                // cast or not (`'|'::text`), distinguishes no rows.
                 let order_by = if distinct && !uses_within_group && !order_by.is_empty() {
                     let mut order_by = order_by;
                     for argument in &resolved_args {
-                        if !matches!(argument, Expr::Literal(..) | Expr::Placeholder(_))
+                        if !names_a_constant(argument)
                             && !order_by.iter().any(|sort| sort.expr == *argument)
                         {
                             order_by.push(SortExpr::new(argument.clone(), true, false));
@@ -2448,6 +2448,18 @@ fn is_star_argument(arg: &FunctionArg) -> bool {
     matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Wildcard))
 }
 
+/// Whether `expr` is a constant: a literal or a parameter, or a cast, try-cast
+/// or alias of one (`'|'::text`).
+fn names_a_constant(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(..) | Expr::Placeholder(_) => true,
+        Expr::Cast(cast) => names_a_constant(&cast.expr),
+        Expr::TryCast(cast) => names_a_constant(&cast.expr),
+        Expr::Alias(alias) => names_a_constant(&alias.expr),
+        _ => false,
+    }
+}
+
 /// Whether `aggregate`'s WITHIN GROUP orders the values it aggregates
 /// (LISTAGG) rather than supplying an ordered-set aggregate's input.
 fn aggregate_orders_its_values(aggregate: &AggregateUDF) -> bool {
@@ -2516,6 +2528,7 @@ mod scalar_subquery_aggregate_tests {
     use datafusion_common::metadata::FieldMetadata;
     use datafusion_expr::logical_plan::builder::LogicalTableSource;
     use datafusion_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
+    use datafusion_expr::{cast, col, lit, placeholder, try_cast};
     use datafusion_functions_aggregate::array_agg::array_agg_udaf;
     use sqlparser::ast::{DataType as SQLDataType, TypedString};
     use sqlparser::dialect::{OracleDialect, PostgreSqlDialect};
@@ -2868,6 +2881,30 @@ mod scalar_subquery_aggregate_tests {
             ..Default::default()
         };
         (context, recorder)
+    }
+
+    /// A DISTINCT aggregate adds no constant argument to its sort keys: a
+    /// literal or parameter, cast or aliased (`string_agg(DISTINCT txt,
+    /// '|'::text ORDER BY txt)`), names a constant; a column, or a cast of
+    /// one, does not.
+    #[test]
+    fn a_cast_or_aliased_literal_names_a_constant() {
+        for constant in [
+            lit("|"),
+            placeholder("$1"),
+            cast(lit("|"), DataType::Utf8),
+            try_cast(placeholder("$1"), DataType::Utf8),
+            cast(lit(1), DataType::Int64).alias("sep"),
+        ] {
+            assert!(names_a_constant(&constant), "{constant}");
+        }
+        for computed in [
+            col("a"),
+            cast(col("a"), DataType::Utf8),
+            col("a").alias("sep"),
+        ] {
+            assert!(!names_a_constant(&computed), "{computed}");
+        }
     }
 
     #[test]

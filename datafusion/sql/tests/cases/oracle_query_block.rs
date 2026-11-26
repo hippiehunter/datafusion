@@ -223,6 +223,8 @@ fn every_form_of_a_marked_condition_is_a_join_condition() {
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) NOT IN (1)",
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) + 1 = 21",
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) BETWEEN 5 AND 15",
+        // BETWEEN reads its marked operand once, as written.
+        "SELECT a.j1_id FROM j1 a, j2 b WHERE b.j2_id(+) NOT BETWEEN a.j1_id AND 15",
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) IS NULL",
         "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) \
          AND CASE WHEN b.j2_id(+) > 15 THEN 1 ELSE 0 END = 1",
@@ -282,6 +284,10 @@ fn oracle_refuses_the_marks_it_refuses() {
             "ORA-01416",
         ),
         ("SELECT a.j1_id FROM j1 a, j2 b WHERE b.j2_id(+) > b.j2_id", "ORA-01416"),
+        (
+            "SELECT a.j1_id FROM j1 a, j2 b WHERE b.j2_id(+) BETWEEN b.j2_id AND 15",
+            "ORA-01416",
+        ),
         (
             "SELECT a.j1_id FROM j1 a, j2 b WHERE a.j1_id = b.j2_id(+) AND b.j2_id(+) IN (SELECT j3_id FROM j3)",
             "ORA-01799",

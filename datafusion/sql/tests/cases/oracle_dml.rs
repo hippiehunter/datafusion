@@ -26,7 +26,10 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Result, ScalarValue, TableReference, internal_err};
+use datafusion_common::{
+    DataFusionError, DataFusionSqlStateError, Result, ScalarValue, TableReference,
+    internal_err,
+};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::logical_plan::multitable_insert::{
     MultiTableInsertNode, MultiTableInsertSource,
@@ -339,10 +342,18 @@ fn the_dupkey_hint_names_a_unique_index_of_the_insert_target() {
         panic!("an INSERT: {plan}");
     };
     assert!(matches!(dml.op, WriteOp::Insert(InsertOp::Append)));
-    assert!(
-        refused("UPDATE /*+ IGNORE_ROW_ON_DUPKEY_INDEX(j1, j1_pk) */ j1 SET j1_id = 1")
-            .contains("ORA-38917")
-    );
+    // Naming the target of another statement is a usage error, as the hint's
+    // other refusals are.
+    let sql = "UPDATE /*+ IGNORE_ROW_ON_DUPKEY_INDEX(j1, j1_pk) */ j1 SET j1_id = 1";
+    let error = oracle(sql).expect_err(sql);
+    let DataFusionError::External(external) = error.find_root() else {
+        panic!("{sql}: not a SQLSTATE refusal: {error}");
+    };
+    let refusal = external
+        .downcast_ref::<DataFusionSqlStateError>()
+        .expect("a SQLSTATE refusal");
+    assert_eq!(refusal.sqlstate, "42601", "{sql}");
+    assert!(refusal.message.contains("ORA-38917"), "{sql}: {}", refusal.message);
 }
 
 #[test]

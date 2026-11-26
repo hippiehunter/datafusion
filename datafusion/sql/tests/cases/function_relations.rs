@@ -23,12 +23,13 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DFSchema, DataFusionError, DataFusionSqlStateError, Result, TableReference,
 };
+use datafusion_expr::logical_plan::builder::LogicalTableSource;
 use datafusion_expr::{
     AggregateUDF, Expr, JoinType, LogicalPlan, ScalarUDF, TableSource, WindowUDF,
 };
@@ -40,13 +41,24 @@ use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use crate::{MockContextProvider, MockSessionState};
 
 /// The mock provider, with `unnest` the set-returning function over arrays
-/// the planner expands as lists itself.
+/// the planner expands as lists itself, and `composite_rows`, whose `points`
+/// is an array of a composite type with the fields `x` and `y`.
 struct UnnestProvider {
     inner: MockContextProvider,
 }
 
 impl ContextProvider for UnnestProvider {
     fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> {
+        if name.table() == "composite_rows" {
+            let point = DataType::Struct(Fields::from(vec![
+                Field::new("x", DataType::Int64, true),
+                Field::new("y", DataType::Utf8, true),
+            ]));
+            let points =
+                DataType::List(Arc::new(Field::new_list_field(point, true)));
+            let schema = Schema::new(vec![Field::new("points", points, false)]);
+            return Ok(Arc::new(LogicalTableSource::new(Arc::new(schema))));
+        }
         self.inner.get_table_source(name)
     }
 
@@ -285,6 +297,26 @@ fn output_columns_follow_postgresql_naming() {
     ] {
         let plan = plan(&sql);
         assert_eq!(column_names(&plan), names, "{sql}");
+    }
+}
+
+/// `unnest` of an array of a composite type returns the composite's fields
+/// as its columns, as PostgreSQL's does.
+#[test]
+fn unnest_of_a_composite_array_returns_its_fields() {
+    for (sql, names) in [
+        (
+            "SELECT u.* FROM composite_rows, unnest(composite_rows.points) AS u",
+            vec!["x", "y"],
+        ),
+        (
+            "SELECT u.* FROM composite_rows, unnest(composite_rows.points) AS u(a, b)",
+            vec!["a", "b"],
+        ),
+    ] {
+        let plan = plan(sql);
+        assert_eq!(column_names(&plan), names, "{sql}");
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Int64, "{sql}");
     }
 }
 

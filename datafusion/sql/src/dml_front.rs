@@ -426,6 +426,7 @@ pub(crate) fn dupkey_hint_indexes(
 /// Oracle's refusal of `IGNORE_ROW_ON_DUPKEY_INDEX` naming the target of a
 /// statement other than a single-table INSERT (an UPDATE, a MERGE, a
 /// multitable INSERT); a hint naming another relation is ignored there too.
+/// The refusal is a usage error (42601), as the hint's other refusals are.
 pub(crate) fn refuse_dupkey_hint(
     provider: &dyn ContextProvider,
     hints: &[OptimizerHint],
@@ -433,7 +434,7 @@ pub(crate) fn refuse_dupkey_hint(
 ) -> Result<()> {
     match dupkey_hint_indexes(provider, hints, names_target) {
         Some(_) => Err(sqlstate_datafusion_err(
-            "0A000",
+            "42601",
             "ORA-38917: IGNORE_ROW_ON_DUPKEY_INDEX hint disallowed for this operation",
         )),
         None => Ok(()),

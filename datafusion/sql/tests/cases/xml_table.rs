@@ -269,13 +269,28 @@ fn the_clause_reaches_the_embedding_typed() {
     );
     let table = provider.planned.borrow().clone().expect("a descriptor");
     assert_eq!(table.namespaces.len(), 1);
-    assert_eq!(table.namespaces[0].name, "e");
+    assert_eq!(table.namespaces[0].name.as_deref(), Some("e"));
     assert!(matches!(table.passing[0].value, Expr::OuterReferenceColumn(..)));
     assert!(table.passing[0].name.is_none());
+    assert!(!table.returning_sequence_by_ref);
     assert!(matches!(
         table.columns[0].kind,
         XmlTableColumnKind::Value { not_null: true, .. }
     ));
+    // A DEFAULT namespace reaches the embedding without a prefix, which
+    // decides whether its dialect takes one.
+    plan(
+        &provider,
+        "SELECT * FROM XMLTABLE(XMLNAMESPACES(DEFAULT 'u', 'w' AS w), '/r' \
+         PASSING '<r/>' COLUMNS v text) AS x",
+    );
+    let table = provider.planned.borrow().clone().expect("a descriptor");
+    let prefixes = table
+        .namespaces
+        .iter()
+        .map(|namespace| namespace.name.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(prefixes, [None, Some("w")]);
 }
 
 #[test]

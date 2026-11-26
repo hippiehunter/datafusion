@@ -221,9 +221,17 @@ impl SqlToRel<'_> {
             if reads_subquery(&planned)? {
                 return Err(refusal(OUTER_JOINED_TO_SUBQUERY));
             }
-            // The items the conjunct reads through columns it does not mark.
+            // The items the conjunct reads through columns it does not mark:
+            // the column references it writes, each counted once, beyond
+            // its marks.
             let mut reads = vec![0_usize; items.len()];
-            count_item_reads(&items, &planned, &mut reads)?;
+            self.count_written_item_reads(
+                &items,
+                conjunct,
+                rows,
+                planner_context,
+                &mut reads,
+            )?;
             let mut marked_reads = vec![0_usize; items.len()];
             for mark in &marks {
                 count_item_reads(&items, mark, &mut marked_reads)?;
@@ -250,6 +258,29 @@ impl SqlToRel<'_> {
         }
 
         Ok((join_in_from_order(items, marked)?, filters))
+    }
+
+    /// Add to `reads` how many column references the WHERE conjunct
+    /// `conjunct` writes, in its own query level, to each FROM item of
+    /// `items`, whose rows are `rows`. A written reference counts once
+    /// however often the planned conjunct repeats it: `b.w(+) BETWEEN 5 AND
+    /// 15` is planned as `b.w >= 5 AND b.w <= 15` but reads `b` once.
+    fn count_written_item_reads(
+        &self,
+        items: &[LogicalPlan],
+        conjunct: &SQLExpr,
+        rows: &LogicalPlan,
+        planner_context: &mut PlannerContext,
+        reads: &mut [usize],
+    ) -> Result<()> {
+        let mut written = WrittenReferences::default();
+        let _ = conjunct.walk(&mut written);
+        for reference in &written.references {
+            let planned =
+                self.sql_to_expr_ref(reference, rows.schema(), planner_context)?;
+            count_item_reads(items, &planned, reads)?;
+        }
+        Ok(())
     }
 
     /// Each FROM item planned in order, in the scope of the items before it
@@ -444,6 +475,56 @@ fn writes_or(expr: &SQLExpr) -> bool {
 /// subqueries it contains, is `found`.
 fn level_has(expr: &SQLExpr, found: impl FnMut(&SQLExpr) -> bool) -> bool {
     expr.walk(&mut QueryLevel { depth: 0, found }).is_break()
+}
+
+/// The column references an expression writes in its own query level: each
+/// name, and each field or element access as one reference (the names in
+/// its access chain are fields, not columns). `depth` counts the subqueries
+/// the walk is inside and `accesses` the accesses.
+#[derive(Default)]
+struct WrittenReferences {
+    depth: usize,
+    accesses: usize,
+    references: Vec<SQLExpr>,
+}
+
+impl Visitor for WrittenReferences {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+        if self.depth == 0
+            && self.accesses == 0
+            && matches!(
+                expr,
+                SQLExpr::Identifier(_)
+                    | SQLExpr::CompoundIdentifier(_)
+                    | SQLExpr::CompoundFieldAccess { .. }
+            )
+        {
+            self.references.push(expr.clone());
+        }
+        if matches!(expr, SQLExpr::CompoundFieldAccess { .. }) {
+            self.accesses += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+        if matches!(expr, SQLExpr::CompoundFieldAccess { .. }) {
+            self.accesses -= 1;
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Visits the expressions of one query level: `depth` counts the

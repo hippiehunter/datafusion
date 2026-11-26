@@ -36,6 +36,7 @@
 //! rule's ORDER BY is not allowed (ORA-00984).
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -729,6 +730,27 @@ fn subscript_coordinates(access_chain: &[AccessExpr]) -> Option<Vec<&SQLExpr>> {
     }
 }
 
+/// The name a cell reference subscripts and the coordinates of its subscript.
+/// The parser gives a qualified reference `rt.r[1]` as the root `rt` and the
+/// access chain `.r[1]`: it subscripts the name `rt.r`, as written.
+fn subscripted_name<'a>(
+    root: &'a SQLExpr,
+    access_chain: &'a [AccessExpr],
+) -> Option<(Cow<'a, SQLExpr>, Vec<&'a SQLExpr>)> {
+    match (root, access_chain) {
+        (
+            SQLExpr::Identifier(qualifier),
+            [AccessExpr::Dot(SQLExpr::Identifier(name)), subscript],
+        ) => {
+            let coordinates = subscript_coordinates(std::slice::from_ref(subscript))?;
+            let name =
+                SQLExpr::CompoundIdentifier(vec![qualifier.clone(), name.clone()]);
+            Some((Cow::Owned(name), coordinates))
+        }
+        _ => Some((Cow::Borrowed(root), subscript_coordinates(access_chain)?)),
+    }
+}
+
 /// The Oracle reserved word `ANY` as a dimension selector, which the parser
 /// gives as an unquoted identifier: Oracle never reads an unquoted `ANY` as
 /// a column.
@@ -1254,10 +1276,11 @@ impl SqlToRel<'_> {
                 else {
                     return Err(invalid_left_side(&expr.to_string()));
                 };
-                let Some(coordinates) = subscript_coordinates(access_chain) else {
+                let Some((root, coordinates)) = subscripted_name(root, access_chain)
+                else {
                     return Err(invalid_left_side(&expr.to_string()));
                 };
-                let measure = self.left_measure(root, columns)?;
+                let measure = self.left_measure(&root, columns)?;
                 if coordinates.len() != dimension_count {
                     return Err(not_enough_values());
                 }
@@ -1627,10 +1650,11 @@ impl SqlToRel<'_> {
             SQLExpr::CompoundFieldAccess {
                 root, access_chain, ..
             } => {
-                let Some(coordinates) = subscript_coordinates(access_chain) else {
+                let Some((root, coordinates)) = subscripted_name(root, access_chain)
+                else {
                     return Ok(None);
                 };
-                match root.as_ref() {
+                match &*root {
                     aggregate @ SQLExpr::Function(_) => self
                         .model_cells_aggregate(aggregate, &coordinates, &scope, planner_context)
                         .map(Some),
@@ -2132,6 +2156,33 @@ mod tests {
         assert!(refused.contains("ORA-32607"), "{refused}");
         let bind = SQLExpr::Value(Value::Placeholder(":n".to_string()).with_empty_span());
         assert!(iterate_count(&bind).unwrap_err().to_string().contains("ORA-32607"));
+    }
+
+    /// A qualified cell reference `rt.r[1, 2]`, which the parser gives as the
+    /// root `rt` and the access chain `.r[1, 2]`, subscripts the name `rt.r`;
+    /// an unqualified one `r[1, 2]` subscripts `r`.
+    #[test]
+    fn a_qualified_cell_reference_subscripts_its_qualified_name() {
+        let subscript = AccessExpr::Subscript(Subscript::IndexList {
+            indexes: vec![number("1"), number("2")],
+        });
+        let root = SQLExpr::Identifier(Ident::new("rt"));
+        let chain = [
+            AccessExpr::Dot(SQLExpr::Identifier(Ident::new("r"))),
+            subscript.clone(),
+        ];
+        let (name, coordinates) = subscripted_name(&root, &chain).expect("a cell");
+        assert_eq!(
+            *name,
+            SQLExpr::CompoundIdentifier(vec![Ident::new("rt"), Ident::new("r")])
+        );
+        assert_eq!(coordinates, [&number("1"), &number("2")]);
+
+        let root = SQLExpr::Identifier(Ident::new("r"));
+        let chain = [subscript];
+        let (name, coordinates) = subscripted_name(&root, &chain).expect("a cell");
+        assert_eq!(*name, root);
+        assert_eq!(coordinates.len(), 2);
     }
 
     #[test]

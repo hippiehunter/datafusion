@@ -721,6 +721,22 @@ fn merge_insert_applies_the_overriding_clause_to_identity_columns() {
     assert_contains!(format!("{}", serial[0]), "order_id");
 }
 
+/// A MERGE INSERT row holds each generated column's value, stored or
+/// virtual: its generation expression over the row's other values, as an
+/// UPDATE computes it.
+#[test]
+fn merge_insert_computes_the_generated_columns() {
+    for table in ["generated_rows", "virtual_rows"] {
+        let sql = format!(
+            "MERGE INTO {table} t USING orders o ON t.a = o.qty \
+             WHEN NOT MATCHED THEN INSERT (a, b) VALUES (o.qty, 7)"
+        );
+        let row = merge_insert_row(&logical_plan(&sql).unwrap());
+        assert_eq!(row.len(), 3, "{sql}");
+        assert_contains!(format!("{}", row[2]), "o.qty + Int32(1)");
+    }
+}
+
 fn merge_insert_row(plan: &LogicalPlan) -> Vec<datafusion_expr::Expr> {
     let LogicalPlan::Merge(merge) = plan else {
         panic!("expected MERGE plan");

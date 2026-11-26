@@ -27,19 +27,27 @@
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{DataFusionError, DataFusionSqlStateError, Result, ScalarValue};
-use datafusion_expr::{Aggregate, BinaryExpr, Expr, LogicalPlan, Operator};
+use datafusion_common::{
+    DataFusionError, DataFusionSqlStateError, Result, ScalarValue, TableReference,
+    sqlstate_datafusion_err,
+};
+use datafusion_expr::{
+    Aggregate, AggregateUDF, BinaryExpr, Expr, LogicalPlan, Operator, ScalarUDF,
+    TableSource, WindowUDF,
+};
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_functions_aggregate::min_max::max_udaf;
 use datafusion_functions_aggregate::sum::sum_udaf;
 use datafusion_sql::parser::DFParser;
-use datafusion_sql::planner::SqlToRel;
+use datafusion_sql::planner::{ContextProvider, ExprPlanner, SqlToRel, TypePlanner};
+use sqlparser::ast::SetOperator;
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::{MockContextProvider, MockSessionState, make_udf};
 
-fn plan(sql: &str) -> Result<LogicalPlan> {
+fn mock() -> MockContextProvider {
     let state = MockSessionState::default()
         .with_scalar_function(Arc::new(make_udf(
             "upper",
@@ -49,10 +57,91 @@ fn plan(sql: &str) -> Result<LogicalPlan> {
         .with_aggregate_function(sum_udaf())
         .with_aggregate_function(count_udaf())
         .with_aggregate_function(max_udaf());
-    let context = MockContextProvider { state };
+    MockContextProvider { state }
+}
+
+fn plan_in<S: ContextProvider>(sql: &str, context: &S) -> Result<LogicalPlan> {
     let mut statements = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {})?;
     let statement = statements.pop_front().expect("one statement");
-    SqlToRel::new(&context).statement_to_plan(statement)
+    SqlToRel::new(context).statement_to_plan(statement)
+}
+
+fn plan(sql: &str) -> Result<LogicalPlan> {
+    plan_in(sql, &mock())
+}
+
+/// The mock provider, typing the columns of a set operation's inputs by the
+/// one rule the tests read: inputs whose column types differ are refused
+/// with Oracle's ORA-01790.
+struct SetOperationTyping(MockContextProvider);
+
+impl ContextProvider for SetOperationTyping {
+    fn plan_set_operation_inputs(
+        &self,
+        _op: SetOperator,
+        left: LogicalPlan,
+        right: LogicalPlan,
+    ) -> Result<(LogicalPlan, LogicalPlan)> {
+        let types = |plan: &LogicalPlan| {
+            plan.schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone())
+                .collect::<Vec<_>>()
+        };
+        if types(&left) != types(&right) {
+            return Err(sqlstate_datafusion_err(
+                "42804",
+                "ORA-01790: expression must have same datatype as corresponding \
+                 expression",
+            ));
+        }
+        Ok((left, right))
+    }
+
+    fn get_table_source(&self, name: TableReference) -> Result<Arc<dyn TableSource>> {
+        self.0.get_table_source(name)
+    }
+
+    fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
+        self.0.get_function_meta(name)
+    }
+
+    fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
+        self.0.get_aggregate_meta(name)
+    }
+
+    fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>> {
+        self.0.get_window_meta(name)
+    }
+
+    fn get_variable_type(&self, variable_names: &[String]) -> Option<DataType> {
+        self.0.get_variable_type(variable_names)
+    }
+
+    fn options(&self) -> &ConfigOptions {
+        self.0.options()
+    }
+
+    fn udf_names(&self) -> Vec<String> {
+        self.0.udf_names()
+    }
+
+    fn udaf_names(&self) -> Vec<String> {
+        self.0.udaf_names()
+    }
+
+    fn udwf_names(&self) -> Vec<String> {
+        self.0.udwf_names()
+    }
+
+    fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
+        self.0.get_expr_planners()
+    }
+
+    fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
+        self.0.get_type_planner()
+    }
 }
 
 fn planned(sql: &str) -> LogicalPlan {
@@ -218,6 +307,48 @@ fn pivot_matches_null_values_only_without_grouping_columns() {
     assert_eq!(match_operators(&grouped), [Operator::Eq, Operator::Eq]);
 }
 
+/// Each IN value is converted to the type of its FOR column before the two
+/// are compared, as Oracle converts it.
+#[test]
+fn pivot_values_take_the_type_of_their_for_column() {
+    for (sql, for_type) in [
+        (
+            "SELECT * FROM (SELECT id, age, salary FROM person) \
+             PIVOT (SUM(salary) FOR age IN ('1' AS a, 2 AS b))",
+            DataType::Int32,
+        ),
+        (
+            "SELECT * FROM (SELECT id, state, salary FROM person) \
+             PIVOT (SUM(salary) FOR state IN (1 AS a, 'CA' AS b))",
+            DataType::Utf8,
+        ),
+    ] {
+        let plan = planned(sql);
+        let aggregate = pivot_aggregate(&plan);
+        let LogicalPlan::Projection(row) = aggregate.input.as_ref() else {
+            panic!("{sql}: expected the per-row projection under the aggregate");
+        };
+        let values = row
+            .expr
+            .iter()
+            .filter_map(|expr| match expr {
+                Expr::Alias(alias) => match alias.expr.as_ref() {
+                    Expr::BinaryExpr(BinaryExpr { right, .. }) => Some(right.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values.len(), 2, "{sql}");
+        for value in values {
+            assert!(
+                matches!(value, Expr::Cast(cast) if cast.field.data_type() == &for_type),
+                "{sql}: {value}"
+            );
+        }
+    }
+}
+
 #[test]
 fn pivot_names_unaliased_values_as_written() {
     let plan = planned(
@@ -333,6 +464,22 @@ fn unpivot_repeats_each_input_row_through_one_unnest() {
          UNPIVOT INCLUDE NULLS (v FOR k IN (age AS 'a', age2 AS 'b'))",
     );
     assert!(nodes(&included, |node| matches!(node, LogicalPlan::Filter(_))).is_empty());
+}
+
+/// Each UNPIVOT measure is typed as the dialect types a column of a set
+/// operation's inputs, one input per IN entry: a measure whose columns the
+/// set operation refuses (Oracle's ORA-01790) is refused.
+#[test]
+fn unpivot_measures_are_typed_as_set_operation_columns() {
+    let context = SetOperationTyping(mock());
+    let sql = "SELECT * FROM (SELECT id, age, salary FROM person) \
+               UNPIVOT (v FOR k IN (age, salary))";
+    let error = plan_in(sql, &context).expect_err(sql);
+    assert!(error.to_string().contains("ORA-01790"), "{sql}: {error}");
+    let sql = "SELECT * FROM (SELECT id, age, age AS age2 FROM person) \
+               UNPIVOT (v FOR k IN (age AS 'a', age2 AS 'b'))";
+    let plan = plan_in(sql, &context).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(output_names(&plan), ["id", "k", "v"]);
 }
 
 #[test]
