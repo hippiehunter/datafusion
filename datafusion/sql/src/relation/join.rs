@@ -216,11 +216,12 @@ impl SqlToRel<'_> {
     /// it is the join's column list: one merged column per join name first —
     /// the left input's value for an inner or left join, the right input's for
     /// a right join, whichever is not null for a full join, in the two inputs'
-    /// common type — then each input's remaining columns. After those come the
-    /// inputs' own copies of the join columns and, for `USING (...) AS alias`,
-    /// the merged columns again under that alias: reachable by their
-    /// qualifier, but neither what an unqualified name means nor part of `*`
-    /// (see `LogicalPlan::using_columns`). A copy that is itself unqualified —
+    /// common type — then each input's columns in its own order, the inputs'
+    /// copies of the join columns among them, and, for `USING (...) AS alias`,
+    /// the merged columns again under that alias. The copies and the aliased
+    /// columns are reachable by their qualifier (so `t.*` is `t`'s columns in
+    /// `t`'s order), but are neither what an unqualified name means nor part of
+    /// `*` (see `LogicalPlan::using_columns`). A copy that is itself unqualified —
     /// the merged column of an unaliased join below — has no qualifier to be
     /// reached by, so the new merged column replaces it outright.
     fn plan_using_join(
@@ -317,17 +318,18 @@ impl SqlToRel<'_> {
             .build()?;
         let key_columns: HashSet<&Column> = left_keys.iter().chain(&right_keys).collect();
         let mut exprs = merged_exprs;
+        // Each input's columns in its own order, its copies of the join
+        // columns where they stand, so `t.*` reads `t`'s columns in `t`'s
+        // order. An unqualified copy is the merged column of an unaliased join
+        // below, which the new merged column replaces.
         for (qualifier, field) in join.schema().iter() {
             let column = Column::from((qualifier, field));
-            if key_columns.contains(&column) || hidden_below.contains(&column) {
+            if hidden_below.contains(&column)
+                || (column.relation.is_none() && key_columns.contains(&column))
+            {
                 continue;
             }
             exprs.push(Expr::Column(column));
-        }
-        for column in left_keys.iter().chain(&right_keys) {
-            if column.relation.is_some() && join.schema().has_column(column) {
-                exprs.push(Expr::Column(column.clone()));
-            }
         }
         for (qualifier, field) in join.schema().iter() {
             let column = Column::from((qualifier, field));

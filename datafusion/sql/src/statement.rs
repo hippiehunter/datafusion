@@ -5608,19 +5608,31 @@ impl SqlToRel<'_> {
         // values relation itself.
         let pads_narrow_rows = !self.context_provider.insert_targets_every_column();
         // A `NEW.*` or `OLD.*` item of a rule action's VALUES row fills one
-        // position per column of the rule's rows.
+        // position per column of the rule's rows; in a PL unit, one per field
+        // of the record of that name (a trigger's `NEW`). A reference neither
+        // answers is refused when the item itself is planned.
         let wildcard_width = |name: &ObjectName| -> Option<usize> {
-            let rows = rule.scope?.rows.plan().schema();
             let Ok(relation) = self.object_name_to_table_reference(name.clone()) else {
                 return None;
             };
-            let width = rows
-                .iter()
-                .filter(|(qualifier, _)| {
-                    qualifier.is_some_and(|qualifier| qualifier.resolved_eq(&relation))
-                })
-                .count();
-            (width > 0).then_some(width)
+            if let Some(scope) = rule.scope {
+                let width = scope
+                    .rows
+                    .plan()
+                    .schema()
+                    .iter()
+                    .filter(|(qualifier, _)| {
+                        qualifier.is_some_and(|qualifier| qualifier.resolved_eq(&relation))
+                    })
+                    .count();
+                if width > 0 {
+                    return Some(width);
+                }
+            }
+            match self.pl_record_columns(&relation) {
+                Ok(Some(columns)) => Some(columns.len()),
+                Ok(None) | Err(_) => None,
+            }
         };
         let written_values = written_query.and_then(|query| match query.body.as_ref() {
             SetExpr::Values(values) => Some(values),

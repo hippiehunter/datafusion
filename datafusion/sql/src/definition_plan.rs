@@ -1173,19 +1173,41 @@ impl SqlToRel<'_> {
             Some(query) => match values_rows(query) {
                 Some(values) => {
                     let empty = DFSchema::empty();
+                    // `old.*` and `new.*` are the row's columns, one value
+                    // each, as PostgreSQL expands a wildcard in VALUES.
                     let written = values
                         .iter()
                         .map(|row| {
-                            row.iter()
-                                .map(|value| {
-                                    self.written_value(
+                            let mut written = Vec::with_capacity(row.len());
+                            for value in row {
+                                let SQLExpr::QualifiedWildcard(name, _) = value else {
+                                    written.push(self.written_value(
                                         value,
                                         &empty,
                                         rows.as_ref(),
                                         &mut planner_context,
-                                    )
-                                })
-                                .collect::<Result<Vec<_>>>()
+                                    )?);
+                                    continue;
+                                };
+                                let relation =
+                                    self.object_name_to_table_reference(name.clone())?;
+                                let Some(columns) = self.relation_columns(
+                                    &relation,
+                                    &empty,
+                                    &planner_context,
+                                )?
+                                else {
+                                    return Err(Self::missing_wildcard_entry_error(
+                                        &relation,
+                                        Self::reference_start_span(name),
+                                    ));
+                                };
+                                for column in columns {
+                                    let column = read_rule_rows(rows.as_ref(), column)?;
+                                    written.push(WrittenValue::Expr(column));
+                                }
+                            }
+                            Ok(written)
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let width = written.first().map_or(0, Vec::len);

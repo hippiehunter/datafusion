@@ -456,7 +456,9 @@ impl SqlToRel<'_> {
     /// the operand by the comparison's own rules (`varchar_column > ANY (1, 2)`
     /// compares as `varchar_column > 1` does), whatever the list's other
     /// elements are. The list is a list however many elements it has
-    /// (`3 = ANY (1 + 2)`); an element is a value, a scalar subquery, a bind
+    /// (`3 = ANY (1 + 2)`), except that one array element beside an operand
+    /// that is not an array is the array the comparison quantifies over
+    /// (`v = ANY (ARRAY[1, 0])`); an element is a value, a scalar subquery, a bind
     /// or, for a row operand, a row. A row operand takes only `=` and `<>`
     /// (ORA-01796). An untyped bind as the operand takes the type of the
     /// first typed element.
@@ -497,6 +499,27 @@ impl SqlToRel<'_> {
             .collect::<Result<Vec<_>>>()?;
         if elements.is_empty() {
             return plan_err!("a quantified comparison list has no element");
+        }
+        // An array as the list's one element, beside an operand that is not
+        // an array, is quantified over by its elements, as `op ANY (array)`
+        // is: Oracle has no array values for a list to compare with whole.
+        let quantifies_an_array = match elements.as_slice() {
+            [element] => {
+                is_list_typed(element, schema)? && !is_list_typed(&operand, schema)?
+            }
+            _ => false,
+        };
+        if quantifies_an_array {
+            let array = elements.into_iter().next().ok_or_else(|| {
+                internal_datafusion_err!("a one-element quantified list lost its element")
+            })?;
+            return self.plan_scalar_quantified(
+                compare_op,
+                operand,
+                QuantifiedSource::Array(Box::new(array)),
+                matches!(quantifier, ListQuantifier::All),
+                schema,
+            );
         }
         let typed_operand = match &operand {
             Expr::Placeholder(Placeholder {
@@ -2908,6 +2931,14 @@ fn subscript_field_access(subscript: SubscriptStep) -> GetFieldAccess {
             stride: Box::new(lit(1i64)),
         },
     }
+}
+
+/// Whether `expr` is an array value in `schema`.
+fn is_list_typed(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    Ok(matches!(
+        expr.get_type(schema)?,
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
+    ))
 }
 
 #[cfg(test)]
