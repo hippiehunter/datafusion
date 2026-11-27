@@ -213,16 +213,19 @@ impl ContextProvider for MockContextProvider {
                 on_null_defaults: Vec::new(),
             }));
         }
-        if table_name == Some("virtual_rows") {
-            // `v` is virtual as `a + 1`, computed on write for a constraint
-            // that reads it; it reads `a` and not `b`.
+        if let Some(table_name @ ("virtual_rows" | "unused_virtual_rows")) = table_name {
+            // `v` is virtual as `a + 1`. Only `virtual_rows` has a write
+            // constraint requiring that value.
+            let value = if table_name == "virtual_rows" {
+                col("a") + Expr::Literal(ScalarValue::Int32(Some(1)), None)
+            } else {
+                Expr::Literal(ScalarValue::Int32(None), None)
+            };
             return Ok(Some(DmlGeneratedColumns {
                 columns: vec!["v".to_string()],
                 generated_expressions: vec![(
                     "v".to_string(),
-                    BoundSqlExpression::new(
-                        col("a") + Expr::Literal(ScalarValue::Int32(Some(1)), None),
-                    ),
+                    BoundSqlExpression::new(value),
                 )],
                 virtual_columns: vec!["v".to_string()],
                 positional_columns: vec![
@@ -230,7 +233,7 @@ impl ContextProvider for MockContextProvider {
                     "b".to_string(),
                     "v".to_string(),
                 ],
-                table_name: "virtual_rows".to_string(),
+                table_name: table_name.to_string(),
                 identity_always: Vec::new(),
                 identity: Vec::new(),
                 explicit_default_overrides: Vec::new(),
@@ -444,7 +447,7 @@ impl ContextProvider for MockContextProvider {
                 Field::new("b", DataType::Int32, true),
                 Field::new("s", DataType::Int32, true),
             ])),
-            "virtual_rows" => Ok(Schema::new(vec![
+            "virtual_rows" | "unused_virtual_rows" => Ok(Schema::new(vec![
                 Field::new("a", DataType::Int32, true),
                 Field::new("b", DataType::Int32, true),
                 Field::new("v", DataType::Int32, true),

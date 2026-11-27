@@ -1541,6 +1541,13 @@ fn plan_update_computes_every_virtual_column() {
         other => panic!("Expected a DML plan, got {other:?}"),
     };
     assert_contains!(&projection, "virtual_rows.a + Int32(1) AS v");
+    let LogicalPlan::Dml(dml) = logical_plan("update unused_virtual_rows set a = 7").unwrap() else {
+        panic!("Expected a DML plan");
+    };
+    let LogicalPlan::Projection(slots) = dml.input.as_ref() else {
+        panic!("Expected the updated row projection");
+    };
+    assert_eq!(slots.expr[2], lit(datafusion_common::ScalarValue::Int32(None)).alias("v"));
 
     let LogicalPlan::Dml(dml) = logical_plan(
         "insert into virtual_rows (a, b) values (1, 2) \

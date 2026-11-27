@@ -2602,17 +2602,13 @@ pub struct DmlGeneratedColumns {
     /// Every generated column name; writing one with a non-DEFAULT value is
     /// refused.
     pub columns: Vec<String>,
-    /// For every generated column whose value the host keeps in the row,
-    /// the parser-free expression bound at CREATE/ALTER or catalog
-    /// restoration. A write that changes the column's inputs recomputes it
-    /// through this expression.
+    /// Each generated column's write expression over the new row. For a
+    /// virtual column whose value the write does not need this is a typed
+    /// NULL, not a read of the old row.
     pub generated_expressions: Vec<(String, BoundSqlExpression)>,
-    /// The virtual columns among `generated_expressions`: those the host
-    /// computes on write, for a constraint that reads them. Every read
-    /// computes a virtual column from its expression, so what the row holds
-    /// for one is no value a later write may keep: an UPDATE computes each of
-    /// these whatever it assigns, as PostgreSQL checks a constraint over a
-    /// virtual column on every write.
+    /// Every virtual column, including those whose write expression is NULL.
+    /// Unlike a stored value, a virtual slot cannot be kept by reading it
+    /// from the old row: every UPDATE uses the supplied write expression.
     pub virtual_columns: Vec<String>,
     /// The relation's full positional column list, for rejecting a
     /// positional VALUES row that reaches a generated column.
