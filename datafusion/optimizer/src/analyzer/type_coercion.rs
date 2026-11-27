@@ -866,7 +866,9 @@ fn coerce_frame_bound(
 /// of the engine evaluating the frame. No Arrow type here holds that offset
 /// exactly: a declared-scale decimal key would round a finer offset to its
 /// own scale, and Arrow's interval parser reads only some of the interval
-/// spellings the literal may use.
+/// spellings the literal may use. A struct carrier (an engine's nominal
+/// type, such as an OraDB DATE) leaves its offsets to the engine evaluating
+/// the frame.
 fn extract_window_frame_target_type(col_type: &DataType) -> Result<Option<DataType>> {
     if col_type.is_integer()
         || col_type.is_floating()
@@ -889,6 +891,7 @@ fn extract_window_frame_target_type(col_type: &DataType) -> Result<Option<DataTy
                 | DataType::Time32(_)
                 | DataType::Time64(_)
                 | DataType::Interval(_)
+                | DataType::Struct(_)
         )
     {
         Ok(None)
@@ -944,7 +947,9 @@ fn frame_offset_type_name(data_type: &DataType) -> String {
 /// any number is cast to `float8`; over a datetime or interval key an
 /// interval is cast to the canonical interval type and a number is kept
 /// (Oracle measures a date by a number of days; PostgreSQL's engine refuses
-/// it). An offset of unknown type is cast to the offset type.
+/// it). An offset of unknown type is cast to the offset type. Over a struct
+/// carrier key (an engine's nominal type, such as an OraDB DATE) the offset
+/// stays as written, for the engine evaluating the frame to measure.
 fn coerce_computed_offset(
     units: WindowFrameUnits,
     key_type: Option<&DataType>,
@@ -957,6 +962,13 @@ fn coerce_computed_offset(
         bound => return Ok(bound),
     };
     let Some(target) = units.computed_offset_type(key_type) else {
+        if let Some(DataType::Struct(_)) = key_type {
+            return Ok(if preceding {
+                WindowFrameBound::PrecedingExpr(Box::new(offset))
+            } else {
+                WindowFrameBound::FollowingExpr(Box::new(offset))
+            });
+        }
         return not_impl_err!(
             "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
             key_type.map_or_else(|| "<unknown>".to_string(), ToString::to_string)
@@ -1970,6 +1982,43 @@ mod test {
         assert!(
             coerce_window_frame(range(typed("$1", Utf8)), &schema, &order_d)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    /// A RANGE frame over a struct carrier key (an engine's nominal type,
+    /// such as an OraDB DATE) keeps its offsets as written, a literal and a
+    /// column alike, for the engine evaluating the frame to measure.
+    #[test]
+    fn range_offsets_over_a_struct_key_stay_as_written() -> Result<()> {
+        let carrier =
+            DataType::Struct(vec![Field::new("days", DataType::Int64, true)].into());
+        let schema = DFSchema::from_unqualified_fields(
+            vec![
+                Field::new("k", carrier, true),
+                Field::new("n", DataType::Decimal128(10, 1), true),
+            ]
+            .into(),
+            Default::default(),
+        )?;
+        let order_by = [expr::Sort::new(col("k"), true, false)];
+        let literal = WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::Preceding(ScalarValue::from("1.5")),
+            WindowFrameBound::Following(ScalarValue::Int64(Some(2))),
+        );
+        assert_eq!(
+            coerce_window_frame(literal.clone(), &schema, &order_by)?,
+            literal
+        );
+        let column = WindowFrame::new_bounds(
+            WindowFrameUnits::Range,
+            WindowFrameBound::PrecedingExpr(Box::new(col("n"))),
+            WindowFrameBound::FollowingExpr(Box::new(col("n"))),
+        );
+        assert_eq!(
+            coerce_window_frame(column.clone(), &schema, &order_by)?,
+            column
         );
         Ok(())
     }

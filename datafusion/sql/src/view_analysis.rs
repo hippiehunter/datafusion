@@ -74,6 +74,11 @@ pub struct QueryClauses {
     pub having: bool,
     /// The query is a UNION, INTERSECT or EXCEPT.
     pub set_operation: bool,
+    /// The query's select numbers its own rows: it writes the dialect's
+    /// row-number pseudocolumn in its own clauses. `QueryClauses::of` reads
+    /// syntax alone and leaves it false; `SqlToRel::query_clauses` decides
+    /// it.
+    pub row_number: bool,
 }
 
 impl QueryClauses {
@@ -400,11 +405,10 @@ fn not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
 /// level's projection maps the view's columns onto the table's, and each
 /// level's WHERE restricts the rows a write reaches. The view's own ORDER BY
 /// is no reason. A set operation, DISTINCT, GROUP BY, HAVING, an aggregate, an
-/// analytic function (ROWNUM in the select list binds as one), a FETCH clause
-/// and a ROWNUM bound in the WHERE (which binds as the query's row limit)
+/// analytic function, a FETCH clause and ROWNUM in the view's own block
 /// make the view carry no write. An OFFSET clause, or a derived table that
-/// orders, skips or bounds rows, leaves the view's columns no columns of the
-/// table. A
+/// orders, skips, bounds or numbers (ROWNUM) its rows, leaves the view's
+/// columns no columns of the table. A
 /// column computed from the table's columns is read but not written, and the
 /// view carries writes through its other columns.
 ///
@@ -473,6 +477,17 @@ fn oracle_view_updatability(
                 return Ok(CreateViewUpdatability::NotUpdatable(
                     CreateViewNotUpdatable::UnmergeableRowSource,
                 ));
+            }
+            // The first counter reached numbers the view's own block when its
+            // select writes ROWNUM (ORA-01732); otherwise it numbers a derived
+            // table's or WITH query's rows, which Oracle does not merge
+            // (ORA-01733/01752).
+            other if RowCounter::of(other).is_some() => {
+                return Ok(CreateViewUpdatability::NotUpdatable(if clauses.row_number {
+                    CreateViewNotUpdatable::RowLimit
+                } else {
+                    CreateViewNotUpdatable::UnmergeableRowSource
+                }));
             }
             LogicalPlan::TableScan(scan) => break scan,
             other => {
@@ -550,9 +565,6 @@ fn oracle_not_updatable_because(plan: &LogicalPlan) -> CreateViewNotUpdatable {
         LogicalPlan::Distinct(_) => CreateViewNotUpdatable::Distinct,
         LogicalPlan::Union(_) => CreateViewNotUpdatable::SetOperation,
         LogicalPlan::Join(_) => CreateViewNotUpdatable::Join,
-        // ROWNUM anywhere in the view's query (its WHERE clause or its
-        // select list) makes it carry no write.
-        _ if RowCounter::of(plan).is_some() => CreateViewNotUpdatable::RowLimit,
         _ => CreateViewNotUpdatable::NotARelation,
     }
 }

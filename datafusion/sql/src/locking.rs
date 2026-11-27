@@ -24,15 +24,20 @@
 //! clause locks no row of a common table expression: one without `OF` passes
 //! over CTE references, at its own level and in the derived tables it locks,
 //! and one whose `OF` names a CTE is refused, as PostgreSQL's
-//! `transformLockingClause` treats `RTE_CTE`. A client whose `OF` list
-//! names columns (Trifox's xfODBC client writes `FOR UPDATE OF column`)
-//! locks every relation of the level with a name that names no FROM item
-//! of it, as the clause without `OF` does.
+//! `transformLockingClause` treats `RTE_CTE`. How an `OF` name resolves is
+//! the host's ([`LockOfNames`]): a FROM item's reference name, as in
+//! PostgreSQL; Trifox's xfODBC column form, which locks every relation of
+//! the level for a name that names no FROM item of it; or Oracle's column,
+//! which locks the FROM item that owns it.
 
 use std::sync::Arc;
 
+use datafusion_common::error::column_not_found;
 use datafusion_common::plan_err;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, SchemaError, TableReference, schema_datafusion_err,
+};
 use datafusion_common::{Result, sqlstate_datafusion_err};
 use datafusion_expr::{
     LogicalPlan, SubqueryAlias, TableScanRowLock, TableScanRowLockMode,
@@ -45,7 +50,7 @@ use sqlparser::ast::{
 };
 
 use crate::dml_carry::add_locking_junk_columns;
-use crate::planner::{IdentNormalizer, PlannerContext, SqlToRel};
+use crate::planner::{IdentNormalizer, LockOfNames, PlannerContext, SqlToRel};
 
 const SYNTAX_ERROR: &str = "42601";
 const UNDEFINED_TABLE: &str = "42P01";
@@ -292,20 +297,29 @@ impl SqlToRel<'_> {
             }
             _ => None,
         };
-        // A client whose `OF` list names columns
-        // (`ContextProvider::lock_of_names_columns`) locks the whole level
-        // with a name that names no FROM item of it.
-        let column_form = self.context_provider.lock_of_names_columns();
+        let join_aliases: Vec<String> = range
+            .iter()
+            .flatten()
+            .filter(|entry| matches!(entry.kind, EntryKind::Join))
+            .filter_map(|entry| entry.name.clone())
+            .collect();
+        let of_names = self.context_provider.lock_of_names();
+        let mut items = Vec::new();
+        if of_names == LockOfNames::Columns {
+            level_item_schemas(&plan, &join_aliases, &mut items);
+        }
         let locks = query
             .locks
             .iter()
-            .map(|lock| {
-                if column_form
-                    && planner
-                        .of_names_no_entry(lock, range.as_deref().unwrap_or_default())
+            .map(|lock| match of_names {
+                LockOfNames::ColumnsLockLevel
+                    if planner
+                        .of_names_no_entry(lock, range.as_deref().unwrap_or_default()) =>
                 {
                     Ok(level_lock(lock))
-                } else {
+                }
+                LockOfNames::Columns => planner.plan_column_lock(lock, &items),
+                LockOfNames::Relations | LockOfNames::ColumnsLockLevel => {
                     planner.plan_lock(lock)
                 }
             })
@@ -317,26 +331,13 @@ impl SqlToRel<'_> {
             }
             _ => None,
         };
-        let join_aliases = match &range {
-            Some(range) => {
-                let targets = locks
-                    .iter()
-                    .map(|lock| resolve_target(range, lock))
-                    .collect::<Result<Vec<_>>>()?;
-                planner.reject_null_extended_locks(
-                    range,
-                    &locks,
-                    &targets,
-                    planner_context,
-                )?;
-                range
-                    .iter()
-                    .filter(|entry| matches!(entry.kind, EntryKind::Join))
-                    .filter_map(|entry| entry.name.clone())
-                    .collect()
-            }
-            None => Vec::new(),
-        };
+        if let Some(range) = &range {
+            let targets = locks
+                .iter()
+                .map(|lock| resolve_target(range, lock))
+                .collect::<Result<Vec<_>>>()?;
+            planner.reject_null_extended_locks(range, &locks, &targets, planner_context)?;
+        }
 
         let mut matched = vec![false; locks.len()];
         let plan = apply_locks_to_plan(
@@ -380,6 +381,71 @@ impl LockPlanner<'_> {
             row_lock: table_scan_row_lock(lock),
             strength: lock.lock_type,
             target,
+        })
+    }
+
+    /// Oracle's `FOR UPDATE OF [[schema.]item.]column`
+    /// ([`LockOfNames::Columns`]): the clause locks the FROM item among
+    /// `items`, its level's, whose column the name is. A qualified name's
+    /// qualifier names the item as a qualified column reference does; an
+    /// unqualified one is a column of exactly one item.
+    fn plan_column_lock(
+        &self,
+        lock: &LockClause,
+        items: &[(&str, &DFSchemaRef)],
+    ) -> Result<PlannedLock> {
+        let Some(name) = &lock.of else {
+            return self.plan_lock(lock);
+        };
+        let parts: Vec<String> = name
+            .0
+            .iter()
+            .filter_map(ObjectNamePart::as_ident)
+            .map(|ident| self.ident_normalizer.normalize(ident.clone()))
+            .collect();
+        let (relation, column_name) = match parts.as_slice() {
+            [column] => (None, column),
+            [table, column] => (Some(TableReference::bare(table.as_str())), column),
+            [schema, table, column] => (
+                Some(TableReference::partial(schema.as_str(), table.as_str())),
+                column,
+            ),
+            _ => {
+                return Err(sqlstate_datafusion_err(
+                    SYNTAX_ERROR,
+                    format!(
+                        "FOR {} OF names a column, qualified at most by its \
+                         table and schema",
+                        lock.lock_type
+                    ),
+                ));
+            }
+        };
+        let column = Column::new(relation, column_name.as_str());
+        let owns = |schema: &DFSchemaRef| match &column.relation {
+            None => schema.has_column_with_unqualified_name(&column.name),
+            Some(relation) => schema
+                .index_of_column_by_name(Some(relation), &column.name)
+                .is_some(),
+        };
+        let owners: Vec<&str> = items
+            .iter()
+            .filter(|(_, schema)| owns(schema))
+            .map(|(item, _)| *item)
+            .collect();
+        let target = match owners.as_slice() {
+            [owner] => (*owner).to_string(),
+            [] => return Err(column_not_found(&column, &DFSchema::empty())),
+            _ => {
+                return Err(schema_datafusion_err!(SchemaError::AmbiguousReference {
+                    field: Box::new(column),
+                }));
+            }
+        };
+        Ok(PlannedLock {
+            row_lock: table_scan_row_lock(lock),
+            strength: lock.lock_type,
+            target: Some(target),
         })
     }
 
@@ -938,6 +1004,34 @@ fn apply_locks_to_plan(
                 .map(Transformed::yes)
             })
             .map(|transformed| transformed.data),
+    }
+}
+
+/// The FROM items of the level `plan` plans, by reference name, with the
+/// schema each presents: a table alias, a view, a derived table or a CTE
+/// reference is its `SubqueryAlias`, an unaliased table its scan; an
+/// aliased parenthesized join (`join_aliases`) is passed through to its
+/// members, as [`apply_locks_to_plan`] passes through it at
+/// [`LockScope::Level`].
+fn level_item_schemas<'p>(
+    plan: &'p LogicalPlan,
+    join_aliases: &[String],
+    items: &mut Vec<(&'p str, &'p DFSchemaRef)>,
+) {
+    match plan {
+        LogicalPlan::SubqueryAlias(alias)
+            if !join_aliases.iter().any(|join| join == alias.alias.table()) =>
+        {
+            items.push((alias.alias.table(), &alias.schema));
+        }
+        LogicalPlan::TableScan(scan) => {
+            items.push((scan.table_name.table(), &scan.projected_schema));
+        }
+        other => {
+            for input in other.inputs() {
+                level_item_schemas(input, join_aliases, items);
+            }
+        }
     }
 }
 

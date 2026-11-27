@@ -34,11 +34,12 @@ use datafusion_common::{
     assert_contains,
 };
 use datafusion_expr::{
-    ColumnarValue, CreateIndex, CreateMemoryTable, CreateViewNotUpdatable,
+    ColumnarValue, CreateIndex, CreateMemoryTable, CreateTableInlinePartition,
+    CreateTablePartitionBound, CreateTablePartitionBoundValue, CreateViewNotUpdatable,
     CreateViewUpdatability, DdlStatement,
     ExprSchemable, MergeAction as LogicalMergeAction, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TableScanRowLockMode, TableScanRowLockWaitPolicy,
-    Volatility, col, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
+    Volatility, col, lit, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
 };
 use datafusion_expr::UserDefinedLogicalNodeCore;
 use datafusion_expr::logical_plan::written_dml::{
@@ -47,7 +48,10 @@ use datafusion_expr::logical_plan::written_dml::{
 use datafusion_sql::{
     definition_plan::{WithQuery, as_definition_node},
     parser::DFParser,
-    planner::{ExprPlanner, NullOrdering, ParserOptions, PlannerResult, SqlToRel},
+    planner::{
+        DmlViewEvent, ExprPlanner, LockOfNames, NullOrdering, ParserOptions,
+        PlannerResult, SqlToRel,
+    },
     unparser::plan_to_sql,
     view_analysis::{QueryClauses, ViewUpdateRules, view_updatability},
 };
@@ -172,6 +176,51 @@ fn literal_provider_receives_original_unicode_and_multiline_spans() {
             .map(String::as_str),
         Some("2:3")
     );
+}
+
+/// A host's `::` hook plans the `::` casts it answers, and CAST is planned
+/// as a cast: a PostgreSQL client's `'2024-01-02T00:00:00'::timestamp` reads
+/// through the host's input of the type, given the cast's target field.
+#[test]
+fn double_colon_cast_hook_plans_only_double_colon_casts() {
+    use datafusion_common::ScalarValue;
+    use datafusion_expr::Expr;
+
+    const JANUARY_2: i64 = 1_704_153_600_000_000_000;
+    fn type_input(
+        expr: Expr,
+        data_type: &DataType,
+        field: Option<FieldRef>,
+    ) -> Result<Option<Expr>> {
+        let read = matches!(expr, Expr::Literal(ScalarValue::Utf8(Some(_)), _))
+            && matches!(data_type, DataType::Timestamp(_, None))
+            && field.is_some_and(|field| field.data_type() == data_type);
+        Ok(read.then(|| {
+            Expr::Literal(ScalarValue::TimestampNanosecond(Some(JANUARY_2), None), None)
+        }))
+    }
+    let mut context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    context.state.double_colon_cast = Some(type_input);
+    let statement = DFParser::parse_sql(
+        "SELECT '2024-01-02T00:00:00'::timestamp, \
+         CAST('2024-01-02T00:00:00' AS timestamp)",
+    )
+    .unwrap()
+    .pop_front()
+    .unwrap();
+    let plan = SqlToRel::new(&context)
+        .statement_to_plan(statement)
+        .unwrap();
+    let LogicalPlan::Projection(projection) = plan else {
+        panic!("expected a projection")
+    };
+    assert!(matches!(
+        projection.expr[0].clone().unalias(),
+        Expr::Literal(ScalarValue::TimestampNanosecond(Some(JANUARY_2), None), _)
+    ));
+    assert!(matches!(projection.expr[1].clone().unalias(), Expr::Cast(_)));
 }
 
 #[test]
@@ -5785,6 +5834,75 @@ fn for_update_of_alias_annotates_only_target_table_scan() -> Result<()> {
     Ok(())
 }
 
+/// `sql` planned for a host whose locking clause's `OF` names a column of
+/// the FROM item it locks, as Oracle's does.
+fn column_lock_plan(sql: &str) -> Result<LogicalPlan> {
+    let mut state = MockSessionState::default();
+    state.lock_of_names = LockOfNames::Columns;
+    let context = MockContextProvider { state };
+    let planner = SqlToRel::new(&context);
+    let mut ast = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {})?;
+    planner.statement_to_plan(ast.pop_front().unwrap())
+}
+
+/// The table scans of `plan` a row lock reaches, by table name.
+fn locked_scans(plan: &LogicalPlan) -> Vec<String> {
+    let mut scans = vec![];
+    plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && scan.row_lock.is_some()
+        {
+            scans.push(scan.table_name.to_string());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    scans.sort();
+    scans
+}
+
+/// A host whose `OF` names columns locks the FROM item owning the column,
+/// named bare or through its alias; a column of no item or of two is
+/// refused, and the alias hides the table's own name.
+#[test]
+fn for_update_of_a_column_locks_the_from_item_that_owns_it() {
+    let joined = |of: &str| {
+        format!(
+            "SELECT o.order_id FROM orders o JOIN lineitem l \
+             ON o.o_item_id = l.l_item_id FOR UPDATE OF {of}"
+        )
+    };
+    for (of, locked) in [
+        ("qty", "orders"),
+        ("o.qty", "orders"),
+        ("l_description", "lineitem"),
+        ("l.price", "lineitem"),
+    ] {
+        assert_eq!(
+            locked_scans(&column_lock_plan(&joined(of)).unwrap()),
+            vec![locked.to_string()],
+            "{of}"
+        );
+    }
+    assert_eq!(
+        locked_scans(
+            &column_lock_plan("SELECT order_id FROM orders FOR UPDATE OF qty").unwrap()
+        ),
+        vec!["orders".to_string()]
+    );
+    for (of, message) in [
+        ("price", "Ambiguous reference"),
+        ("missing", "missing"),
+        ("orders.qty", "qty"),
+    ] {
+        let error = column_lock_plan(&joined(of)).unwrap_err();
+        assert_contains!(error.strip_backtrace(), message);
+    }
+    // The PostgreSQL host still reads relation names.
+    assert!(logical_plan(&joined("o")).is_ok());
+    assert!(column_lock_plan(&joined("o")).is_err());
+}
+
 #[test]
 fn for_share_without_of_annotates_all_table_scans() -> Result<()> {
     let plan = logical_plan(
@@ -7093,6 +7211,151 @@ fn regclass_cast_accepts_qualified_type_name() {
 fn logical_plan_with_options(sql: &str, options: ParserOptions) -> Result<LogicalPlan> {
     let dialect = &PostgreSqlDialect {};
     logical_plan_with_dialect_and_options(sql, dialect, options)
+}
+
+/// A write a view could carry to its base relation names the view columns
+/// it writes: an UPDATE its SET columns, an INSERT its column list or,
+/// without one, every column of its target; a DELETE and a MERGE none.
+#[test]
+fn a_view_write_resolution_is_told_the_columns_the_statement_writes() {
+    let context = MockContextProvider {
+        state: MockSessionState::default(),
+    };
+    let planner = SqlToRel::new(&context);
+    for (sql, event, written) in [
+        (
+            "UPDATE j1 SET j1_string = 'x' WHERE j1_id = 1",
+            DmlViewEvent::Update,
+            &["j1_string"][..],
+        ),
+        (
+            "INSERT INTO j1 (j1_string, j1_id) VALUES ('a', 1)",
+            DmlViewEvent::Insert,
+            &["j1_string", "j1_id"][..],
+        ),
+        (
+            "INSERT INTO j1 VALUES (1, 'a')",
+            DmlViewEvent::Insert,
+            &["j1_id", "j1_string"][..],
+        ),
+        ("DELETE FROM j1 WHERE j1_id = 1", DmlViewEvent::Delete, &[][..]),
+    ] {
+        let statement = DFParser::parse_sql(sql).unwrap().pop_front().unwrap();
+        planner
+            .statement_to_plan(statement)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let writes = std::mem::take(&mut *context.state.dml_view_writes.lock().unwrap());
+        let expected: (DmlViewEvent, Vec<String>) =
+            (event, written.iter().map(ToString::to_string).collect());
+        assert!(
+            !writes.is_empty() && writes.iter().all(|write| *write == expected),
+            "{sql}: {writes:?}"
+        );
+    }
+    let statement = DFParser::parse_sql(
+        "MERGE INTO j1 USING j2 ON j1.j1_id = j2.j2_id \
+         WHEN MATCHED THEN UPDATE SET j1_string = j2.j2_string",
+    )
+    .unwrap()
+    .pop_front()
+    .unwrap();
+    planner.statement_to_plan(statement).unwrap();
+    let writes = std::mem::take(&mut *context.state.dml_view_writes.lock().unwrap());
+    assert!(
+        !writes.is_empty()
+            && writes.iter().all(|(event, written)| {
+                matches!(event, DmlViewEvent::Merge(_)) && written.is_empty()
+            }),
+        "{writes:?}"
+    );
+}
+
+/// Oracle's inline partition definitions plan as the partitions of the table,
+/// each with the bound a `PARTITION OF` declares for the same rows: a range
+/// partition from the previous `VALUES LESS THAN` bound (the first from
+/// MINVALUE) to its own, MAXVALUE unbounded; a list partition its values or
+/// DEFAULT; a hash partition its position among the partitions. The bounds
+/// are expressions of the plan.
+#[test]
+fn oracle_inline_partitions_plan_as_partition_of_bounds() {
+    const RANGED: &str = "CREATE TABLE ranged (id INT) PARTITION BY RANGE (id) \
+        (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (20), \
+        PARTITION p3 VALUES LESS THAN (MAXVALUE))";
+    let partitions = |sql: &str| {
+        let plan = logical_plan_with_dialect(sql, &OracleDialect {}).unwrap();
+        assert_eq!(
+            plan.with_new_exprs(
+                plan.expressions(),
+                plan.inputs().into_iter().cloned().collect()
+            )
+            .unwrap(),
+            plan,
+            "{sql}"
+        );
+        let LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
+            spec,
+            ..
+        })) = plan
+        else {
+            panic!("expected CreateMemoryTable plan");
+        };
+        spec.partitioning.expect("partitioned table").partitions
+    };
+    let partition = |name: &str, bound| CreateTableInlinePartition {
+        name: name.to_string(),
+        bound,
+    };
+    let range = |lower, upper| CreateTablePartitionBound::Range {
+        lower: vec![lower],
+        upper: vec![upper],
+    };
+    let value = |n: i32| CreateTablePartitionBoundValue::Expr(lit(n));
+    assert_eq!(
+        partitions(RANGED),
+        vec![
+            partition(
+                "p1",
+                range(CreateTablePartitionBoundValue::MinValue, value(10))
+            ),
+            partition("p2", range(value(10), value(20))),
+            partition(
+                "p3",
+                range(value(20), CreateTablePartitionBoundValue::MaxValue)
+            ),
+        ]
+    );
+    let ranged = logical_plan_with_dialect(RANGED, &OracleDialect {}).unwrap();
+    assert!(ranged.expressions().contains(&lit(20)));
+    assert_eq!(
+        partitions(
+            "CREATE TABLE listed (region VARCHAR(10)) PARTITION BY LIST (region) \
+             (PARTITION east VALUES ('NY', 'NJ'), PARTITION rest VALUES (DEFAULT))"
+        ),
+        vec![
+            partition(
+                "east",
+                CreateTablePartitionBound::List {
+                    values: vec![vec![lit("NY")], vec![lit("NJ")]],
+                }
+            ),
+            partition("rest", CreateTablePartitionBound::Default),
+        ]
+    );
+    let hash = |remainder| CreateTablePartitionBound::Hash {
+        modulus: 3,
+        remainder,
+    };
+    assert_eq!(
+        partitions(
+            "CREATE TABLE hashed (id INT) PARTITION BY HASH (id) \
+             (PARTITION h1, PARTITION h2, PARTITION h3)"
+        ),
+        vec![
+            partition("h1", hash(0)),
+            partition("h2", hash(1)),
+            partition("h3", hash(2)),
+        ]
+    );
 }
 
 fn logical_plan_with_dialect(sql: &str, dialect: &dyn Dialect) -> Result<LogicalPlan> {

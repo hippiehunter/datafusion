@@ -461,6 +461,9 @@ impl CreateMemoryTableSpec {
         );
         if let Some(partitioning) = &self.partitioning {
             expressions.extend(partitioning.keys.iter().map(|key| &key.expr));
+            for partition in &partitioning.partitions {
+                collect_bound(&partition.bound, &mut expressions);
+            }
         }
         if let Some(partition_of) = &self.partition_of {
             collect_bound(&partition_of.bound, &mut expressions);
@@ -514,6 +517,9 @@ impl CreateMemoryTableSpec {
         if let Some(partitioning) = &mut rewritten.partitioning {
             for key in &mut partitioning.keys {
                 key.expr = expressions.next().ok_or_else(missing)?;
+            }
+            for partition in &mut partitioning.partitions {
+                rewrite_bound(&mut partition.bound, &mut expressions)?;
             }
         }
         if let Some(partition_of) = &mut rewritten.partition_of {
@@ -602,6 +608,19 @@ pub enum CreateTablePartitionBoundValue {
 pub struct CreateTablePartitioning {
     pub strategy: CreateTablePartitioningStrategy,
     pub keys: Vec<CreateTablePartitionKey>,
+    /// The partitions the statement defines with the table, in the order
+    /// written (Oracle's inline partition definitions). Each is a table of
+    /// its own created after the partitioned table, as a `PARTITION OF` the
+    /// table with its bound. Empty when the partitions are created apart.
+    pub partitions: Vec<CreateTableInlinePartition>,
+}
+
+/// A partition defined with its partitioned table: its name, and the bound
+/// a `PARTITION OF` it would declare to hold the same rows.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+pub struct CreateTableInlinePartition {
+    pub name: String,
+    pub bound: CreateTablePartitionBound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

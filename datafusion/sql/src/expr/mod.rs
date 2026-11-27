@@ -2507,6 +2507,17 @@ impl SqlToRel<'_> {
             Some(type_planner) => type_planner.cast_target_field(&expr, schema, target)?,
             None => target,
         };
+        // A `::` cast is the provider's to plan first: its dialect may read
+        // the value through the type's input where CAST converts otherwise.
+        if matches!(cast_kind, CastKind::DoubleColon)
+            && let Some(planned) = self.context_provider.plan_double_colon_cast(
+                expr.clone(),
+                target.data_type(),
+                Some(Arc::clone(&target)),
+            )?
+        {
+            return claimed_cast(planned, &target, schema);
+        }
         let mut cast_expr = RawCastExpr {
             cast_kind,
             expr,

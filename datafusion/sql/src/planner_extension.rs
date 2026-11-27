@@ -371,6 +371,21 @@ pub struct CreateTableLikeSource {
     pub generated_expressions: Vec<(String, BoundSqlExpression)>,
 }
 
+/// How a locking clause's `OF` names resolve.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LockOfNames {
+    /// A FROM item's reference name, as PostgreSQL resolves it.
+    #[default]
+    Relations,
+    /// A name that names no FROM item of the clause's level is a column,
+    /// and the clause locks every relation of the level, as the clause
+    /// without `OF` does (Trifox's xfODBC client).
+    ColumnsLockLevel,
+    /// Oracle's `[[schema.]item.]column`: the clause locks the FROM item
+    /// of its level whose column the name is.
+    Columns,
+}
+
 /// Provides the `SQL` query planner meta-data about tables and
 /// functions referenced in SQL statements, without a direct dependency on the
 /// `datafusion` Catalog structures such as [`TableProvider`]
@@ -399,6 +414,24 @@ pub trait ContextProvider {
         &self,
         _unsigned_number: &str,
         _negative: bool,
+    ) -> Result<Option<Expr>> {
+        Ok(None)
+    }
+
+    /// Plan `expr::type`, the `::` cast of `expr`, a value already planned, to
+    /// `data_type`, the type it names. `field` is the cast's target field as
+    /// the expression planners receive it ([`RawCastExpr::field`]): the field
+    /// the written type declares, with the type planner's reading of it. A
+    /// dialect whose `::` reads a value through the type's text input while
+    /// its CAST converts by other rules plans that input here: OraDB's CAST
+    /// of a string to a datetime reads it under the session's NLS settings,
+    /// and its `::` (a PostgreSQL client's typed literal) through the type's
+    /// input. `Ok(None)`, the default, plans the `::` as the CAST it spells.
+    fn plan_double_colon_cast(
+        &self,
+        _expr: Expr,
+        _data_type: &DataType,
+        _field: Option<FieldRef>,
     ) -> Result<Option<Expr>> {
         Ok(None)
     }
@@ -516,13 +549,9 @@ pub trait ContextProvider {
         false
     }
 
-    /// Whether a locking clause's `OF` name that names no FROM item of its
-    /// query level is the client's column form (`FOR UPDATE OF column`, as
-    /// Trifox's xfODBC client writes it), which locks every relation of the
-    /// level, as the clause without `OF` does. The default refuses such a
-    /// name, as PostgreSQL does.
-    fn lock_of_names_columns(&self) -> bool {
-        false
+    /// How a locking clause's `OF` names resolve ([`LockOfNames`]).
+    fn lock_of_names(&self) -> LockOfNames {
+        LockOfNames::Relations
     }
 
     /// Returns a table by reference, if it exists
@@ -854,11 +883,15 @@ pub trait ContextProvider {
     /// which case the view stays the target. For a MERGE the view stays the
     /// target when a trigger owns every row action the arms declare. `Err`
     /// when the target is a view that cannot carry the write at all; the
-    /// provider owns that error's identity.
+    /// provider owns that error's identity. `written_columns` are the view
+    /// columns the statement writes, as it names them: an UPDATE's SET
+    /// columns, an INSERT's column list or, for an INSERT without one, every
+    /// column of the view; a DELETE and a MERGE name none.
     fn resolve_dml_view_target(
         &self,
         _table: &ObjectName,
         _event: DmlViewEvent,
+        _written_columns: &[Ident],
     ) -> Result<Option<ViewDmlTarget>> {
         Ok(None)
     }

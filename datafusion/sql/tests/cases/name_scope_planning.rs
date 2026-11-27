@@ -329,6 +329,28 @@ fn oracle_refuses_a_recursive_item_out_of_its_shape() {
     }
 }
 
+/// A recursive item's work table is scanned under the item's name as it was
+/// normalized, the name its recursive query carries: a quoted upper-case
+/// name keeps its case.
+#[test]
+fn a_recursive_item_scans_its_work_table_under_its_own_name() {
+    let plan = postgres(
+        "WITH RECURSIVE \"R\"(n) AS (SELECT 1 UNION ALL \
+         SELECT n + 1 FROM \"R\" WHERE n < 3) SELECT n FROM \"R\"",
+    )
+    .expect("planned");
+    assert_eq!(scanned_tables(&plan), ["R"]);
+    let mut names = Vec::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::RecursiveQuery(query) = node {
+            names.push(query.name.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("walk the plan");
+    assert_eq!(names, ["R"]);
+}
+
 #[test]
 fn without_the_dialect_rule_an_item_reads_the_table_of_its_name() {
     let context = MockContextProvider {

@@ -57,17 +57,41 @@ use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::{Expr, Filter, LogicalPlan, LogicalPlanBuilder};
 use sqlparser::ast::{
     Distinct, Expr as SQLExpr, GroupByExpr, Ident, NamedWindowDefinition, NamedWindowExpr,
-    OrderBy, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, Visitor,
+    OrderBy, OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, Visitor,
 };
 
 use crate::ast_walk::Walk;
 use crate::planner::{PlannerContext, SqlToRel};
+use crate::view_analysis::QueryClauses;
 
 /// The name a counter condition's subquery operand takes as a column of the
 /// rows beneath the counter, followed by its position.
 const CONDITION_OPERAND: &str = "__row_counter_operand";
 
 impl SqlToRel<'_> {
+    /// The clauses `query` wrote ([`QueryClauses::of`]), and whether its
+    /// select numbers its own rows ([`QueryClauses::row_number`]): it writes
+    /// the dialect's row-number pseudocolumn in its own clauses.
+    pub fn query_clauses(&self, query: &Query) -> QueryClauses {
+        QueryClauses {
+            row_number: self.query_numbers_rows(query),
+            ..QueryClauses::of(query)
+        }
+    }
+
+    /// Whether the select of `query`, or of the query it encloses in
+    /// parentheses, writes the row-number pseudocolumn in its own clauses.
+    fn query_numbers_rows(&self, query: &Query) -> bool {
+        match query.body.as_ref() {
+            SetExpr::Select(select) => self
+                .query_block_counter(select, query.order_by.as_ref())
+                .is_some(),
+            SetExpr::Query(enclosed) => self.query_numbers_rows(enclosed),
+            _ => false,
+        }
+    }
+
     /// The counter column of the query block `select`, whose query's ORDER BY
     /// is `order_by`, when the block writes the dialect's row-number
     /// pseudocolumn in its own clauses

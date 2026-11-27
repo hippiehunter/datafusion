@@ -27,11 +27,16 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, TableReference};
 use datafusion_expr::logical_plan::row_counter::RowCounter;
-use datafusion_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
+use datafusion_expr::{
+    AggregateUDF, CreateViewNotUpdatable, CreateViewUpdatability, LogicalPlan, ScalarUDF,
+    TableSource, WindowUDF,
+};
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_functions_aggregate::min_max::max_udaf;
-use datafusion_sql::parser::DFParser;
+use datafusion_sql::parser::{DFParser, Statement as DFStatement};
 use datafusion_sql::planner::{ContextProvider, ParserOptions, SqlToRel};
+use datafusion_sql::view_analysis::{ViewUpdateRules, view_updatability};
+use sqlparser::ast::Statement;
 use sqlparser::dialect::{Dialect, OracleDialect};
 
 use crate::{MockContextProvider, MockSessionState};
@@ -349,5 +354,66 @@ fn a_rownum_that_is_not_grouped_is_refused() {
         "SELECT j1_string FROM j1 GROUP BY j1_string HAVING ROWNUM > 0",
     ] {
         assert!(oracle(sql).is_err(), "{sql}");
+    }
+}
+
+/// A view is reported by the block its ROWNUM numbers: the view's own block
+/// numbering its rows carries no write (ORA-01732), whatever its FROM
+/// clause reads; a derived table or a WITH query numbering its rows is a
+/// row source Oracle does not merge into the view's (ORA-01733/01752).
+#[test]
+fn a_view_reports_rownum_by_the_block_it_numbers() {
+    let provider = OracleRownum(mock());
+    let planner = SqlToRel::new_with_options(&provider, ParserOptions::default());
+    for (sql, reason) in [
+        (
+            "SELECT j1_id FROM j1 WHERE ROWNUM <= 10",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id, ROWNUM AS rn FROM j1",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id FROM j1 WHERE ROWNUM <= 10 ORDER BY j1_string",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1) d WHERE ROWNUM <= 10",
+            CreateViewNotUpdatable::RowLimit,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 WHERE ROWNUM <= 10)",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id FROM j1 WHERE ROWNUM <= 10) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "SELECT j1_id FROM (SELECT j1_id, ROWNUM AS rn FROM j1) d",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+        (
+            "WITH w AS (SELECT j1_id FROM j1 WHERE ROWNUM <= 10) SELECT j1_id FROM w",
+            CreateViewNotUpdatable::UnmergeableRowSource,
+        ),
+    ] {
+        let body = planned(sql);
+        let mut statements = DFParser::parse_sql_with_dialect(sql, &OracleDialect {})
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let Some(DFStatement::Statement(statement)) = statements.pop_front() else {
+            panic!("{sql} is no SQL statement");
+        };
+        let Statement::Query(query) = &*statement else {
+            panic!("{sql} is no query");
+        };
+        let clauses = planner.query_clauses(query);
+        assert_eq!(
+            view_updatability(&body, clauses, ViewUpdateRules::Oracle)
+                .unwrap_or_else(|error| panic!("{sql}: {error}")),
+            CreateViewUpdatability::NotUpdatable(reason),
+            "{sql}"
+        );
     }
 }

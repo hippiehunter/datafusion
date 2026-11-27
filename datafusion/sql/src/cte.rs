@@ -686,8 +686,15 @@ impl SqlToRel<'_> {
             let work_table_source = self
                 .context_provider
                 .create_cte_work_table(cte_name, work_table_schema)?;
-            LogicalPlanBuilder::scan(cte_name.to_string(), work_table_source, None)?
-                .build()?
+            // The work table is scanned under the item's name as it was
+            // normalized, the name its RecursiveQuery carries: a name parsed
+            // again would fold an upper-case one.
+            LogicalPlanBuilder::scan(
+                TableReference::bare(cte_name),
+                work_table_source,
+                None,
+            )?
+            .build()?
         };
 
         let name = cte_name.to_string();

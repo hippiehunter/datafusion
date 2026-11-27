@@ -19,6 +19,7 @@ use std::any::Any;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::sync::Mutex;
 use std::{sync::Arc, vec};
 
 use arrow::datatypes::*;
@@ -33,10 +34,11 @@ use datafusion_expr::{
 };
 use datafusion_sql::planner::{
     ContextProvider, CreateTableLikeOptions, CreateTableLikeSource, DmlGeneratedColumns,
-    ExprPlanner, OnNullDefault, SqlJsonAggregate, SqlJsonFunction, SqlJsonItemType,
-    SqlJsonKeyword, SqlJsonKeywordCall, TypePlanner,
+    DmlViewEvent, ExprPlanner, LockOfNames, OnNullDefault, SqlJsonAggregate,
+    SqlJsonFunction, SqlJsonItemType, SqlJsonKeyword, SqlJsonKeywordCall, TypePlanner,
+    ViewDmlTarget,
 };
-use sqlparser::ast::ObjectName;
+use sqlparser::ast::{Ident, ObjectName};
 
 // Note: make_array from datafusion_functions_nested was removed
 
@@ -63,6 +65,10 @@ impl Display for MockCsvType {
 /// Host hook that coerces the rows of a VALUES list to their common types.
 pub(crate) type ValuesCoercion = fn(Vec<Vec<Expr>>) -> Result<Vec<Vec<Expr>>>;
 
+/// Host hook that plans a `::` cast of a value to a type and its target field.
+pub(crate) type DoubleColonCast =
+    fn(Expr, &DataType, Option<FieldRef>) -> Result<Option<Expr>>;
+
 #[derive(Default)]
 pub(crate) struct MockSessionState {
     scalar_functions: HashMap<String, Arc<ScalarUDF>>,
@@ -81,6 +87,13 @@ pub(crate) struct MockSessionState {
     pub plans_definitions_as_written: bool,
     pub insert_targets_every_column: bool,
     pub implicit_output_names: Option<fn(&sqlparser::ast::Expr) -> Option<String>>,
+    /// The host's plan of a `::` cast ([`ContextProvider::plan_double_colon_cast`]).
+    pub double_colon_cast: Option<DoubleColonCast>,
+    /// How a locking clause's `OF` names resolve.
+    pub lock_of_names: LockOfNames,
+    /// Each view-write resolution the planner asked for: the statement's
+    /// event and the columns it writes. No target is a view here.
+    pub dml_view_writes: Mutex<Vec<(DmlViewEvent, Vec<String>)>>,
 }
 
 impl MockSessionState {
@@ -339,8 +352,39 @@ impl ContextProvider for MockContextProvider {
         }
     }
 
+    fn plan_double_colon_cast(
+        &self,
+        expr: Expr,
+        data_type: &DataType,
+        field: Option<FieldRef>,
+    ) -> Result<Option<Expr>> {
+        match self.state.double_colon_cast {
+            Some(plan) => plan(expr, data_type, field),
+            None => Ok(None),
+        }
+    }
+
     fn plans_definitions_as_written(&self) -> bool {
         self.state.plans_definitions_as_written
+    }
+
+    fn lock_of_names(&self) -> LockOfNames {
+        self.state.lock_of_names
+    }
+
+    fn resolve_dml_view_target(
+        &self,
+        _table: &ObjectName,
+        event: DmlViewEvent,
+        written_columns: &[Ident],
+    ) -> Result<Option<ViewDmlTarget>> {
+        let written = written_columns.iter().map(|column| column.value.clone());
+        self.state
+            .dml_view_writes
+            .lock()
+            .unwrap()
+            .push((event, written.collect()));
+        Ok(None)
     }
 
     fn insert_targets_every_column(&self) -> bool {

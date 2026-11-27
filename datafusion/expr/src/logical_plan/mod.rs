@@ -44,10 +44,10 @@ pub use builder::{
 pub use datafusion_common::format::ExplainFormat;
 pub use ddl::{
     CreateExternalTable, CreateIndex, CreateMemoryTable, CreateMemoryTableSpec,
-    CreateTablePartitionBound, CreateTablePartitionBoundValue, CreateTablePartitionKey,
-    CreateTablePartitionOf, CreateTablePartitioning, CreateTablePartitioningStrategy,
-    CreateView, CreateViewCheckOption, CreateViewColumn, CreateViewNotUpdatable,
-    CreateViewSpec, CreateViewUpdatability, DdlStatement,
+    CreateTableInlinePartition, CreateTablePartitionBound, CreateTablePartitionBoundValue,
+    CreateTablePartitionKey, CreateTablePartitionOf, CreateTablePartitioning,
+    CreateTablePartitioningStrategy, CreateView, CreateViewCheckOption, CreateViewColumn,
+    CreateViewNotUpdatable, CreateViewSpec, CreateViewUpdatability, DdlStatement,
 };
 pub use dml::{
     CarriedJunkColumns, ConflictAssignment, ConflictTarget, DmlCheckOption, DmlStatement,

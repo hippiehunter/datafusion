@@ -82,8 +82,9 @@ use datafusion_expr::utils::{
 use datafusion_expr::{
     Analyze, BoundSqlExpression, CreateExternalTable as PlanCreateExternalTable,
     CreateIndex as PlanCreateIndex, CreateMemoryTable, CreateMemoryTableSpec,
-    CreateTablePartitionBound, CreateTablePartitionBoundValue, CreateTablePartitionKey,
-    CreateTablePartitionOf, CreateTablePartitioning, CreateTablePartitioningStrategy,
+    CreateTableInlinePartition, CreateTablePartitionBound, CreateTablePartitionBoundValue,
+    CreateTablePartitionKey, CreateTablePartitionOf, CreateTablePartitioning,
+    CreateTablePartitioningStrategy,
     CreateView, CreateViewCheckOption, CreateViewSpec, DescribeTable, DmlStatement,
     EmptyRelation, Explain, ExplainFormat, Expr, ExprSchemable, Filter, JoinType,
     LogicalPlan, LogicalPlanBuilder, Merge, MergeAction, MergeAssignment,
@@ -141,6 +142,27 @@ fn object_name_value(name: &ObjectName) -> Result<String> {
         })
         .collect::<Result<Vec<_>>>()
         .map(|parts| parts.join("."))
+}
+
+/// The columns an UPDATE's assignments write, as the statement names them:
+/// each assigned column, a tuple's columns, and the column a field or
+/// subscript assignment writes into. `SET ROW = record` names none.
+fn assigned_columns(assignments: &[Assignment]) -> Vec<Ident> {
+    assignments
+        .iter()
+        .flat_map(|assignment| match &assignment.target {
+            AssignmentTarget::ColumnName(name) => vec![name],
+            AssignmentTarget::Tuple(names) => names.iter().collect(),
+            AssignmentTarget::Indirection(target) => vec![&target.column],
+            AssignmentTarget::Row(_) => Vec::new(),
+        })
+        .filter_map(|name| {
+            name.0
+                .last()
+                .and_then(ast::ObjectNamePart::as_ident)
+                .cloned()
+        })
+        .collect()
 }
 
 /// Statements whose semantics are owned by the embedding database rather than
@@ -1248,10 +1270,8 @@ impl SqlToRel<'_> {
         let Some(partition_by) = partition_by else {
             return Ok(None);
         };
-        if partition_by.interval.is_some() || !partition_by.partitions.is_empty() {
-            return not_impl_err!(
-                "Oracle interval/inline partition definitions are not supported"
-            );
+        if partition_by.interval.is_some() {
+            return not_impl_err!("Oracle interval partitioning is not supported");
         }
         let strategy = match partition_by.strategy {
             ast::PartitionStrategy::Range => CreateTablePartitioningStrategy::Range,
@@ -1325,7 +1345,91 @@ impl SqlToRel<'_> {
                     .transpose()?,
             });
         }
-        Ok(Some(CreateTablePartitioning { strategy, keys }))
+        let partitions =
+            self.plan_inline_partitions(keys.len(), partition_by.partitions)?;
+        Ok(Some(CreateTablePartitioning {
+            strategy,
+            keys,
+            partitions,
+        }))
+    }
+
+    /// Oracle's inline partition definitions of a table partitioned by
+    /// `key_count` key columns, each with the bound a PostgreSQL `PARTITION
+    /// OF` declares to hold the same rows, planned as that bound is: a range
+    /// partition holds the keys from the previous partition's `VALUES LESS
+    /// THAN` bound (the first partition's, from MINVALUE) up to its own, and
+    /// `MAXVALUE` is unbounded; a list partition holds its values, or every
+    /// key no other partition holds for `VALUES (DEFAULT)`; the hash
+    /// partition at position `i` of `n` holds the keys of remainder `i`
+    /// modulo `n`.
+    fn plan_inline_partitions(
+        &self,
+        key_count: usize,
+        definitions: Vec<ast::OraclePartitionDefinition>,
+    ) -> Result<Vec<CreateTableInlinePartition>> {
+        let mut planner_context = PlannerContext::without_parameters()
+            .with_forbidden_subquery_position(Some("partition bound"));
+        let modulus = definitions.len() as u64;
+        let mut lower = vec![CreateTablePartitionBoundValue::MinValue; key_count];
+        let mut partitions = Vec::with_capacity(definitions.len());
+        for (position, definition) in definitions.into_iter().enumerate() {
+            let [ast::ObjectNamePart::Identifier(name)] = definition.name.0.as_slice()
+            else {
+                return Err(sqlstate_datafusion_err(
+                    "42601",
+                    format!(
+                        "partition name {} is not an unqualified identifier",
+                        definition.name
+                    ),
+                ));
+            };
+            let name = self.ident_normalizer.normalize(name.clone());
+            let bound = match definition.bound {
+                ast::OraclePartitionBound::LessThan(values) => {
+                    let upper = values
+                        .into_iter()
+                        .map(|value| {
+                            self.plan_create_table_partition_bound_value(
+                                value,
+                                &mut planner_context,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    CreateTablePartitionBound::Range {
+                        lower: std::mem::replace(&mut lower, upper.clone()),
+                        upper,
+                    }
+                }
+                ast::OraclePartitionBound::In(values) => CreateTablePartitionBound::List {
+                    values: values
+                        .into_iter()
+                        .map(|value| {
+                            let values = match value {
+                                ast::Expr::Tuple(values, _) => values,
+                                value => vec![value],
+                            };
+                            values
+                                .into_iter()
+                                .map(|value| {
+                                    self.plan_create_table_partition_bound_expr(
+                                        value,
+                                        &mut planner_context,
+                                    )
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                },
+                ast::OraclePartitionBound::Default => CreateTablePartitionBound::Default,
+                ast::OraclePartitionBound::Hash => CreateTablePartitionBound::Hash {
+                    modulus,
+                    remainder: position as u64,
+                },
+            };
+            partitions.push(CreateTableInlinePartition { name, bound });
+        }
+        Ok(partitions)
     }
 
     /// Generate a logical plan from an DataFusion SQL statement
@@ -3129,9 +3233,11 @@ impl SqlToRel<'_> {
         // rule reads are the view's own.
         if !rule.plans_rows()
             && let TableFactor::Table { name, .. } = &table.relation
-            && let Some(view_target) = self
-                .context_provider
-                .resolve_dml_view_target(name, DmlViewEvent::Delete)?
+            && let Some(view_target) = self.context_provider.resolve_dml_view_target(
+                name,
+                DmlViewEvent::Delete,
+                &[],
+            )?
         {
             let rewritten = crate::view_dml::rewrite_delete(
                 &view_target,
@@ -3874,9 +3980,13 @@ impl SqlToRel<'_> {
             }
         }
         let view_target = match &table {
-            TableFactor::Table { name, .. } => self
-                .context_provider
-                .resolve_dml_view_target(name, DmlViewEvent::Merge(row_actions))?,
+            TableFactor::Table { name, .. } => {
+                self.context_provider.resolve_dml_view_target(
+                    name,
+                    DmlViewEvent::Merge(row_actions),
+                    &[],
+                )?
+            }
             _ => None,
         };
         let mut table = table;
@@ -4560,9 +4670,11 @@ impl SqlToRel<'_> {
         // The rows a rule reads are the view's own.
         if !rule.plans_rows()
             && let TableFactor::Table { name, .. } = &table.relation
-            && let Some(view_target) = self
-                .context_provider
-                .resolve_dml_view_target(name, DmlViewEvent::Update)?
+            && let Some(view_target) = self.context_provider.resolve_dml_view_target(
+                name,
+                DmlViewEvent::Update,
+                &assigned_columns(assignments),
+            )?
         {
             let rewritten = crate::view_dml::rewrite_update(
                 &view_target,
@@ -5579,14 +5691,40 @@ impl SqlToRel<'_> {
             InsertSource::Query(query) => Some(query),
             InsertSource::Rows(_) => None,
         };
+        // An INSERT without a column list writes every column of its target,
+        // which the view-write resolution is told by name. The target's
+        // source read for them is the one the INSERT is planned over when no
+        // view retargets it.
+        let listless_source = if columns.is_empty() && !rule.plans_rows() {
+            let target = self.object_name_to_table_reference(table_name.clone())?;
+            Some(self.context_provider.get_table_source(target)?)
+        } else {
+            None
+        };
+        let every_column: Vec<Ident>;
+        let written_columns = match &listless_source {
+            Some(source) => {
+                every_column = source
+                    .schema()
+                    .fields()
+                    .iter()
+                    .filter(|field| !is_system_column(field))
+                    .map(|field| Ident::with_quote('"', field.name()))
+                    .collect();
+                every_column.as_slice()
+            }
+            None => columns,
+        };
         // An insert into an automatically updatable view retargets onto its
         // base relation, with the column list materialized so the base
         // relation's own defaults fill the unwritten columns. The rows a rule
         // reads are the view's own.
         if !rule.plans_rows()
-            && let Some(view_target) = self
-                .context_provider
-                .resolve_dml_view_target(table_name, DmlViewEvent::Insert)?
+            && let Some(view_target) = self.context_provider.resolve_dml_view_target(
+                table_name,
+                DmlViewEvent::Insert,
+                written_columns,
+            )?
         {
             let rewritten = crate::view_dml::rewrite_insert(
                 &view_target,
@@ -5648,7 +5786,10 @@ impl SqlToRel<'_> {
         };
         // Do a table lookup to verify the table exists
         let table_name = self.object_name_to_table_reference(table_name.clone())?;
-        let table_source = self.context_provider.get_table_source(table_name.clone())?;
+        let table_source = match listless_source {
+            Some(source) => source,
+            None => self.context_provider.get_table_source(table_name.clone())?,
+        };
         let table_schema = DFSchema::try_from(table_source.schema())?;
         // A system column the statement reads is a column of the target's
         // planning schema, but no INSERT writes one: it is neither a position
