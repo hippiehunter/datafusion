@@ -574,6 +574,7 @@ mod tests {
             base_relation: ObjectName(vec![ObjectNamePart::Identifier(Ident::new("t"))]),
             columns: vec![("id".to_string(), Some("id".to_string()))],
             read_expressions: Vec::new(),
+            join_rows: None,
             row_restrictions: Vec::new(),
             check_option_view: None,
             check_option_restrictions: Vec::new(),

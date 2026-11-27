@@ -108,7 +108,9 @@ impl SqlToRel<'_> {
                         Some(ValuesDefault::Refused(message)) => {
                             return not_impl_err!("{message}");
                         }
-                        Some(ValuesDefault::Column(Some(default))) => default.clone(),
+                        Some(ValuesDefault::Column(Some(default))) => {
+                            self.context_provider.bind_column_default(default.clone())?
+                        }
                         _ => Expr::Literal(ScalarValue::Null, None),
                     });
                     continue;
@@ -333,7 +335,7 @@ impl SqlToRel<'_> {
                     })
                 };
                 match sources.as_slice() {
-                    [] => Ok(default
+                    [] => self.context_provider.bind_column_default(default
                         .clone()
                         .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None))),
                     [(index, path)] if path.is_empty() => slot(*index),

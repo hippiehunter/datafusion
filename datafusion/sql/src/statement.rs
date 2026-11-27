@@ -1156,6 +1156,40 @@ fn inline_constraints<'a>(
 }
 
 impl SqlToRel<'_> {
+    /// Bind WHERE before projecting away the other occurrences. Only the
+    /// target occurrence's identities cross into the write scan.
+    #[expect(clippy::too_many_arguments)]
+    fn join_view_rows(
+        &self,
+        scan: LogicalPlan,
+        rows: &(Arc<LogicalPlan>, String),
+        read_relation: &TableReference,
+        target_relation: &TableReference,
+        predicate: Option<&SQLExpr>,
+        planner_context: &mut PlannerContext,
+        columns: &mut Vec<String>,
+    ) -> Result<(LogicalPlan, TargetSelectRights)> {
+        let body = LogicalPlan::SubqueryAlias(datafusion_expr::SubqueryAlias::try_new(
+            Arc::clone(&rows.0), read_relation.clone(),
+        )?);
+        let width = body.schema().fields().len().checked_sub(1)
+            .ok_or_else(|| plan_datafusion_err!("join view has no row identity"))?;
+        let identity = Expr::Column(Column::from(body.schema().qualified_field(width)));
+        let mut body = LogicalPlanBuilder::from(body);
+        let mut rights = TargetSelectRights::NotRequired;
+        if let Some(predicate) = predicate {
+            let schema = schema_prefix(body.schema(), width)?;
+            let predicate = self.sql_to_expr_ref(predicate, &schema, planner_context)?;
+            let predicate = self.plan_condition_expr(predicate, "WHERE", &schema)?;
+            rights = TargetSelectRights::reading_and_recording(read_relation, [&predicate], columns)?;
+            body = body.filter(predicate)?;
+        }
+        let ids = body.project([identity])?.build()?;
+        let base = Expr::Column(Column::new(Some(target_relation.clone()), &rows.1));
+        let predicate = datafusion_expr::in_subquery(base, Arc::new(ids));
+        Ok((self.qualify_dml_rows(scan, predicate)?, rights))
+    }
+
     fn plan_create_table_partition_bound_value(
         &self,
         value: ast::Expr,
@@ -3311,6 +3345,11 @@ impl SqlToRel<'_> {
             None => Ok(expr),
         };
 
+        let predicate_expr = if let Some(rows) = view_target.and_then(|t| t.join_rows.as_ref()) {
+            (scan, target_select_rights) = self.join_view_rows(scan, rows, &read_relation,
+                &target_relation, predicate_expr, &mut planner_context, &mut target_read_columns)?;
+            None
+        } else { predicate_expr };
         let source = match predicate_expr {
             None => scan,
             Some(SQLExpr::CurrentOf { cursor_name, .. }) => self.current_of_rows(
@@ -3679,6 +3718,7 @@ impl SqlToRel<'_> {
                 column.name()
             );
         };
+        let default = self.context_provider.bind_column_default(default)?;
         let default = self.assign_to_column(default, column, &DFSchema::empty())?;
         Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
             coalesce,
@@ -3757,7 +3797,7 @@ impl SqlToRel<'_> {
                     self.with_on_null_default(assigned, field, defaults.generated, false)?
                 }
                 None => self.assign_to_column(
-                    defaults.column_default(field.name()),
+                    self.context_provider.bind_column_default(defaults.column_default(field.name()))?,
                     field,
                     &DFSchema::empty(),
                 )?,
@@ -4990,6 +5030,11 @@ impl SqlToRel<'_> {
         }
 
         // Filter
+        let predicate_expr = if let Some(rows) = view_target.and_then(|t| t.join_rows.as_ref()) {
+            (scan, target_select_rights) = self.join_view_rows(scan, rows, &read_relation,
+                &target_relation, predicate_expr, &mut planner_context, &mut target_read_columns)?;
+            None
+        } else { predicate_expr };
         let mut source = match predicate_expr {
             None => scan,
             Some(SQLExpr::CurrentOf { cursor_name, .. }) => self.current_of_rows(
@@ -5155,7 +5200,7 @@ impl SqlToRel<'_> {
                             SQLExpr::Identifier(ident) if is_default_identifier(ident)
                         ) =>
                     {
-                        generated_columns
+                        let default = generated_columns
                             .as_ref()
                             .and_then(|generated| {
                                 generated.explicit_default(field.name())
@@ -5163,7 +5208,8 @@ impl SqlToRel<'_> {
                             .or_else(|| {
                                 table_source.get_column_default(field.name()).cloned()
                             })
-                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None))
+                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
+                        self.context_provider.bind_column_default(default)?
                             .cast_to(field.data_type(), &DFSchema::empty())?
                     }
                     Some(new_value) => {
@@ -6321,6 +6367,7 @@ impl SqlToRel<'_> {
                         // a written value does, so it takes the same coercion: a
                         // dialect whose column carrier has no Arrow cast from the
                         // default expression's type resolves the pair here.
+                        let default = self.context_provider.bind_column_default(default)?;
                         self.assign_to_column(default, target_field, &DFSchema::empty())?
                     }
                     // Written through paths: each applies to the result of the
@@ -6367,7 +6414,7 @@ impl SqlToRel<'_> {
                         table_schema.index_of_column_by_name(None, field.name()),
                     ) {
                         (Some(default), Some(index)) => self.assign_to_column(
-                            default,
+                            self.context_provider.bind_column_default(default)?,
                             table_schema.field(index),
                             &DFSchema::empty(),
                         )?,
@@ -6872,10 +6919,11 @@ impl SqlToRel<'_> {
                             .generated_column_write_error(table_name.table(), &target));
                     }
                     let value = if is_default {
-                        generated_columns
+                        let default = generated_columns
                             .and_then(|generated| generated.explicit_default(&target))
                             .or_else(|| table_source.get_column_default(&target).cloned())
-                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None))
+                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
+                        self.context_provider.bind_column_default(default)?
                     } else {
                         self.sql_to_expr_ref(
                             sql_value.as_ref(),

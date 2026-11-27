@@ -962,6 +962,7 @@ impl PlannerContext {
 /// * [`Self::sql_to_expr`]: Convert an expression (e.g. `1 + 2`) into an [`Expr`]
 pub struct SqlToRel<'a> {
     pub(crate) context_provider: &'a dyn ContextProvider,
+    column_default_provider: Option<&'a dyn ContextProvider>,
     pub(crate) options: ParserOptions,
     pub(crate) ident_normalizer: IdentNormalizer,
 }
@@ -987,9 +988,18 @@ impl<'a> SqlToRel<'a> {
 
         SqlToRel {
             context_provider,
+            column_default_provider: None,
             options,
             ident_normalizer: IdentNormalizer::new(ident_normalize),
         }
+    }
+
+    /// Use the definition's namespace only for declared column defaults.
+    /// Types, constraints and the source of a CTAS retain the statement's
+    /// context.
+    pub fn with_column_default_provider(mut self, provider: &'a dyn ContextProvider) -> Self {
+        self.column_default_provider = Some(provider);
+        self
     }
 
     /// The row type `columns` declare. A column declared without a type,
@@ -1183,11 +1193,14 @@ impl<'a> SqlToRel<'a> {
             _ => e,
         };
 
+        let default_planner = self.column_default_provider
+            .map(|provider| Self::new_with_options(provider, self.options));
+        let planner = default_planner.as_ref().unwrap_or(self);
         for (name, options) in columns {
             if let Some((default_sql_expr, _)) =
                 options.iter().find_map(|o| o.option.default_value())
             {
-                let default_expr = self
+                let default_expr = planner
                     .sql_to_expr(default_sql_expr.clone(), &empty_schema, planner_context)
                     .map_err(error_desc)?;
                 column_defaults

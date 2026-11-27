@@ -1069,6 +1069,12 @@ pub trait ContextProvider {
         None
     }
 
+    /// Bind catalog names that a column default resolves in its consuming
+    /// statement. Looking up the table or a supplied column is not a use.
+    fn bind_column_default(&self, expression: Expr) -> Result<Expr> {
+        Ok(expression)
+    }
+
     /// Gantry: the sequence `expr` draws the next value of, when the dialect
     /// draws a sequence once per row of a statement, every NEXTVAL of one
     /// sequence in one row being one value, as Oracle does. The planner then
@@ -2535,6 +2541,9 @@ pub struct ViewDmlTarget {
     /// write mapping, this includes computed columns and is consumed after
     /// SQL name binding when DML expressions read the view row.
     pub read_expressions: Vec<(String, BoundSqlExpression)>,
+    /// The join view's public columns followed by the chosen occurrence's
+    /// row identity, and the base column to compare that identity against.
+    pub join_rows: Option<(Arc<LogicalPlan>, String)>,
     /// The view stack's row restrictions, written against the base
     /// relation's namespace, outermost first. These expressions were bound
     /// when the view definition entered the catalog; an UPDATE or DELETE

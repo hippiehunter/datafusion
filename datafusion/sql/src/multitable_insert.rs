@@ -327,7 +327,9 @@ impl SqlToRel<'_> {
                 // write, as a column the clause leaves out does.
                 Some(SQLExpr::Identifier(ident)) if is_default_identifier(ident) => generated
                     .as_ref()
-                    .and_then(|generated| generated.explicit_default(&name)),
+                    .and_then(|generated| generated.explicit_default(&name))
+                    .map(|default| self.context_provider.bind_column_default(default))
+                    .transpose()?,
                 Some(value) => {
                     Some(self.bind_over_source_rows(value, row_schema, planner_context)?)
                 }
@@ -350,7 +352,7 @@ impl SqlToRel<'_> {
                 }
                 draws_identity_always |= generated.identity_always.contains(name);
                 columns.push(Ident::with_quote('"', name.as_str()));
-                values.push(draw.expression().clone());
+                values.push(self.context_provider.bind_column_default(draw.expression().clone())?);
             }
         }
         let values = values
