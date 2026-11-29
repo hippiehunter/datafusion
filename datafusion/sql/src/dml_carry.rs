@@ -73,8 +73,8 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, JUNK_COLUMN_METADATA_KEY, JUNK_RELATION_METADATA_KEY,
-    JUNK_SOURCE_COLUMN_METADATA_KEY, JoinType, Result, TableReference, internal_err,
-    not_impl_err,
+    JUNK_SOURCE_COLUMN_METADATA_KEY, JoinType, Result, ScalarValue, TableReference,
+    internal_err, not_impl_err,
 };
 use datafusion_expr::dml::{ReturningContext, TargetSelectRights};
 use datafusion_expr::expr::{
@@ -169,7 +169,7 @@ pub(crate) fn carry_dml_input(
             let (source, filter) = match pulled.filter {
                 Some(predicate) => {
                     let first = init_plans.values.len();
-                    let predicate = init_plans.hoist_from_where(predicate)?;
+                    let predicate = init_plans.hoist_from_where(predicate, true)?;
                     let input = init_plans.compute_from(first, pulled.plan)?;
                     (
                         LogicalPlan::Filter(Filter::try_new(
@@ -187,7 +187,7 @@ pub(crate) fn carry_dml_input(
     };
     let first = init_plans.values.len();
     for expr in set_exprs.iter_mut() {
-        *expr = init_plans.hoist(std::mem::replace(expr, lit(true)))?;
+        *expr = init_plans.hoist(std::mem::replace(expr, lit(true)), true)?;
     }
     let source = init_plans.compute_from(first, source)?;
 
@@ -333,39 +333,114 @@ impl InitPlans {
     /// columns. A conjunct that is itself an `EXISTS` keeps its sublink: it
     /// holds on every row the statement writes, so the recheck has no value
     /// to read for it.
-    fn hoist_from_where(&mut self, predicate: Expr) -> Result<Expr> {
+    fn hoist_from_where(&mut self, predicate: Expr, reached: bool) -> Result<Expr> {
         match predicate {
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Operator::And,
                 right,
             }) => Ok(self
-                .hoist_from_where(*left)?
-                .and(self.hoist_from_where(*right)?)),
+                .hoist_from_where(*left, false)?
+                .and(self.hoist_from_where(*right, false)?)),
             exists @ Expr::Exists(_) => Ok(exists),
             Expr::Not(inner) if matches!(inner.as_ref(), Expr::Exists(_)) => {
                 Ok(Expr::Not(inner))
             }
-            other => self.hoist(other),
+            other => self.hoist(other, reached),
         }
     }
 
     /// `expr` with each uncorrelated scalar or `EXISTS` sublink in it read as
-    /// the column its value is computed under.
-    fn hoist(&mut self, expr: Expr) -> Result<Expr> {
-        expr.transform_down(|expr| {
-            if !is_init_plan(&expr)? {
-                return Ok(Transformed::no(expr));
-            }
+    /// the column its value is computed under. `reached` means that reaching
+    /// the containing clause requires this expression, subject to the CASE
+    /// choices already surrounding its initplans.
+    fn hoist(&mut self, expr: Expr, reached: bool) -> Result<Expr> {
+        if !expr_has_subquery(&expr)? {
+            return Ok(expr);
+        }
+        self.hoist_node(expr, reached).data()
+    }
+
+    fn hoist_node(&mut self, expr: Expr, reached: bool) -> Result<Transformed<Expr>> {
+        if is_init_plan(&expr)? {
             let column = init_plan_column_name(self.values.len());
             self.values.push((column.clone(), expr));
-            Ok(Transformed::new(
-                Expr::Column(Column::new_unqualified(column)),
-                true,
-                TreeNodeRecursion::Jump,
-            ))
-        })
-        .data()
+            return Ok(Transformed::yes(Expr::Column(Column::new_unqualified(column))));
+        }
+        if let Expr::Case(case) = expr {
+            return self.hoist_case(case, reached).map(Transformed::yes);
+        }
+        let reached = reached && !expr.short_circuits();
+        expr.map_children(|child| self.hoist_node(child, reached))
+    }
+
+    /// Keep the CASE choices that are the same for every candidate and its
+    /// refreshed version on each extracted value, not just on the expression
+    /// that reads it. A row-dependent or volatile choice must not mask a
+    /// carried value: EvalPlanQual may choose differently. Later choices
+    /// still inherit whatever invariant prefix led to that choice.
+    fn hoist_case(&mut self, case: Case, reached: bool) -> Result<Expr> {
+        let mut fixed = match &case.expr {
+            Some(base) => repeatable_case_test(base, reached)?,
+            None => true,
+        };
+        let base = case.expr.map(|expr| self.hoist_node(*expr, reached).map(|e| Box::new(e.data))).transpose()?;
+        let mut arms = Vec::with_capacity(case.when_then_expr.len());
+        let mut prefix = 0;
+        for (when, then) in case.when_then_expr {
+            let test_reached = reached && fixed;
+            let test_fixed = fixed && repeatable_case_test(&when, test_reached)?;
+            let when = self.hoist_in_arm(*when, test_reached, &base, &arms[..prefix], None)?;
+            let then = self.hoist_in_arm(
+                *then,
+                reached && test_fixed,
+                &base,
+                &arms[..prefix],
+                test_fixed.then_some(&when),
+            )?;
+            arms.push((Box::new(when), Box::new(then)));
+            if test_fixed {
+                prefix += 1;
+            }
+            fixed = test_fixed;
+        }
+        let otherwise = case.else_expr.map(|expr| {
+            self.hoist_in_arm(*expr, reached && fixed, &base, &arms[..prefix], None).map(Box::new)
+        }).transpose()?;
+        Ok(Expr::Case(Case::new(base, arms, otherwise)))
+    }
+
+    /// The initplans in `expr` are needed only after every `prior` test
+    /// missed, and, for a THEN arm, after `selected` matched. Use the same
+    /// CASE operand and tests so a simple CASE and SQL UNKNOWN keep their
+    /// comparison and first-match semantics. A masked sublink occurs only
+    /// once: its bound value, not the sublink, is read in the recheck.
+    fn hoist_in_arm(
+        &mut self,
+        expr: Expr,
+        reached: bool,
+        base: &Option<Box<Expr>>,
+        prior: &[(Box<Expr>, Box<Expr>)],
+        selected: Option<&Expr>,
+    ) -> Result<Expr> {
+        let first = self.values.len();
+        let result = self.hoist_node(expr, reached)?.data;
+        if !prior.is_empty() || selected.is_some() {
+            for (_, value) in &mut self.values[first..] {
+                let mut tests = Vec::with_capacity(prior.len() + usize::from(selected.is_some()));
+                tests.extend(prior.iter().map(|(test, _)| (test.clone(), Box::new(lit(ScalarValue::Null)))));
+                let body = Box::new(std::mem::replace(value, lit(ScalarValue::Null)));
+                let otherwise = match selected {
+                    Some(test) => {
+                        tests.push((Box::new(test.clone()), body));
+                        None
+                    }
+                    None => Some(body),
+                };
+                *value = Expr::Case(Case::new(base.clone(), tests, otherwise));
+            }
+        }
+        Ok(result)
     }
 
     /// `input` with the values hoisted since the `first`-th computed in a
@@ -388,6 +463,22 @@ impl InitPlans {
             .collect::<Vec<_>>();
         Projection::try_new(exprs, Arc::new(input)).map(LogicalPlan::Projection)
     }
+}
+
+/// A selector that can be read again when producing an initplan. A row or
+/// volatile call may change at the write site. Under a short-circuit choice
+/// we cannot reproduce, do not speculate a computation that could itself
+/// raise: literals and already-bound inputs need no computation.
+fn repeatable_case_test(test: &Expr, reached: bool) -> Result<bool> {
+    if !reached {
+        return Ok(matches!(test, Expr::Literal(..) | Expr::Placeholder(_)));
+    }
+    Ok(!test.exists(|node| {
+        Ok(node.is_volatile_node()
+            || node.subquery().is_some()
+            || matches!(node, Expr::Column(_) | Expr::OuterReferenceColumn(..) | Expr::ScalarVariable(..)
+                | Expr::QuantifiedOperand(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_)))
+    })?)
 }
 
 /// Whether `expr` is a sublink PostgreSQL computes once per statement as an

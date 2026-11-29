@@ -9459,6 +9459,40 @@ fn uncorrelated_sublinks_are_computed_below_their_clause_and_carried() {
 }
 
 #[test]
+fn a_carried_case_value_keeps_only_choices_fixed_across_recheck() -> Result<()> {
+    let plan = logical_plan(
+        "UPDATE person SET salary = CASE WHEN CAST($1 AS BOOLEAN) THEN salary \
+         WHEN age > 50 THEN (SELECT max(p.salary) FROM person p) ELSE salary END",
+    )?;
+    let (input, carried) = dml_input_and_carried(&plan);
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].columns.len(), 1);
+    let mut producers = 0;
+    input.apply(|node| {
+        if let LogicalPlan::Projection(projection) = node {
+            for expr in &projection.expr {
+                if let datafusion_expr::Expr::Alias(alias) = expr
+                    && alias.name == "__initplan_0"
+                {
+                    producers += 1;
+                    let datafusion_expr::Expr::Case(case) = alias.expr.as_ref() else {
+                        panic!("the initplan lost its CASE: {expr}");
+                    };
+                    let [(when, _)] = case.when_then_expr.as_slice() else {
+                        panic!("only the parameter's choice survives a refreshed row: {expr}");
+                    };
+                    assert!(when.exists(|e| Ok(matches!(e, datafusion_expr::Expr::Placeholder(_))))?);
+                    assert!(matches!(case.else_expr.as_deref(), Some(datafusion_expr::Expr::ScalarSubquery(_))));
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(producers, 1);
+    Ok(())
+}
+
+#[test]
 fn correlated_sublinks_stay_sub_plans_and_carry_nothing() {
     let plan = logical_plan(
         "UPDATE person SET salary = \
