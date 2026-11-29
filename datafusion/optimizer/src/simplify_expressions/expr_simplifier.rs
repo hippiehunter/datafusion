@@ -5254,6 +5254,7 @@ mod tests {
             Arc::new(Field::new("", DataType::Utf8, false)),
         ));
         assert_eq!(simplify(written_unnamed.clone()), written_unnamed);
+        assert_eq!(simplify(written_unnamed.is_null()), lit(true));
 
         // An expression over that cast is evaluated all the same: a
         // comparison says its result is a boolean.
@@ -5266,6 +5267,12 @@ mod tests {
             simplify(written_int.gt_eq(lit(10i32))),
             Expr::Literal(ScalarValue::Boolean(None), _)
         ));
+        let compared = Expr::Cast(Cast::new_from_field(
+            Box::new(Expr::Literal(ScalarValue::Null, None)),
+            Arc::new(Field::new("", DataType::Int64, false)),
+        ))
+        .gt(lit(1i64));
+        assert_eq!(simplify(compared), lit(ScalarValue::Boolean(None)));
     }
 
     #[test]
