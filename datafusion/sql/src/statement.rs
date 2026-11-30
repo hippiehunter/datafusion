@@ -1504,23 +1504,18 @@ impl SqlToRel<'_> {
                 if update.error_logging.is_some() {
                     return not_impl_err!("Oracle DML error logging is not supported");
                 }
-                let from_clauses = update.from.as_ref().map(|from| match from {
+                let from_clauses = update.from.as_ref().map_or(&[][..], |from| match from {
                     UpdateTableFromKind::AfterSet(from_clauses) => {
                         from_clauses.as_slice()
                     }
                 });
-                if from_clauses.is_some_and(|from| from.len() > 1) {
-                    return plan_err!(
-                        "Multiple tables in UPDATE SET FROM not yet supported"
-                    );
-                }
                 if update.limit.is_some() {
                     return not_impl_err!("Update-limit clause not supported");
                 }
                 self.update_to_plan_ref(
                     &update.table,
                     &update.assignments,
-                    from_clauses.and_then(|from| from.first()),
+                    from_clauses,
                     update.selection.as_ref(),
                     returning_clause_items(update.returning.as_ref())?,
                     None,
@@ -2233,24 +2228,16 @@ impl SqlToRel<'_> {
                 if update.error_logging.is_some() {
                     return not_impl_err!("Oracle DML error logging is not supported");
                 }
-                let from_clauses =
-                    update.from.map(
-                        |update_table_from_kind| match update_table_from_kind {
-                            UpdateTableFromKind::AfterSet(from_clauses) => from_clauses,
-                        },
-                    );
-                // The current UPDATE FROM lowering accepts a single source table.
-                if from_clauses.as_ref().is_some_and(|f| f.len() > 1) {
-                    plan_err!("Multiple tables in UPDATE SET FROM not yet supported")?;
-                }
-                let update_from = from_clauses.and_then(|mut f| f.pop());
+                let from_clauses = update.from.map_or_else(Vec::new, |from| match from {
+                    UpdateTableFromKind::AfterSet(from_clauses) => from_clauses,
+                });
                 if update.limit.is_some() {
                     return not_impl_err!("Update-limit clause not supported")?;
                 }
                 self.update_to_plan_ref(
                     &update.table,
                     &update.assignments,
-                    update_from.as_ref(),
+                    &from_clauses,
                     update.selection.as_ref(),
                     returning_clause_into_items(update.returning)?.as_deref(),
                     None,
@@ -4122,7 +4109,7 @@ impl SqlToRel<'_> {
         &self,
         table: &TableWithJoins,
         assignments: &[Assignment],
-        from: Option<&TableWithJoins>,
+        from: &[TableWithJoins],
         predicate_expr: Option<&SQLExpr>,
         returning: Option<&[SelectItem]>,
         view_target: Option<&ViewDmlTarget>,
@@ -4263,11 +4250,15 @@ impl SqlToRel<'_> {
             scan,
             view_target.map_or(&[], |target| target.row_restrictions.as_slice()),
         )?;
-        if let Some(from) = from {
+        // Each FROM item joins the target, as a FROM list's items join.
+        if !from.is_empty() {
             let old_outer_from_schema =
                 planner_context.set_outer_from_schema(Some(Arc::clone(scan.schema())));
-            let right = self.plan_table_with_joins_ref(from, &mut planner_context)?;
-            scan = LogicalPlanBuilder::from(scan).cross_join(right)?.build()?;
+            for from_table in from {
+                let right = self.plan_table_with_joins_ref(from_table, &mut planner_context)?;
+                scan = LogicalPlanBuilder::from(scan).cross_join(right)?.build()?;
+                planner_context.set_outer_from_schema(Some(Arc::clone(scan.schema())));
+            }
             planner_context.set_outer_from_schema(old_outer_from_schema);
         }
 

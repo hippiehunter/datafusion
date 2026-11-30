@@ -212,6 +212,25 @@ impl SqlToRel<'_> {
         right_plan: LogicalPlan,
         set_quantifier: SetQuantifier,
     ) -> Result<LogicalPlan> {
+        // INTERSECT and EXCEPT BY NAME match the right input's columns to the
+        // left's by name, then compare rows as the positional forms do.
+        let (right_plan, set_quantifier) = match (op, set_quantifier) {
+            (
+                SetOperator::Intersect | SetOperator::Except,
+                SetQuantifier::AllByName,
+            ) => (
+                Self::align_set_input_by_name(op, &left_plan, right_plan)?,
+                SetQuantifier::All,
+            ),
+            (
+                SetOperator::Intersect | SetOperator::Except,
+                SetQuantifier::ByName | SetQuantifier::DistinctByName,
+            ) => (
+                Self::align_set_input_by_name(op, &left_plan, right_plan)?,
+                SetQuantifier::Distinct,
+            ),
+            _ => (right_plan, set_quantifier),
+        };
         let (left_plan, right_plan) = self
             .context_provider
             .plan_set_operation_inputs(op, left_plan, right_plan)?;
@@ -270,6 +289,53 @@ impl SqlToRel<'_> {
                 not_impl_err!("{op} {quantifier} not implemented")
             }
         }
+    }
+
+    /// `right` with its columns in the order `left` names them: the input
+    /// a BY NAME set operation compares positionally. Both inputs must name
+    /// the same columns, each once.
+    fn align_set_input_by_name(
+        op: SetOperator,
+        left: &LogicalPlan,
+        right: LogicalPlan,
+    ) -> Result<LogicalPlan> {
+        let right_schema = Arc::clone(right.schema());
+        let left_names = left
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        let right_names = right_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        for name in &right_names {
+            if !left_names.contains(name) {
+                return plan_err!(
+                    "{op} BY NAME: column \"{name}\" of the right input has no column of that name on the left"
+                );
+            }
+        }
+        let mut projection = Vec::with_capacity(left_names.len());
+        for name in &left_names {
+            let mut positions = right_names
+                .iter()
+                .enumerate()
+                .filter(|(_, right_name)| *right_name == name);
+            let (Some((position, _)), None) = (positions.next(), positions.next()) else {
+                return plan_err!(
+                    "{op} BY NAME: column \"{name}\" of the left input must name exactly one column of the right"
+                );
+            };
+            let (qualifier, field) = right_schema.qualified_field(position);
+            projection.push(Expr::Column(Column::new(
+                qualifier.cloned(),
+                field.name(),
+            )));
+        }
+        LogicalPlanBuilder::from(right).project(projection)?.build()
     }
 
     /// `INTERSECT ALL` and `EXCEPT ALL`, which keep input multiplicity: a value
