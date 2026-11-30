@@ -1666,19 +1666,17 @@ impl SqlToRel<'_> {
                 },
             )?;
         }
-        let from_clauses = update.from.as_ref().map(|from| match from {
-            UpdateTableFromKind::AfterSet(from_clauses) => from_clauses.as_slice(),
-        });
-        if from_clauses.is_some_and(|from| from.len() > 1) {
-            return plan_err!("Multiple tables in UPDATE SET FROM not yet supported");
-        }
+        let from_clauses: &[TableWithJoins] = match &update.from {
+            Some(UpdateTableFromKind::AfterSet(items)) => items,
+            None => &[],
+        };
         if update.limit.is_some() {
             return not_impl_err!("Update-limit clause not supported");
         }
         self.update_to_plan_ref(
             &update.table,
             &update.assignments,
-            from_clauses.and_then(|from| from.first()),
+            from_clauses,
             update.selection.as_ref(),
             returning_clause_items(update.returning.as_ref()).filter(|_| plans_returning),
             None,
@@ -4696,7 +4694,7 @@ impl SqlToRel<'_> {
         &self,
         table: &TableWithJoins,
         assignments: &[Assignment],
-        from: Option<&TableWithJoins>,
+        from: &[TableWithJoins],
         predicate_expr: Option<&SQLExpr>,
         returning: Option<ReturningList<'_>>,
         view_target: Option<&ViewDmlTarget>,
@@ -4861,11 +4859,15 @@ impl SqlToRel<'_> {
             scan,
             view_target.map_or(&[], |target| target.row_restrictions.as_slice()),
         )?;
-        if let Some(from) = from {
+        // Each FROM item joins the target, as a FROM list's items join.
+        if !from.is_empty() {
             let old_outer_from_schema =
                 planner_context.set_outer_from_schema(Some(Arc::clone(scan.schema())));
-            let right = self.plan_table_with_joins_ref(from, &mut planner_context)?;
-            scan = LogicalPlanBuilder::from(scan).cross_join(right)?.build()?;
+            for from_table in from {
+                let right = self.plan_table_with_joins_ref(from_table, &mut planner_context)?;
+                scan = LogicalPlanBuilder::from(scan).cross_join(right)?.build()?;
+                planner_context.set_outer_from_schema(Some(Arc::clone(scan.schema())));
+            }
             planner_context.set_outer_from_schema(old_outer_from_schema);
         }
         let (joined, rule_rows) =

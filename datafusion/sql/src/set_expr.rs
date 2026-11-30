@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::planner::{PlannerContext, SqlToRel};
 use datafusion_common::{
-    Column, DataFusionError, Diagnostic, JoinType, NullEquality, Result, ScalarValue,
-    Span, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DataFusionError, Diagnostic, JoinType, NullEquality, Result, Span,
+    not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::logical_plan::builder::requalify_sides_if_needed;
@@ -229,24 +230,24 @@ impl SqlToRel<'_> {
             SetOperator::Minus => SetOperator::Except,
             op => op,
         };
-        // INTERSECT and EXCEPT match their inputs by position. BY NAME lines
-        // the inputs up by column name first, as UNION BY NAME does, and is
-        // the positional operation from there on.
-        let (left_plan, right_plan, set_quantifier) = match (op, set_quantifier) {
+        // INTERSECT and EXCEPT BY NAME match the right input's columns to the
+        // left's by name, then compare rows as the positional forms do.
+        let (right_plan, set_quantifier) = match (op, set_quantifier) {
+            (
+                SetOperator::Intersect | SetOperator::Except,
+                SetQuantifier::AllByName,
+            ) => (
+                Self::align_set_input_by_name(op, &left_plan, right_plan)?,
+                SetQuantifier::All,
+            ),
             (
                 SetOperator::Intersect | SetOperator::Except,
                 SetQuantifier::ByName | SetQuantifier::DistinctByName,
-            ) => {
-                let (left_plan, right_plan) =
-                    set_operation_inputs_by_name(left_plan, right_plan)?;
-                (left_plan, right_plan, SetQuantifier::Distinct)
-            }
-            (SetOperator::Intersect | SetOperator::Except, SetQuantifier::AllByName) => {
-                let (left_plan, right_plan) =
-                    set_operation_inputs_by_name(left_plan, right_plan)?;
-                (left_plan, right_plan, SetQuantifier::All)
-            }
-            _ => (left_plan, right_plan, set_quantifier),
+            ) => (
+                Self::align_set_input_by_name(op, &left_plan, right_plan)?,
+                SetQuantifier::Distinct,
+            ),
+            _ => (right_plan, set_quantifier),
         };
         let (left_plan, right_plan) = self
             .context_provider
@@ -306,6 +307,50 @@ impl SqlToRel<'_> {
                 not_impl_err!("{op} {quantifier} not implemented")
             }
         }
+    }
+
+    /// `right` with its columns in the order `left` names them: the input
+    /// a BY NAME set operation compares positionally. Both inputs must name
+    /// the same columns, each once.
+    fn align_set_input_by_name(
+        op: SetOperator,
+        left: &LogicalPlan,
+        right: LogicalPlan,
+    ) -> Result<LogicalPlan> {
+        let right_schema = right.schema();
+        let mut positions = HashMap::with_capacity(right_schema.fields().len());
+        for (i, field) in right_schema.fields().iter().enumerate() {
+            let name = field.name().as_str();
+            if positions.insert(name, i).is_some() {
+                return plan_err!("{op} BY NAME: duplicate right column \"{name}\"");
+            }
+        }
+        let left_fields = left.schema().fields();
+        let aligned = left_fields.iter().map(|f| f.name()).eq(
+            right_schema.fields().iter().map(|f| f.name()),
+        );
+        let mut projection = Vec::with_capacity(if aligned { 0 } else { left_fields.len() });
+        for field in left_fields {
+            let name = field.name().as_str();
+            let Some(i) = positions.remove(name) else {
+                return plan_err!(
+                    "{op} BY NAME: column \"{name}\" of the left input must name exactly one column of the right"
+                );
+            };
+            if !aligned {
+                let (qualifier, field) = right_schema.qualified_field(i);
+                projection.push(Expr::Column(Column::new(qualifier.cloned(), field.name())));
+            }
+        }
+        if let Some(name) = positions.into_keys().min() {
+            return plan_err!(
+                "{op} BY NAME: column \"{name}\" of the right input has no column of that name on the left"
+            );
+        }
+        if aligned {
+            return Ok(right);
+        }
+        LogicalPlanBuilder::from(right).project(projection)?.build()
     }
 
     /// `INTERSECT ALL` and `EXCEPT ALL`, which keep input multiplicity: a value
@@ -373,41 +418,6 @@ impl SqlToRel<'_> {
             .project(result_columns)?
             .build()
     }
-}
-
-/// The inputs of an `INTERSECT` or `EXCEPT` `BY NAME` with their columns lined
-/// up by name, as `UNION BY NAME` lines its inputs up: each produces the left
-/// input's columns in the left input's order, then the columns only the right
-/// input has, and reads NULL for a column it does not have.
-fn set_operation_inputs_by_name(
-    left_plan: LogicalPlan,
-    right_plan: LogicalPlan,
-) -> Result<(LogicalPlan, LogicalPlan)> {
-    let mut names: Vec<String> = vec![];
-    for field in left_plan
-        .schema()
-        .fields()
-        .iter()
-        .chain(right_plan.schema().fields().iter())
-    {
-        if !names.contains(field.name()) {
-            names.push(field.name().clone());
-        }
-    }
-    let by_name = |plan: LogicalPlan| {
-        let columns = names
-            .iter()
-            .map(|name| {
-                if plan.schema().has_column_with_unqualified_name(name) {
-                    Expr::Column(Column::from_name(name))
-                } else {
-                    Expr::Literal(ScalarValue::Null, None).alias(name)
-                }
-            })
-            .collect::<Vec<_>>();
-        LogicalPlanBuilder::from(plan).project(columns)?.build()
-    };
-    Ok((by_name(left_plan)?, by_name(right_plan)?))
 }
 
 /// The window function that numbers the duplicates of a value within its own

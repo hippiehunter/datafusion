@@ -2991,6 +2991,11 @@ fn mutation_target_reads_preserve_authored_columns_and_subquery_scope() {
             vec!["age", "id", "last_name"],
         ),
         (
+            "UPDATE person AS p SET last_name = s.last_name FROM person AS s, orders AS o \
+             WHERE p.id = o.customer_id AND s.id = p.id",
+            vec!["id"],
+        ),
+        (
             "DELETE FROM person AS p USING orders AS o WHERE p.id = o.customer_id RETURNING p.last_name",
             vec!["id", "last_name"],
         ),
@@ -10680,6 +10685,11 @@ mod planner_recorded_facts {
                     .collect::<Vec<_>>();
                 assert_eq!(names, ["id", "age"], "{sql}");
             }
+            let mismatched = format!(
+                "SELECT id, age FROM person {op} BY NAME SELECT id, state FROM person"
+            );
+            let error = plan_in(&mismatched, definition_state()).unwrap_err();
+            assert!(error.to_string().contains("BY NAME"), "{error}");
         }
         Ok(())
     }
