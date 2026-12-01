@@ -875,6 +875,29 @@ impl OptimizerRule for PushDownFilter {
                 insert_below(LogicalPlan::Sort(sort), new_filter)
             }
             LogicalPlan::SubqueryAlias(subquery_alias) => {
+                // A table alias names the scan beneath it, and a scan takes
+                // no volatile predicate: one pushed beneath the alias would
+                // stay a filter between the alias and its scan, so it stays
+                // above the alias, where it is evaluated for the same rows.
+                let (push_predicates, keep_predicates): (Vec<_>, Vec<_>) =
+                    if subquery_alias.is_table_alias() {
+                        split_conjunction_owned(filter.predicate)
+                            .into_iter()
+                            .partition(|expr| !expr.is_volatile())
+                    } else {
+                        (split_conjunction_owned(filter.predicate), Vec::new())
+                    };
+                let Some(push_predicate) = conjunction(push_predicates) else {
+                    let Some(predicate) = conjunction(keep_predicates) else {
+                        return internal_err!(
+                            "push_down_filter: filter over an alias lost its predicate"
+                        );
+                    };
+                    return Ok(Transformed::no(LogicalPlan::Filter(Filter::try_new(
+                        predicate,
+                        Arc::new(LogicalPlan::SubqueryAlias(subquery_alias)),
+                    )?)));
+                };
                 let mut replace_map = HashMap::new();
                 for (i, (qualifier, field)) in
                     subquery_alias.input.schema().iter().enumerate()
@@ -886,13 +909,20 @@ impl OptimizerRule for PushDownFilter {
                         Expr::Column(Column::new(qualifier.cloned(), field.name())),
                     );
                 }
-                let new_predicate = replace_cols_by_name(filter.predicate, &replace_map)?;
+                let new_predicate = replace_cols_by_name(push_predicate, &replace_map)?;
 
                 let new_filter = LogicalPlan::Filter(Filter::try_new(
                     new_predicate,
                     Arc::clone(&subquery_alias.input),
                 )?);
-                insert_below(LogicalPlan::SubqueryAlias(subquery_alias), new_filter)
+                insert_below(LogicalPlan::SubqueryAlias(subquery_alias), new_filter)?
+                    .map_data(|new_plan| {
+                        if let Some(predicate) = conjunction(keep_predicates) {
+                            make_filter(predicate, Arc::new(new_plan))
+                        } else {
+                            Ok(new_plan)
+                        }
+                    })
             }
             LogicalPlan::Projection(projection) => {
                 let predicates = split_conjunction_owned(filter.predicate.clone());
@@ -4068,6 +4098,30 @@ mod tests {
         Projection: test.a, test.b
           Filter: TestScalarUDF() > Float64(0.1)
             TableScan: test
+        "
+        )
+    }
+
+    /// A volatile predicate stays above a table alias; what a scan takes
+    /// goes beneath it.
+    #[test]
+    fn test_volatile_predicate_stays_above_a_table_alias() -> Result<()> {
+        // SELECT t.a FROM test AS t WHERE TestScalarUDF() > 0.1 AND t.a > 5
+        let fun = ScalarUDF::new_from_impl(TestScalarUDF {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        });
+        let expr = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]));
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .alias("t")?
+            .filter(expr.gt(lit(0.1)).and(col("t.a").gt(lit(5_i64))))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: TestScalarUDF() > Float64(0.1)
+          SubqueryAlias: t
+            TableScan: test, full_filters=[test.a > Int64(5)]
         "
         )
     }
