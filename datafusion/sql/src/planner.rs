@@ -430,6 +430,30 @@ impl Default for PlannerContext {
     }
 }
 
+/// The columns a reference may name when it reads `nearer` first and then
+/// `farther`: every column of `nearer`, and each column of `farther` that
+/// `nearer` does not hide. A relation of `nearer` hides every column of a
+/// relation of the same name in `farther`, and a column without a relation is
+/// hidden by any column of its name, so a column of both is one column, read
+/// as `nearer` has it.
+pub(crate) fn columns_in_reach(
+    nearer: &DFSchema,
+    farther: &DFSchema,
+) -> Result<DFSchema> {
+    let reached = farther
+        .iter()
+        .filter(|(qualifier, field)| match qualifier {
+            Some(relation) => !nearer.iter().any(|(known, _)| known == Some(*relation)),
+            None => !nearer.iter().any(|(_, known)| known.name() == field.name()),
+        })
+        .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+        .collect::<Vec<_>>();
+    let reached = DFSchema::new_with_metadata(reached, farther.metadata().clone())?;
+    let mut columns = nearer.clone();
+    columns.merge(&reached);
+    Ok(columns)
+}
+
 impl PlannerContext {
     /// Create an empty PlannerContext
     pub fn new() -> Self {
@@ -894,12 +918,15 @@ impl PlannerContext {
         schema
     }
 
-    /// Extends the FROM schema, returning the existing one, if any
+    /// Extends the FROM schema with the columns of `schema`, the FROM items
+    /// joined so far. A relation of `schema` replaces what the FROM schema
+    /// held of it: an outer join between the two readings makes its columns
+    /// nullable and leaves them the same columns.
     pub fn extend_outer_from_schema(&mut self, schema: &DFSchemaRef) -> Result<()> {
-        match self.outer_from_schema.as_mut() {
-            Some(from_schema) => Arc::make_mut(from_schema).merge(schema),
-            None => self.outer_from_schema = Some(Arc::clone(schema)),
-        };
+        self.outer_from_schema = Some(match self.outer_from_schema.take() {
+            Some(from_schema) => Arc::new(columns_in_reach(schema, &from_schema)?),
+            None => Arc::clone(schema),
+        });
         Ok(())
     }
 
@@ -2150,4 +2177,66 @@ fn expr_to_i64(expr: &sqlparser::ast::Expr) -> Result<i64> {
 
 fn expr_to_i64_string(expr: &sqlparser::ast::Expr) -> String {
     expr_to_i64(expr).map_or_else(|_| "1".to_string(), |v| v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn columns(schema: &DFSchema) -> Vec<(String, bool)> {
+        schema
+            .iter()
+            .map(|(qualifier, field)| {
+                let relation = qualifier.map_or(String::new(), |name| format!("{name}."));
+                (format!("{relation}{}", field.name()), field.is_nullable())
+            })
+            .collect()
+    }
+
+    fn relation(name: &str, fields: Vec<Field>) -> Result<DFSchema> {
+        DFSchema::try_from_qualified_schema(name, &Schema::new(fields))
+    }
+
+    /// A `LATERAL` item written after `t1 FULL JOIN t2` reads `t1` as the
+    /// join leaves it. What was reached of `t1` before the join is the same
+    /// relation, so its columns are reached once, nullable.
+    #[test]
+    fn a_relation_joined_since_is_reached_as_the_join_leaves_it() -> Result<()> {
+        let before = relation("t1", vec![Field::new("id", DataType::Int32, false)])?;
+        let mut after = relation("t1", vec![Field::new("id", DataType::Int32, true)])?;
+        after.merge(&relation(
+            "t2",
+            vec![Field::new("id", DataType::Int32, true)],
+        )?);
+        let reached = columns_in_reach(&after, &before)?;
+        assert_eq!(
+            columns(&reached),
+            vec![("t1.id".to_string(), true), ("t2.id".to_string(), true)]
+        );
+        Ok(())
+    }
+
+    /// A relation of a nearer level hides every column of one of the same
+    /// name farther out, the ones it has no column of that name for included.
+    #[test]
+    fn a_nearer_relation_hides_a_farther_one_of_its_name() -> Result<()> {
+        let nearer = relation("t1", vec![Field::new("a", DataType::Int32, true)])?;
+        let mut farther = relation(
+            "t1",
+            vec![
+                Field::new("a", DataType::Utf8, false),
+                Field::new("b", DataType::Int32, false),
+            ],
+        )?;
+        farther.merge(&relation(
+            "t3",
+            vec![Field::new("a", DataType::Int32, false)],
+        )?);
+        let reached = columns_in_reach(&nearer, &farther)?;
+        assert_eq!(
+            columns(&reached),
+            vec![("t1.a".to_string(), true), ("t3.a".to_string(), false)]
+        );
+        Ok(())
+    }
 }

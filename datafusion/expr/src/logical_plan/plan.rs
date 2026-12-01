@@ -4892,8 +4892,23 @@ fn calc_func_dependencies_for_project(
     exprs: &[Expr],
     input: &LogicalPlan,
 ) -> Result<FunctionalDependencies> {
+    /// The place of an output column that is no input column. It equals no
+    /// input column's index, so no dependence is carried to it.
+    const COMPUTED: usize = usize::MAX;
+
     let input_fields = input.schema().field_names();
-    // Calculate expression indices (if present) in the input schema.
+    let input_column = |name: &str| {
+        input_fields
+            .iter()
+            .position(|item| item == name)
+            .unwrap_or(COMPUTED)
+    };
+    // The input column each output column is, by output position. A
+    // dependence of the input holds between the output columns at the
+    // positions of its input columns, so every output column takes one
+    // position here, a computed one included: left out, it would move each
+    // column after it one position down, and a dependence would be carried to
+    // a column it says nothing about.
     let proj_indices = exprs
         .iter()
         .map(|expr| match expr {
@@ -4909,31 +4924,17 @@ fn calc_func_dependencies_for_project(
                 Ok::<_, DataFusionError>(
                     wildcard_fields
                         .into_iter()
-                        .filter_map(|(qualifier, f)| {
+                        .map(|(qualifier, f)| {
                             let flat_name = qualifier
                                 .map(|t| format!("{}.{}", t, f.name()))
                                 .unwrap_or_else(|| f.name().clone());
-                            input_fields.iter().position(|item| *item == flat_name)
+                            input_column(&flat_name)
                         })
                         .collect::<Vec<_>>(),
                 )
             }
-            Expr::Alias(alias) => {
-                let name = format!("{}", alias.expr);
-                Ok(input_fields
-                    .iter()
-                    .position(|item| *item == name)
-                    .map(|i| vec![i])
-                    .unwrap_or(vec![]))
-            }
-            _ => {
-                let name = format!("{expr}");
-                Ok(input_fields
-                    .iter()
-                    .position(|item| *item == name)
-                    .map(|i| vec![i])
-                    .unwrap_or(vec![]))
-            }
+            Expr::Alias(alias) => Ok(vec![input_column(&format!("{}", alias.expr))]),
+            _ => Ok(vec![input_column(&format!("{expr}"))]),
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
@@ -5590,6 +5591,24 @@ mod tests {
             Field::new("state", DataType::Utf8, false),
             Field::new("salary", DataType::Int32, false),
         ])
+    }
+
+    /// A grouped input is unique in its grouping column. Projected after a
+    /// computed column, that column is at the second output position, and
+    /// the output is unique in that position and not in the first.
+    #[test]
+    fn a_projected_dependence_follows_its_column_past_a_computed_column() -> Result<()> {
+        let grouped = table_scan(Some("employee_csv"), &employee_schema(), None)?
+            .aggregate(vec![col("state")], Vec::<Expr>::new())?
+            .project(vec![lit(1).alias("constant"), col("state").alias("key")])?
+            .build()?;
+        let dependencies = grouped.schema().functional_dependencies();
+        let sources = dependencies
+            .iter()
+            .map(|dependence| dependence.source_indices.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, vec![vec![1]]);
+        Ok(())
     }
 
     fn display_plan() -> Result<LogicalPlan> {

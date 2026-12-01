@@ -32,6 +32,7 @@ use crate::planner::{
     ContextProvider, FUNCTION_SCALAR_COLUMN_METADATA_KEY, PlannedRelation, PlannerContext,
     RelationPlannerContext,
     RelationPlanning, SqlToRel, TableSampleMethod as LogicalTableSampleMethod,
+    columns_in_reach,
 };
 
 use arrow::datatypes::{DataType, Field};
@@ -1077,11 +1078,10 @@ impl SqlToRel<'_> {
             .set_outer_from_schema(None)
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
         let new_query_schema = match planner_context.outer_query_schema() {
-            Some(old_query_schema) => {
-                let mut new_query_schema = old_from_schema.as_ref().clone();
-                new_query_schema.merge(old_query_schema);
-                Some(Arc::new(new_query_schema))
-            }
+            Some(old_query_schema) => Some(Arc::new(columns_in_reach(
+                old_from_schema.as_ref(),
+                old_query_schema,
+            )?)),
             None => Some(Arc::clone(&old_from_schema)),
         };
         let old_query_schema = planner_context.set_outer_query_schema(new_query_schema);
