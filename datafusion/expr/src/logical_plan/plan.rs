@@ -1779,19 +1779,33 @@ impl LogicalPlan {
                     Distinct::On(DistinctOn {
                         on_expr,
                         select_expr,
+                        sort_expr: ordering,
                         ..
                     }) => {
                         let input = self.only_input(inputs)?;
-                        let sort_expr = expr.split_off(on_expr.len() + select_expr.len());
+                        let sorted = expr.split_off(on_expr.len() + select_expr.len());
                         let select_expr = expr.split_off(on_expr.len());
-                        assert!(
-                            sort_expr.is_empty(),
-                            "with_new_exprs for Distinct does not support sort expressions"
-                        );
+                        // The new expressions are the ordering's in its
+                        // order, and each keeps the direction and the place
+                        // of NULLs the item it replaces has.
+                        let items = ordering.as_ref().map_or(0, Vec::len);
+                        if sorted.len() != items {
+                            return internal_err!(
+                                "DISTINCT ON has {items} ordering items and was given {} expressions for them",
+                                sorted.len()
+                            );
+                        }
+                        let sort_expr = ordering.as_ref().map(|ordering| {
+                            ordering
+                                .iter()
+                                .zip(sorted)
+                                .map(|(item, expr)| item.with_expr(expr))
+                                .collect()
+                        });
                         Distinct::On(DistinctOn::try_new(
                             expr,
                             select_expr,
-                            None, // no sort expressions accepted
+                            sort_expr,
                             Arc::new(input),
                         )?)
                     }
@@ -6683,6 +6697,43 @@ mod tests {
             .build()?;
         let inputs = plan.inputs().into_iter().cloned().collect();
         assert_eq!(plan.with_new_exprs(plan.expressions(), inputs)?, plan);
+        Ok(())
+    }
+
+    /// A `DISTINCT ON` rebuilt from its own expressions is itself, and
+    /// rebuilt from others keeps each ordering item's direction and place of
+    /// NULLs.
+    #[test]
+    fn distinct_on_keeps_its_ordering_through_with_new_exprs() -> Result<()> {
+        let ordered = |key: Expr, tie: Expr| -> Result<LogicalPlan> {
+            table_scan(Some("employee_csv"), &employee_schema(), None)?
+                .distinct_on(
+                    vec![key.clone()],
+                    vec![col("id")],
+                    Some(vec![key.sort(true, false), tie.sort(false, true)]),
+                )?
+                .build()
+        };
+        let plan = ordered(col("state"), col("salary"))?;
+        let inputs: Vec<LogicalPlan> = plan.inputs().into_iter().cloned().collect();
+        assert_eq!(
+            plan.with_new_exprs(plan.expressions(), inputs.clone())?,
+            plan
+        );
+
+        let other = vec![
+            col("last_name"),
+            col("id"),
+            col("last_name"),
+            col("first_name"),
+        ];
+        assert_eq!(
+            plan.with_new_exprs(other, inputs.clone())?,
+            ordered(col("last_name"), col("first_name"))?
+        );
+
+        let too_few = vec![col("state"), col("id"), col("state")];
+        assert!(plan.with_new_exprs(too_few, inputs).is_err());
         Ok(())
     }
 
