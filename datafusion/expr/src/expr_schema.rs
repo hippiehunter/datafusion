@@ -25,6 +25,7 @@ use crate::type_coercion::functions::{
     data_types_with_scalar_udf, fields_with_aggregate_udf, fields_with_window_udf,
 };
 use crate::udf::ReturnFieldArgs;
+use crate::logical_plan::builder::{DEDUPLICATED_OUTPUT_NAME_METADATA_KEY, REPEATED_RESULT_LABEL};
 use crate::logical_plan::unnested_list_metadata;
 use crate::{LogicalPlan, Projection, Signature, Subquery, WindowFunctionDefinition, utils};
 use arrow::compute::can_cast_types;
@@ -532,7 +533,14 @@ impl ExprSchemable for Expr {
                 // The aliased expression's field is derived once: deriving
                 // it again for its metadata doubles the work at every alias
                 // of a nested expression.
-                let field = expr.to_field(schema).map(|(_, f)| f)?;
+                let mut field = expr.to_field(schema).map(|(_, f)| f)?;
+                // A new alias owns its result label, even an authored alias
+                // spelled exactly like its input's internal disambiguator.
+                if field.metadata().contains_key(DEDUPLICATED_OUTPUT_NAME_METADATA_KEY) {
+                    let inherited = Arc::make_mut(&mut field).metadata_mut();
+                    inherited.remove(DEDUPLICATED_OUTPUT_NAME_METADATA_KEY);
+                    inherited.remove(REPEATED_RESULT_LABEL);
+                }
                 let mut combined_metadata = FieldMetadata::from(field.metadata());
                 if let Some(metadata) = metadata {
                     combined_metadata.extend(metadata.clone());

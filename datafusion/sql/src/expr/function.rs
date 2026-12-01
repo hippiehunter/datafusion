@@ -882,7 +882,7 @@ impl SqlToRel<'_> {
                 .then(|| srf_args.clone());
             let expanded = match self
                 .context_provider
-                .plan_set_returning_function(&name, &srf_args, schema, None)?
+                .plan_set_returning_function(&name, &srf_args, schema, None, None)?
             {
                 Some(crate::planner::SetReturningColumns::Lists(columns)) => {
                     self.set_returning_expr(&name, columns)?

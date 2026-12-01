@@ -249,7 +249,7 @@ impl SqlToRel<'_> {
         if is_set_returning
             && let Some(expansion) = self
                 .context_provider
-                .plan_set_returning_function(&name, &args, &schema, None)?
+                .plan_set_returning_function(&name, &args, &schema, None, None)?
         {
             let columns = match expansion {
                 crate::planner::SetReturningColumns::Lists(columns) => columns,

@@ -475,6 +475,8 @@ impl UserDefinedLogicalNodeCore for AliasedRelation {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FunctionRelationCall {
     pub name: String,
+    /// The overload selected by the provider, if the call binds a user routine.
+    pub function: Option<Arc<ScalarUDF>>,
     pub args: Vec<Expr>,
     pub column_definitions: Vec<FieldRef>,
 }

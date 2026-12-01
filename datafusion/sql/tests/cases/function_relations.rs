@@ -31,7 +31,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DFSchema, DataFusionError, DataFusionSqlStateError, Result, TableReference,
 };
-use datafusion_expr::logical_plan::builder::LogicalTableSource;
+use datafusion_expr::logical_plan::builder::{LogicalTableSource, projection_output_name};
 use datafusion_expr::{
     AggregateUDF, Expr, JoinType, LogicalPlan, ScalarUDF, TableSource, WindowUDF,
 };
@@ -66,16 +66,6 @@ impl ContextProvider for UnnestProvider {
 
     fn is_set_returning_function(&self, name: &str) -> bool {
         name == "unnest"
-    }
-
-    fn plan_set_returning_function(
-        &self,
-        _name: &str,
-        _args: &[Expr],
-        _schema: &DFSchema,
-        _column_definitions: Option<&[arrow::datatypes::FieldRef]>,
-    ) -> Result<Option<SetReturningColumns>> {
-        Ok(None)
     }
 
     /// `TABLE(collection)` over an array: its elements, as the column
@@ -166,7 +156,7 @@ fn column_names(plan: &LogicalPlan) -> Vec<String> {
     plan.schema()
         .fields()
         .iter()
-        .map(|field| field.name().clone())
+        .map(|field| projection_output_name(field).to_owned())
         .collect()
 }
 
@@ -266,6 +256,13 @@ fn output_columns_follow_postgresql_naming() {
         (
             format!("SELECT x, x.x FROM unnest_table, unnest({ARRAY}) AS x"),
             vec!["x", "x"],
+        ),
+        (
+            format!(
+                "SELECT s.* FROM (SELECT x.x AS x, x.x AS \"x:1\" \
+                 FROM unnest_table, unnest({ARRAY}) AS x) s"
+            ),
+            vec!["x", "x:1"],
         ),
         (
             format!("SELECT u.* FROM unnest_table, unnest({ARRAY}) WITH ORDINALITY AS u"),

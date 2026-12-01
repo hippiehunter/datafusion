@@ -302,13 +302,14 @@ impl SqlToRel<'_> {
                     Ok(Arc::new(field.as_ref().clone().with_name(name)))
                 })
                 .collect::<Result<Vec<FieldRef>>>()?;
-            if self.context_provider.plans_definitions_as_written() {
-                definition_calls.push(FunctionRelationCall {
+            let mut definition = self.context_provider.plans_definitions_as_written().then(|| {
+                FunctionRelationCall {
                     name: resolved_name.clone(),
+                    function: None,
                     args: args.clone(),
                     column_definitions: column_definitions.clone(),
-                });
-            }
+                }
+            });
             // A multi-argument `unnest` is one `unnest` of each argument, each
             // argument planned once above: every one-argument overload, a
             // record-returning one included, composes in the shared `Unnest`.
@@ -323,6 +324,9 @@ impl SqlToRel<'_> {
                     &args,
                     argument_schema,
                     Some(&column_definitions),
+                    // Multi-argument unnest is retained as written, not as
+                    // the last of its one-argument expansions.
+                    definition.as_mut().filter(|_| !expands),
                 )? {
                     Some(SetReturningColumns::Lists(output)) => {
                         for (column, list) in output {
@@ -356,10 +360,17 @@ impl SqlToRel<'_> {
                         }
                     }
                     None if single_call => {
-                        return self.plan_table_source_relation(
+                        let source = self.context_provider.get_table_function_source_with_columns(
                             &resolved_name,
-                            name,
                             args,
+                            argument_schema,
+                            &column_definitions,
+                            definition.as_mut(),
+                        )?;
+                        return self.plan_table_source_relation(
+                            source,
+                            name,
+                            definition,
                             &column_definitions,
                             with_ordinality,
                             alias,
@@ -372,6 +383,7 @@ impl SqlToRel<'_> {
                     }
                 }
             }
+            definition_calls.extend(definition);
         }
         let Some(relation_name) = relation_name else {
             return plan_err!("ROWS FROM needs at least one function");
@@ -579,27 +591,13 @@ impl SqlToRel<'_> {
     /// A function the provider plans as a table source of its own.
     fn plan_table_source_relation(
         &self,
-        resolved_name: &str,
+        provider: Arc<dyn datafusion_expr::TableSource>,
         name: &str,
-        args: Vec<Expr>,
+        definition_call: Option<FunctionRelationCall>,
         column_definitions: &[FieldRef],
         with_ordinality: bool,
         alias: Option<TableAlias>,
     ) -> Result<(LogicalPlan, Option<TableAlias>)> {
-        let definition_call = self.context_provider.plans_definitions_as_written().then(|| {
-            FunctionRelationCall {
-                name: resolved_name.to_owned(),
-                args: args.clone(),
-                column_definitions: column_definitions.to_vec(),
-            }
-        });
-        let provider = self
-            .context_provider
-            .get_table_function_source_with_columns(
-                resolved_name,
-                args,
-                column_definitions,
-            )?;
         let mut plan = if let Some(inline_plan) = provider.get_logical_plan() {
             let inline_plan = inline_plan.into_owned();
             if inline_plan.all_out_ref_exprs().is_empty() {
