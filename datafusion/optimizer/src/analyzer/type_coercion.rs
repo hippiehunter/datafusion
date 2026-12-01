@@ -150,6 +150,21 @@ fn analyze_internal(
     // select t2.c2 from t1 where t1.c1 in (select t2.c1 from t2 where t2.c2=t1.c3)
     schema.merge(external_schema);
 
+    // A join's right input that reads its left input, a LATERAL item, reads
+    // the left input's columns as they are typed now.
+    let plan = match plan {
+        LogicalPlan::Join(mut join) => {
+            let right = coerced_over_current_outer_types(
+                Arc::unwrap_or_clone(join.right),
+                join.left.schema(),
+                set_operation_inputs_as_written,
+            )?;
+            join.right = Arc::new(right);
+            LogicalPlan::Join(join)
+        }
+        other => other,
+    };
+
     // Coerce filter predicates to boolean (handles `WHERE NULL`)
     let plan = if let LogicalPlan::Filter(mut filter) = plan {
         filter.predicate = filter.predicate.cast_to(&DataType::Boolean, &schema)?;
@@ -176,6 +191,115 @@ fn analyze_internal(
     .map_data(|plan| plan.recompute_schema())
 }
 
+/// `subquery`, whose operators are coerced already, with each outer reference
+/// to a column of `outer` typed as that column is now, and coerced again from
+/// its leaves if a reference's type changed.
+///
+/// The binder records a column's type in each outer reference to it. The
+/// coercion of the block that computes the column can change that type
+/// afterwards: a `CASE` or a `UNION` of two integer widths takes the wider.
+fn coerced_over_current_outer_types(
+    subquery: LogicalPlan,
+    outer: &DFSchema,
+    set_operation_inputs_as_written: bool,
+) -> Result<LogicalPlan> {
+    let typed = with_current_outer_types(subquery, outer, &mut Vec::new())?;
+    if !typed.transformed {
+        return Ok(typed.data);
+    }
+    let empty_schema = DFSchema::empty();
+    typed
+        .data
+        .transform_up_with_subqueries(|plan| {
+            analyze_internal(&empty_schema, plan, set_operation_inputs_as_written)
+        })
+        .map(|coerced| coerced.data)
+}
+
+/// `plan` with each outer reference to a column of `outer` carrying the
+/// column's current field, where its type differs from the one the reference
+/// carries.
+///
+/// `nearer` holds the columns of the blocks between `plan` and `outer`,
+/// outermost first: the inputs of an operator of `plan` for the subqueries
+/// its expressions hold, and a join's left input for its right. A reference
+/// to a column one of them has belongs to that block and is left as it is.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn with_current_outer_types(
+    plan: LogicalPlan,
+    outer: &DFSchema,
+    nearer: &mut Vec<DFSchema>,
+) -> Result<Transformed<LogicalPlan>> {
+    let inputs_typed = match plan {
+        LogicalPlan::Join(mut join) => {
+            let left =
+                with_current_outer_types(Arc::unwrap_or_clone(join.left), outer, nearer)?;
+            nearer.push(left.data.schema().as_ref().clone());
+            let right =
+                with_current_outer_types(Arc::unwrap_or_clone(join.right), outer, nearer);
+            nearer.pop();
+            let right = right?;
+            let transformed = left.transformed || right.transformed;
+            join.left = Arc::new(left.data);
+            join.right = Arc::new(right.data);
+            Transformed::new_transformed(LogicalPlan::Join(join), transformed)
+        }
+        other => {
+            other.map_children(|input| with_current_outer_types(input, outer, nearer))?
+        }
+    };
+    let typed = |expr: Expr, nearer: &[DFSchema]| {
+        expr.transform_up(|node| match node {
+            Expr::OuterReferenceColumn(field, column) => {
+                if nearer.iter().any(|block| block.has_column(&column)) {
+                    return Ok(Transformed::no(Expr::OuterReferenceColumn(
+                        field, column,
+                    )));
+                }
+                match outer.qualified_field_from_column(&column) {
+                    Ok((_, current)) if current.data_type() != field.data_type() => {
+                        Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                            Arc::clone(current),
+                            column,
+                        )))
+                    }
+                    _ => Ok(Transformed::no(Expr::OuterReferenceColumn(field, column))),
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })
+    };
+    let inputs_were_typed = inputs_typed.transformed;
+    let own_typed = match inputs_typed.data {
+        // The references a subquery lists are those its operators hold.
+        LogicalPlan::Subquery(mut subquery) => {
+            let mut transformed = false;
+            let mut listed = Vec::with_capacity(subquery.outer_ref_columns.len());
+            for reference in subquery.outer_ref_columns {
+                let reference = typed(reference, nearer)?;
+                transformed |= reference.transformed;
+                listed.push(reference.data);
+            }
+            subquery.outer_ref_columns = listed;
+            Transformed::new_transformed(LogicalPlan::Subquery(subquery), transformed)
+        }
+        other => other.map_expressions(|expr| typed(expr, nearer))?,
+    };
+    let own_were_typed = own_typed.transformed;
+    let block = merge_schema(&own_typed.data.inputs());
+    nearer.push(block);
+    let subqueries_typed = own_typed
+        .data
+        .map_subqueries(|subquery| with_current_outer_types(subquery, outer, nearer));
+    nearer.pop();
+    let subqueries_typed = subqueries_typed?;
+    let transformed = inputs_were_typed || own_were_typed || subqueries_typed.transformed;
+    Ok(Transformed::new_transformed(
+        subqueries_typed.data,
+        transformed,
+    ))
+}
+
 /// Rewrite expressions to apply type coercion.
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
@@ -191,6 +315,23 @@ impl<'a> TypeCoercionRewriter<'a> {
             schema,
             set_operation_inputs_as_written: false,
         }
+    }
+
+    /// The plan of a subquery written in an expression over this rewriter's
+    /// schema, coerced.
+    ///
+    /// The subquery's operators were coerced before the block that encloses
+    /// it. Where that block's coercion has since changed the type of a column
+    /// the subquery reads, its outer references are typed again and its
+    /// operators coerced again over them.
+    fn analyze_subquery(&self, subquery: Arc<LogicalPlan>) -> Result<LogicalPlan> {
+        let as_written = self.set_operation_inputs_as_written;
+        let subquery = coerced_over_current_outer_types(
+            Arc::unwrap_or_clone(subquery),
+            self.schema,
+            as_written,
+        )?;
+        analyze_internal(self.schema, subquery, as_written).map(|analyzed| analyzed.data)
     }
 
     /// Coerce the [`LogicalPlan`].
@@ -367,12 +508,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 outer_ref_columns,
                 spans,
             }) => {
-                let new_plan = analyze_internal(
-                    self.schema,
-                    Arc::unwrap_or_clone(subquery),
-                    self.set_operation_inputs_as_written,
-                )?
-                .data;
+                let new_plan = self.analyze_subquery(subquery)?;
                 Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
                     subquery: Arc::new(new_plan),
                     outer_ref_columns,
@@ -380,12 +516,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 })))
             }
             Expr::Exists(Exists { subquery, negated }) => {
-                let new_plan = analyze_internal(
-                    self.schema,
-                    Arc::unwrap_or_clone(subquery.subquery),
-                    self.set_operation_inputs_as_written,
-                )?
-                .data;
+                let new_plan = self.analyze_subquery(subquery.subquery)?;
                 Ok(Transformed::yes(Expr::Exists(Exists {
                     subquery: Subquery {
                         subquery: Arc::new(new_plan),
@@ -400,12 +531,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 subquery,
                 negated,
             }) => {
-                let new_plan = analyze_internal(
-                    self.schema,
-                    Arc::unwrap_or_clone(subquery.subquery),
-                    self.set_operation_inputs_as_written,
-                )?
-                .data;
+                let new_plan = self.analyze_subquery(subquery.subquery)?;
                 let expr_type = expr.get_type(self.schema)?;
                 let subquery_type = new_plan.schema().field(0).data_type();
                 let common_type = comparison_coercion(&expr_type, subquery_type).ok_or(
@@ -649,12 +775,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }
             Expr::AnyExpr(AnyExpr { expr, op, source }) => match source {
                 QuantifiedSource::Subquery(subquery) => {
-                    let new_plan = analyze_internal(
-                        self.schema,
-                        Arc::unwrap_or_clone(subquery.subquery),
-                        self.set_operation_inputs_as_written,
-                    )?
-                    .data;
+                    let new_plan = self.analyze_subquery(subquery.subquery)?;
                     let expr_type = expr.get_type(self.schema)?;
                     let subquery_type = new_plan.schema().field(0).data_type();
                     let common_type =
@@ -686,12 +807,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             },
             Expr::AllExpr(AllExpr { expr, op, source }) => match source {
                 QuantifiedSource::Subquery(subquery) => {
-                    let new_plan = analyze_internal(
-                        self.schema,
-                        Arc::unwrap_or_clone(subquery.subquery),
-                        self.set_operation_inputs_as_written,
-                    )?
-                    .data;
+                    let new_plan = self.analyze_subquery(subquery.subquery)?;
                     let expr_type = expr.get_type(self.schema)?;
                     let subquery_type = new_plan.schema().field(0).data_type();
                     let common_type =
@@ -1587,10 +1703,10 @@ mod test {
     use crate::analyzer::{Analyzer, AnalyzerRule};
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
-    use datafusion_common::tree_node::{TransformedResult, TreeNode};
+    use datafusion_common::tree_node::{TransformedResult, TreeNode, TreeNodeRecursion};
     use datafusion_common::error::{ExpectedArgument, FunctionCallFailureKind};
     use datafusion_common::{
-        DFSchema, DFSchemaRef, DataFusionError, DataFusionSqlStateError, Result,
+        Column, DFSchema, DFSchemaRef, DataFusionError, DataFusionSqlStateError, Result,
         ScalarValue, Spans,
     };
     use datafusion_expr::expr::{self, InSubquery, Like, ScalarFunction};
@@ -3420,5 +3536,74 @@ mod test {
           EmptyRelation: rows=0
         "
         )
+    }
+
+    /// A column computed from two integer widths takes the wider when its
+    /// block is coerced, after the binder recorded the narrower in each outer
+    /// reference to it.
+    #[test]
+    fn an_outer_reference_takes_the_type_coercion_gave_its_column() -> Result<()> {
+        let rows = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: true,
+            schema: Arc::new(DFSchema::from_unqualified_fields(
+                vec![
+                    Field::new("narrow", DataType::Int32, true),
+                    Field::new("wide", DataType::Int64, true),
+                ]
+                .into(),
+                std::collections::HashMap::new(),
+            )?),
+        }));
+        let either = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(lit(true)), Box::new(col("narrow")))],
+            Some(Box::new(col("wide"))),
+        ))
+        .alias("either");
+        let block = Arc::new(LogicalPlan::Projection(Projection::try_new(
+            vec![either],
+            rows,
+        )?));
+        let as_bound = block.schema().field(0).data_type().clone();
+        assert_eq!(as_bound, DataType::Int32);
+        let read = Expr::OuterReferenceColumn(
+            Arc::new(Field::new("either", as_bound, true)),
+            Column::from_name("either"),
+        );
+        let subquery = Arc::new(LogicalPlan::Projection(Projection::try_new(
+            vec![read.clone().alias("read")],
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: true,
+                schema: Arc::new(DFSchema::empty()),
+            })),
+        )?));
+        let statement = LogicalPlan::Projection(Projection::try_new(
+            vec![
+                Expr::ScalarSubquery(Subquery {
+                    subquery,
+                    outer_ref_columns: vec![read],
+                    spans: Spans::new(),
+                })
+                .alias("value"),
+            ],
+            block,
+        )?);
+
+        let analyzed = TypeCoercion::new().analyze(statement, &ConfigOptions::default())?;
+
+        assert_eq!(analyzed.schema().field(0).data_type(), &DataType::Int64);
+        let mut read_as = Vec::new();
+        analyzed.apply_with_subqueries(|node| {
+            node.apply_expressions(|expr| {
+                expr.apply(|inner| {
+                    if let Expr::OuterReferenceColumn(field, _) = inner {
+                        read_as.push(field.data_type().clone());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })?;
+        assert_eq!(read_as, vec![DataType::Int64]);
+        Ok(())
     }
 }
