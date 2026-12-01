@@ -29,9 +29,11 @@ use super::invariants::{
     InvariantLevel, assert_always_invariants_at_current_node,
     assert_executable_invariants,
 };
-use crate::builder::{unique_field_aliases, unnest_with_options};
+use crate::builder::{
+    disambiguated_alias, projection_output_name, unique_field_aliases, unnest_with_options,
+};
 use crate::expr::{
-    Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
+    Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
     intersect_metadata_for_union,
 };
 use crate::expr_rewriter::{
@@ -3356,16 +3358,19 @@ impl SubqueryAlias {
         // Insert a projection node, if needed, to make sure aliases are applied.
         let plan = if is_projection_needed {
             let projection_expressions = aliases
-                .iter()
+                .into_iter()
                 .zip(plan.schema().iter())
                 .map(|(alias, (qualifier, field))| {
                     let column =
                         Expr::Column(Column::new(qualifier.cloned(), field.name()));
                     match alias {
                         None => column,
-                        Some(alias) => {
-                            Expr::Alias(Alias::new(column, qualifier.cloned(), alias))
-                        }
+                        Some(alias) => disambiguated_alias(
+                            column,
+                            qualifier.cloned(),
+                            alias,
+                            projection_output_name(field).to_owned(),
+                        ),
                     }
                 })
                 .collect();

@@ -2220,6 +2220,20 @@ pub fn projection_output_name(field: &Field) -> &str {
     field.name()
 }
 
+/// Give a duplicate result position a unique schema name without changing its SQL label.
+pub(super) fn disambiguated_alias(
+    expr: Expr,
+    qualifier: Option<TableReference>,
+    name: String,
+    label: String,
+) -> Expr {
+    let metadata = BTreeMap::from([
+        (DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_owned(), name.clone()),
+        (REPEATED_RESULT_LABEL.to_owned(), label),
+    ]);
+    expr.alias_qualified_with_metadata(qualifier, name, Some(FieldMetadata::from(metadata)))
+}
+
 /// Auto-alias projection expressions that share the same schema name.
 ///
 /// PostgreSQL allows `SELECT NULL, NULL, NULL` and returns columns all named
@@ -2242,12 +2256,7 @@ fn deduplicate_expr_names(exprs: &mut [Expr], input: &DFSchema) -> Result<()> {
                 }
                 _ => expr.qualified_name().1,
             };
-            let metadata = BTreeMap::from([
-                (DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_owned(), alias.clone()),
-                (REPEATED_RESULT_LABEL.to_owned(), label),
-            ]);
-            *expr = std::mem::take(expr)
-                .alias_with_metadata(alias, Some(FieldMetadata::from(metadata)));
+            *expr = disambiguated_alias(std::mem::take(expr), None, alias, label);
         }
     }
     Ok(())
