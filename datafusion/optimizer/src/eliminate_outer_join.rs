@@ -16,10 +16,12 @@
 // under the License.
 
 //! [`EliminateOuterJoin`] converts `LEFT/RIGHT/FULL` joins to `INNER` joins
+use crate::push_down_filter::replace_cols_by_name;
 use crate::{OptimizerConfig, OptimizerRule};
-use datafusion_common::{Column, DFSchema, Result};
-use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan};
+use datafusion_common::{Column, DFSchema, Result, qualified_name};
+use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, Projection};
 use datafusion_expr::{Expr, Filter, Operator};
+use std::collections::HashMap;
 
 use crate::optimizer::ApplyOrder;
 use datafusion_common::tree_node::Transformed;
@@ -77,59 +79,100 @@ impl OptimizerRule for EliminateOuterJoin {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        match plan {
-            LogicalPlan::Filter(mut filter) => match Arc::unwrap_or_clone(filter.input) {
-                LogicalPlan::Join(join) => {
-                    let mut non_nullable_cols: Vec<Column> = vec![];
-
-                    extract_non_nullable_columns(
-                        &filter.predicate,
-                        &mut non_nullable_cols,
-                        join.left.schema(),
-                        join.right.schema(),
-                        true,
-                    );
-
-                    let new_join_type = if join.join_type.is_outer() {
-                        let mut left_non_nullable = false;
-                        let mut right_non_nullable = false;
-                        for col in non_nullable_cols.iter() {
-                            if join.left.schema().has_column(col) {
-                                left_non_nullable = true;
-                            }
-                            if join.right.schema().has_column(col) {
-                                right_non_nullable = true;
-                            }
-                        }
-                        eliminate_outer(
-                            join.join_type,
-                            left_non_nullable,
-                            right_non_nullable,
-                        )
-                    } else {
-                        join.join_type
-                    };
-
-                    let new_join = Arc::new(LogicalPlan::Join(Join {
-                        left: join.left,
-                        right: join.right,
-                        join_type: new_join_type,
-                        join_constraint: join.join_constraint,
-                        on: join.on.clone(),
-                        filter: join.filter.clone(),
-                        schema: Arc::clone(&join.schema),
-                        null_equality: join.null_equality,
-                    }));
-                    Filter::try_new(filter.predicate, new_join)
-                        .map(|f| Transformed::yes(LogicalPlan::Filter(f)))
-                }
-                filter_input => {
-                    filter.input = Arc::new(filter_input);
-                    Ok(Transformed::no(LogicalPlan::Filter(filter)))
-                }
-            },
-            _ => Ok(Transformed::no(plan)),
+        let LogicalPlan::Filter(filter) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        // The join the filter is of, beneath any select lists. A select list
+        // keeps every row of its input, so what the predicate says of a
+        // column the list passes on or computes, it says of the input's row.
+        let mut lists: Vec<&Projection> = Vec::new();
+        let mut input = filter.input.as_ref();
+        while let LogicalPlan::Projection(projection) = input {
+            lists.push(projection);
+            input = projection.input.as_ref();
         }
+        let LogicalPlan::Join(join) = input else {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        };
+        if !join.join_type.is_outer() || reads_one_row_beside_each_row(join) {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        }
+        let mut predicate = filter.predicate.clone();
+        for projection in &lists {
+            let computed: HashMap<String, Expr> = projection
+                .schema
+                .iter()
+                .zip(projection.expr.iter())
+                .map(|((qualifier, field), expr)| {
+                    (
+                        qualified_name(qualifier, field.name()),
+                        expr.clone().unalias(),
+                    )
+                })
+                .collect();
+            predicate = replace_cols_by_name(predicate, &computed)?;
+        }
+
+        let mut non_nullable_cols: Vec<Column> = vec![];
+        extract_non_nullable_columns(
+            &predicate,
+            &mut non_nullable_cols,
+            join.left.schema(),
+            join.right.schema(),
+            true,
+        );
+        let mut left_non_nullable = false;
+        let mut right_non_nullable = false;
+        for col in non_nullable_cols.iter() {
+            if join.left.schema().has_column(col) {
+                left_non_nullable = true;
+            }
+            if join.right.schema().has_column(col) {
+                right_non_nullable = true;
+            }
+        }
+        let new_join_type =
+            eliminate_outer(join.join_type, left_non_nullable, right_non_nullable);
+        if new_join_type == join.join_type {
+            return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+        }
+
+        let mut rebuilt = LogicalPlan::Join(Join {
+            left: Arc::clone(&join.left),
+            right: Arc::clone(&join.right),
+            join_type: new_join_type,
+            join_constraint: join.join_constraint,
+            on: join.on.clone(),
+            filter: join.filter.clone(),
+            schema: Arc::clone(&join.schema),
+            null_equality: join.null_equality,
+        });
+        for projection in lists.into_iter().rev() {
+            rebuilt = LogicalPlan::Projection(Projection::try_new(
+                projection.expr.clone(),
+                Arc::new(rebuilt),
+            )?);
+        }
+        Filter::try_new(filter.predicate, Arc::new(rebuilt))
+            .map(|f| Transformed::yes(LogicalPlan::Filter(f)))
+    }
+}
+
+/// Whether `join` reads the one row its nullable side holds beside each row
+/// of the other side: a left or right join without a condition whose nullable
+/// side is at most one row, which is how the value of a scalar subquery is
+/// read. The rule leaves it an outer join. As an inner join it would take the
+/// predicate above it for its condition, to be evaluated for each pair of
+/// rows, where the outer join reads the one row once and the predicate stays
+/// a filter of the other side's rows that reads a value.
+fn reads_one_row_beside_each_row(join: &Join) -> bool {
+    if !join.on.is_empty() || join.filter.is_some() {
+        return false;
+    }
+    match join.join_type {
+        JoinType::Left => join.right.max_rows() == Some(1),
+        JoinType::Right => join.left.max_rows() == Some(1),
+        _ => false,
     }
 }
 
@@ -308,6 +351,9 @@ mod tests {
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::test::*;
     use arrow::datatypes::DataType;
+    use datafusion_common::NullEquality;
+    use datafusion_expr::JoinConstraint;
+    use datafusion_expr::test::function_stub::max;
     use datafusion_expr::{
         Operator::{And, Or},
         binary_expr, cast, col, lit,
@@ -352,6 +398,64 @@ mod tests {
           Left Join: t1.a = t2.a
             TableScan: t1
             TableScan: t2
+        ")
+    }
+
+    /// A select list between the filter and the join names the column the
+    /// predicate reads.
+    #[test]
+    fn eliminate_left_beneath_a_projection() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let t2 = test_table_scan_with_name("t2")?;
+
+        let plan = LogicalPlanBuilder::from(t1)
+            .join(
+                t2,
+                JoinType::Left,
+                (vec![Column::from_name("a")], vec![Column::from_name("a")]),
+                None,
+            )?
+            .project(vec![col("t1.a"), col("t2.b").alias("d")])?
+            .filter(col("d").gt(lit(10u32)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Filter: d > UInt32(10)
+          Projection: t1.a, t2.b AS d
+            Inner Join: t1.a = t2.a
+              TableScan: t1
+              TableScan: t2
+        ")
+    }
+
+    /// A join without a condition to the one row of an aggregate is a value
+    /// read beside each row: the predicate stays a filter of the rows.
+    #[test]
+    fn keep_left_join_to_the_one_row_of_a_scalar() -> Result<()> {
+        let t1 = test_table_scan_with_name("t1")?;
+        let scalar = LogicalPlanBuilder::from(test_table_scan_with_name("t2")?)
+            .aggregate(Vec::<Expr>::new(), vec![max(col("t2.b")).alias("most")])?
+            .build()?;
+
+        let beside = LogicalPlan::Join(Join::try_new(
+            Arc::new(t1),
+            Arc::new(scalar),
+            vec![],
+            None,
+            JoinType::Left,
+            JoinConstraint::On,
+            NullEquality::NullEqualsNothing,
+        )?);
+        let plan = LogicalPlanBuilder::from(beside)
+            .filter(col("t1.b").gt(col("most")))?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Filter: t1.b > most
+          Left Join: 
+            TableScan: t1
+            Aggregate: groupBy=[[]], aggr=[[max(t2.b) AS most]]
+              TableScan: t2
         ")
     }
 

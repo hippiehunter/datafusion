@@ -5260,7 +5260,7 @@ mod tests {
         // comparison says its result is a boolean.
         let written_int = Expr::Cast(Cast::new_from_field(
             Box::new(Expr::Literal(ScalarValue::Null, None)),
-            Arc::new(Field::new("", DataType::Int32, true)),
+            Arc::new(Field::new("", DataType::Int32, false)),
         ));
         assert_eq!(simplify(written_int.clone()), written_int);
         assert!(matches!(
