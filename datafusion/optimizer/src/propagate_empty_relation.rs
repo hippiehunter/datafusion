@@ -179,6 +179,19 @@ impl OptimizerRule for PropagateEmptyRelation {
                             schema: Arc::clone(&join.schema),
                         }),
                     )),
+                    // A mark join's rows are the rows of the side it marks.
+                    JoinType::LeftMark if left_empty => Ok(Transformed::yes(
+                        LogicalPlan::EmptyRelation(EmptyRelation {
+                            produce_one_row: false,
+                            schema: Arc::clone(&join.schema),
+                        }),
+                    )),
+                    JoinType::RightMark if right_empty => Ok(Transformed::yes(
+                        LogicalPlan::EmptyRelation(EmptyRelation {
+                            produce_one_row: false,
+                            schema: Arc::clone(&join.schema),
+                        }),
+                    )),
                     _ => Ok(Transformed::no(plan)),
                 }
             }
@@ -586,6 +599,12 @@ mod tests {
         // test right anti join empty right
         assert_empty_left_empty_right_lp(false, true, JoinType::RightAnti, true)?;
 
+        // test left mark join empty left
+        assert_empty_left_empty_right_lp(true, false, JoinType::LeftMark, true)?;
+
+        // test right mark join empty right
+        assert_empty_left_empty_right_lp(false, true, JoinType::RightMark, true)?;
+
         // test left anti join empty right
         assert_anti_join_empty_join_table_is_base_table(true)?;
 
@@ -619,7 +638,14 @@ mod tests {
         assert_empty_left_empty_right_lp(false, false, JoinType::RightAnti, false)?;
 
         // test right anti with empty left and non-empty right
-        assert_empty_left_empty_right_lp(true, false, JoinType::RightAnti, false)
+        assert_empty_left_empty_right_lp(true, false, JoinType::RightAnti, false)?;
+
+        // test left mark with non-empty left and empty right: every left row
+        // is kept, marked false
+        assert_empty_left_empty_right_lp(false, true, JoinType::LeftMark, false)?;
+
+        // test right mark with empty left and non-empty right
+        assert_empty_left_empty_right_lp(true, false, JoinType::RightMark, false)
     }
 
     #[test]
