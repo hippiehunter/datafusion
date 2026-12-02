@@ -59,7 +59,7 @@ use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, NullEquality, Result, ScalarValue,
     TableReference, ToDFSchema, UnnestOptions, exec_err,
     get_target_functional_dependencies, internal_datafusion_err, is_junk_column_metadata,
-    plan_datafusion_err, plan_err,
+    plan_datafusion_err, plan_err, sqlstate_datafusion_err_with_hint,
 };
 use datafusion_expr_common::type_coercion::binary::type_union_resolution;
 
@@ -320,11 +320,15 @@ impl LogicalPlanBuilder {
             if !recursive_term_type_settles(static_type, recursive_type) {
                 let overall = comparison_coercion(static_type, recursive_type)
                     .unwrap_or_else(|| recursive_type.clone());
-                return plan_err!(
-                    "recursive query \"{name}\" column {} has type {static_type} in \
-                     non-recursive term but type {overall} overall",
-                    index + 1
-                );
+                return Err(sqlstate_datafusion_err_with_hint(
+                    "42804",
+                    format!(
+                        "recursive query \"{name}\" column {} has type {static_type} \
+                         in non-recursive term but type {overall} overall",
+                        index + 1
+                    ),
+                    "Cast the output of the non-recursive term to the correct type.",
+                ));
             }
         }
 
@@ -2621,7 +2625,9 @@ mod tests {
     use crate::{col, expr, expr_fn::exists, in_subquery, lit, scalar_subquery};
 
     use crate::test::function_stub::sum;
-    use datafusion_common::{Constraint, DataFusionError, RecursionUnnestOption};
+    use datafusion_common::{
+        Constraint, DataFusionError, DataFusionSqlStateError, RecursionUnnestOption,
+    };
     use insta::assert_snapshot;
 
     /// A recursive query's column has the type its non-recursive term gives
@@ -2653,6 +2659,39 @@ mod tests {
             &DataType::Int32,
             &DataType::Int64
         ));
+    }
+
+    /// A recursive term whose type the non-recursive term's does not hold is
+    /// refused as PostgreSQL refuses it: a datatype mismatch, with the cast
+    /// that settles it for a hint.
+    #[test]
+    fn a_recursive_term_of_a_wider_type_is_a_datatype_mismatch() -> Result<()> {
+        let term = |data_type| {
+            let schema = Schema::new(vec![Field::new("d", data_type, true)]);
+            table_scan(Some("t"), &schema, None)?.build()
+        };
+        let Err(refused) = LogicalPlanBuilder::from(term(DataType::Int32)?)
+            .to_recursive_query("w".to_string(), term(DataType::Float64)?, false)
+        else {
+            panic!("an integer column took a double precision value");
+        };
+        let DataFusionError::External(external) = refused.find_root() else {
+            panic!("the refusal is no typed SQLSTATE error: {refused}");
+        };
+        let typed = external
+            .downcast_ref::<DataFusionSqlStateError>()
+            .expect("typed SQLSTATE error");
+        assert_eq!(typed.sqlstate, "42804");
+        assert_eq!(
+            typed.message,
+            "recursive query \"w\" column 1 has type Int32 in non-recursive term \
+             but type Float64 overall"
+        );
+        assert_eq!(
+            typed.hint.as_deref(),
+            Some("Cast the output of the non-recursive term to the correct type.")
+        );
+        Ok(())
     }
 
     #[test]
