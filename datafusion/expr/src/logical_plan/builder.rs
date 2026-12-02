@@ -2212,8 +2212,36 @@ pub fn validate_unique_names<'a>(
 /// Alias metadata marking the name [`project`] gives a projection expression
 /// whose name an earlier expression of the same projection already has: a
 /// name the planner chose so the schema's names stay distinct, not one the
-/// query wrote. Its only value is `"true"`.
+/// query wrote. Its value is the exact internal field name it labels.
 pub const DEDUPLICATED_OUTPUT_NAME_METADATA_KEY: &str = "datafusion.deduplicated_output_name";
+pub(crate) const REPEATED_RESULT_LABEL: &str = "datafusion.repeated_result_label";
+
+/// The public label of a result position. A field carried through a
+/// projection or a relation alias keeps its label; renaming the field does
+/// not rename the internal field for which that label was recorded.
+pub fn projection_output_name(field: &Field) -> &str {
+    let metadata = field.metadata();
+    if metadata.get(DEDUPLICATED_OUTPUT_NAME_METADATA_KEY) == Some(field.name())
+        && let Some(label) = metadata.get(REPEATED_RESULT_LABEL)
+    {
+        return label;
+    }
+    field.name()
+}
+
+/// Give a duplicate result position a unique schema name without changing its SQL label.
+pub(super) fn disambiguated_alias(
+    expr: Expr,
+    qualifier: Option<TableReference>,
+    name: String,
+    label: String,
+) -> Expr {
+    let metadata = BTreeMap::from([
+        (DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_owned(), name.clone()),
+        (REPEATED_RESULT_LABEL.to_owned(), label),
+    ]);
+    expr.alias_qualified_with_metadata(qualifier, name, Some(FieldMetadata::from(metadata)))
+}
 
 /// Auto-alias projection expressions that share the same schema name.
 ///
@@ -2223,7 +2251,7 @@ pub const DEDUPLICATED_OUTPUT_NAME_METADATA_KEY: &str = "datafusion.deduplicated
 /// the query still executes. Each such alias carries
 /// [`DEDUPLICATED_OUTPUT_NAME_METADATA_KEY`], so a reader of the plan tells
 /// it from an alias the query wrote, whatever that alias spells.
-fn deduplicate_expr_names(exprs: &mut [Expr]) {
+fn deduplicate_expr_names(exprs: &mut [Expr], input: &DFSchema) -> Result<()> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     for expr in exprs.iter_mut() {
         let name = expr.schema_name().to_string();
@@ -2231,15 +2259,16 @@ fn deduplicate_expr_names(exprs: &mut [Expr]) {
         *count += 1;
         if *count > 1 {
             let alias = format!("{name}:{}", *count - 1);
-            *expr = expr.clone().alias_with_metadata(
-                alias,
-                Some(FieldMetadata::from(BTreeMap::from([(
-                    DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_string(),
-                    "true".to_string(),
-                )]))),
-            );
+            let label = match expr {
+                Expr::Column(column) => {
+                    projection_output_name(input.qualified_field_from_column(column)?.1).to_owned()
+                }
+                _ => expr.qualified_name().1,
+            };
+            *expr = disambiguated_alias(std::mem::take(expr), None, alias, label);
         }
     }
+    Ok(())
 }
 
 /// Union two [`LogicalPlan`]s.
@@ -2349,7 +2378,7 @@ fn project_with_validation(
             }
         }
     }
-    deduplicate_expr_names(&mut projected_expr);
+    deduplicate_expr_names(&mut projected_expr, plan.schema())?;
 
     Projection::try_new(projected_expr, Arc::new(plan)).map(LogicalPlan::Projection)
 }

@@ -42,6 +42,7 @@ use datafusion_expr::{
     Volatility, col, lit, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
 };
 use datafusion_expr::UserDefinedLogicalNodeCore;
+use datafusion_expr::logical_plan::builder::projection_output_name;
 use datafusion_expr::logical_plan::written_dml::{
     WrittenDml, WrittenDmlOp, WrittenMergeAction, WrittenMergeKind,
 };
@@ -3096,6 +3097,19 @@ fn select_repeated_column() {
             .map(|field| field.name().as_str())
             .collect::<Vec<_>>(),
         ["age", "person.age:1"]
+    );
+    let derived = logical_plan(
+        r#"SELECT * FROM (SELECT p.id, q.id, q.age AS "age:1" FROM person p CROSS JOIN person q) s"#,
+    )
+    .unwrap();
+    assert_eq!(
+        derived
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| projection_output_name(field))
+            .collect::<Vec<_>>(),
+        ["id", "id", "age:1"]
     );
 }
 

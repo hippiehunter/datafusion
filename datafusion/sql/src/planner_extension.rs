@@ -52,6 +52,7 @@ use sqlparser::ast::{
     Query as SQLQuery, SetOperator, TableAlias, TableFactor, UnaryOperator, Value,
 };
 
+use crate::definition_plan::FunctionRelationCall;
 use crate::planner::{PlannerContext, SqlToRel};
 
 /// Field metadata key on the single column of a function in FROM whose
@@ -783,13 +784,16 @@ pub trait ContextProvider {
 
     /// Getter for a table function whose anonymous record shape is supplied
     /// by the call site's `AS (name type, ...)` column definition list.
-    /// Providers that do not need the definitions retain the ordinary table
-    /// function behavior.
+    /// In a stored definition, record the selected SQL name, overload and
+    /// coerced arguments in `definition`. The name of the FROM item itself
+    /// remains the written function name.
     fn get_table_function_source_with_columns(
         &self,
         name: &str,
         args: Vec<Expr>,
+        _argument_schema: &DFSchema,
         _column_definitions: &[FieldRef],
+        _definition: Option<&mut FunctionRelationCall>,
     ) -> Result<Arc<dyn TableSource>> {
         self.get_table_function_source(name, args)
     }
@@ -820,12 +824,15 @@ pub trait ContextProvider {
     /// (possibly empty) for a FROM item, `None` for a call in expression
     /// position, where no such list can be written. `Ok(None)` leaves the
     /// call to [`Self::get_table_function_source_with_columns`].
+    /// For a FROM call retained in a definition, record the SQL binding
+    /// in `definition` before expanding it into execution expressions.
     fn plan_set_returning_function(
         &self,
         _name: &str,
         _args: &[Expr],
         _schema: &DFSchema,
         _column_definitions: Option<&[FieldRef]>,
+        _definition: Option<&mut FunctionRelationCall>,
     ) -> Result<Option<SetReturningColumns>> {
         Ok(None)
     }

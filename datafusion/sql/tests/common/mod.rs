@@ -328,6 +328,7 @@ impl ContextProvider for MockContextProvider {
         args: &[Expr],
         _schema: &datafusion_common::DFSchema,
         _definitions: Option<&[FieldRef]>,
+        _definition: Option<&mut datafusion_sql::definition_plan::FunctionRelationCall>,
     ) -> Result<Option<datafusion_sql::planner::SetReturningColumns>> {
         Ok(self
             .state
