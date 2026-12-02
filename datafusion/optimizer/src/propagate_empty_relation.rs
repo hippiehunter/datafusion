@@ -227,14 +227,35 @@ impl OptimizerRule for PropagateEmptyRelation {
                     let mut new_inputs = new_inputs;
                     let input_plan = new_inputs.pop().unwrap(); // length checked
                     let child = Arc::unwrap_or_clone(input_plan);
-                    if child.schema().eq(plan.schema()) {
+                    // The input's columns are the union's by position, each
+                    // under the name and relation the union has for it. A
+                    // column the input has under another name is renamed in
+                    // a projection of the input's own columns, whose schema
+                    // its expressions give again whenever it is rebuilt.
+                    let columns = child
+                        .schema()
+                        .columns()
+                        .into_iter()
+                        .zip(plan.schema().iter())
+                        .map(|(column, (qualifier, field))| {
+                            if column.relation.as_ref() == qualifier
+                                && column.name == *field.name()
+                            {
+                                Expr::Column(column)
+                            } else {
+                                Expr::Column(column)
+                                    .alias_qualified(qualifier.cloned(), field.name())
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    if columns
+                        .iter()
+                        .all(|column| matches!(column, Expr::Column(_)))
+                    {
                         Ok(Transformed::yes(child))
                     } else {
                         Ok(Transformed::yes(LogicalPlan::Projection(
-                            Projection::new_from_schema(
-                                Arc::new(child),
-                                Arc::clone(plan.schema()),
-                            ),
+                            Projection::try_new(columns, Arc::new(child))?,
                         )))
                     }
                 } else {
@@ -389,7 +410,8 @@ mod tests {
 
         let plan = LogicalPlanBuilder::from(left).union(right)?.build()?;
 
-        let expected = "Projection: a, b, c\n  TableScan: test";
+        let expected =
+            "Projection: test.a AS a, test.b AS b, test.c AS c\n  TableScan: test";
         assert_together_optimized_plan(plan, expected, true)
     }
 
@@ -479,7 +501,29 @@ mod tests {
 
         let plan = LogicalPlanBuilder::from(left).union(right)?.build()?;
 
-        let expected = "Projection: a, b, c\n  TableScan: test";
+        let expected =
+            "Projection: test.a AS a, test.b AS b, test.c AS c\n  TableScan: test";
+        assert_together_optimized_plan(plan, expected, true)
+    }
+
+    /// A union left with one input is that input under the union's column
+    /// names, which are its first input's: the input that is left may call
+    /// its columns otherwise.
+    #[test]
+    fn propagate_union_keeps_its_column_names_over_the_input_left() -> Result<()> {
+        let one_schema = Schema::new(vec![Field::new("t1a", DataType::UInt32, false)]);
+        let t1_scan = table_scan(Some("test1"), &one_schema, None)?.build()?;
+        let one = LogicalPlanBuilder::from(t1_scan)
+            .filter(lit(false))?
+            .build()?;
+
+        let two_schema = Schema::new(vec![Field::new("t2a", DataType::UInt32, false)]);
+        let t2_scan = table_scan(Some("test2"), &two_schema, None)?.build()?;
+        let two = LogicalPlanBuilder::from(t2_scan).build()?;
+
+        let plan = LogicalPlanBuilder::from(one).union(two)?.build()?;
+
+        let expected = "Projection: test2.t2a AS t1a\n  TableScan: test2";
         assert_together_optimized_plan(plan, expected, true)
     }
 
@@ -675,7 +719,7 @@ mod tests {
             .union(three)?
             .build()?;
 
-        let expected = "Projection: a, b, c\
+        let expected = "Projection: test.a AS a, test.b AS b, test.c AS c\
         \n  TableScan: test";
 
         assert_together_optimized_plan(plan, expected, true)
