@@ -147,13 +147,16 @@ pub struct LogicalPlanBuilder {
 /// term's `static_type`, the type of the whole recursive query's column. The
 /// column types come from the non-recursive term, so a recursive term whose
 /// own type is wider has no type the query could settle on: coercing it would
-/// silently narrow the recursive values.
+/// silently narrow the recursive values. The exact-numeric payload holds
+/// every exact value at its own scale, so it is the type of an integer or a
+/// decimal beside it, as an IEEE type is of an exact value beside it.
 pub fn recursive_term_type_settles(
     static_type: &DataType,
     recursive_type: &DataType,
 ) -> bool {
     static_type == recursive_type
         || comparison_coercion(static_type, recursive_type).as_ref() == Some(static_type)
+        || exact_numeric_union(static_type, recursive_type).as_ref() == Some(static_type)
 }
 
 /// Whether a value of `data_type` is accepted by a column of `field_type`
@@ -2620,6 +2623,37 @@ mod tests {
     use crate::test::function_stub::sum;
     use datafusion_common::{Constraint, DataFusionError, RecursionUnnestOption};
     use insta::assert_snapshot;
+
+    /// A recursive query's column has the type its non-recursive term gives
+    /// it. The exact-numeric payload takes any exact value a recursive term
+    /// returns and an IEEE type any number; neither is taken by a narrower
+    /// type, and the payload does not take an IEEE value.
+    #[test]
+    fn a_recursive_term_number_takes_a_type_that_holds_it() {
+        let payload = DataType::LargeBinary;
+        for exact in [
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Decimal128(20, 4),
+        ] {
+            assert!(recursive_term_type_settles(&payload, &exact), "{exact}");
+            assert!(!recursive_term_type_settles(&exact, &payload), "{exact}");
+            assert!(
+                recursive_term_type_settles(&DataType::Float64, &exact),
+                "{exact}"
+            );
+            assert!(
+                !recursive_term_type_settles(&exact, &DataType::Float64),
+                "{exact}"
+            );
+        }
+        assert!(recursive_term_type_settles(&DataType::Float64, &payload));
+        assert!(!recursive_term_type_settles(&payload, &DataType::Float64));
+        assert!(!recursive_term_type_settles(
+            &DataType::Int32,
+            &DataType::Int64
+        ));
+    }
 
     #[test]
     fn values_with_empty_schema_can_represent_one_zero_column_row() -> Result<()> {
