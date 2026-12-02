@@ -559,27 +559,46 @@ pub fn aggregate_functional_dependencies(
                 new_source_field_names.push(group_by_expr_name.clone());
             }
         }
-        let existing_target_indices =
-            get_target_functional_dependencies(aggr_input_schema, group_by_expr_names);
         let new_target_indices = get_target_functional_dependencies(
             aggr_input_schema,
             &new_source_field_names,
         );
-        let mode = if existing_target_indices == new_target_indices
-            && new_target_indices.is_some()
+        // The GROUP BY expressions the determinant determines: those that
+        // are columns it determined of the aggregate's input.
+        let determined_groups = group_by_expr_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                let column = aggr_input_fields.iter().position(|field| field == *name);
+                match (&new_target_indices, column) {
+                    (Some(determined), Some(column)) => determined.contains(&column),
+                    _ => false,
+                }
+            })
+            .map(|(idx, _)| idx)
+            .collect::<Vec<_>>();
+        // A key of the aggregate's input is a key of the groups: each of
+        // its values is in one input row, and so in one group. Any other
+        // determinant is a key of the groups where it determines every
+        // GROUP BY expression: two groups that agree on it then agree on all
+        // of them, and are one group, so it determines the whole row.
+        // Determining what the GROUP BY expressions together determine is
+        // not enough: `GROUP BY k, c` over rows in which `k` determines `a`
+        // alone has a group for each `c` of a `k`, and `k` determines neither
+        // `c` nor an aggregate of such a group.
+        let (mode, new_target_indices) = if *mode == Dependency::Single
+            || determined_groups.len() == group_by_expr_names.len()
         {
-            // If dependency covers all GROUP BY expressions, mode will be `Single`:
-            Dependency::Single
+            (Dependency::Single, target_indices.clone())
         } else {
-            // Otherwise, existing mode is preserved:
-            *mode
+            (Dependency::Multi, determined_groups)
         };
         // All of the composite indices occur in the GROUP BY expression:
         if new_source_indices.len() == source_indices.len() {
             aggregate_func_dependencies.push(
                 FunctionalDependence::new(
                     new_source_indices,
-                    target_indices.clone(),
+                    new_target_indices,
                     *nullable,
                 )
                 .with_mode(mode),
@@ -597,12 +616,16 @@ pub fn aggregate_functional_dependencies(
             .any(|idx| aggr_fields[*idx].is_nullable());
         // If GROUP BY expressions do not already act as a determinant:
         if !aggregate_func_dependencies.iter().any(|item| {
-            // If `item.source_indices` is a subset of GROUP BY expressions, we shouldn't add
-            // them since `item.source_indices` defines this relation already.
+            // If `item.source_indices` is a subset of GROUP BY expressions
+            // and a key of the groups, we shouldn't add them since
+            // `item.source_indices` defines this relation already. A
+            // determinant that is no key says nothing of the groups being
+            // one row each.
 
             // The following simple comparison is working well because
             // GROUP BY expressions come here as a prefix.
-            item.source_indices.iter().all(|idx| idx < &count)
+            item.mode == Dependency::Single
+                && item.source_indices.iter().all(|idx| idx < &count)
         }) {
             // Add a new functional dependency associated with the whole table:
             // Use nullable property of the GROUP BY expression:
@@ -721,6 +744,77 @@ fn add_offset_to_vec<T: Copy + std::ops::Add<Output = T>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    /// Rows `(k, a, c)` in which `k` determines `a` and nothing else, as the
+    /// rows of a key joined with another table are.
+    fn rows_where_k_determines_a() -> DFSchema {
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("a", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true),
+        ]);
+        DFSchema::try_from(schema)
+            .unwrap()
+            .with_functional_dependencies(FunctionalDependencies::new(vec![
+                FunctionalDependence::new(vec![0], vec![0, 1], false)
+                    .with_mode(Dependency::Multi),
+            ]))
+            .unwrap()
+    }
+
+    fn grouped(by: &[&str]) -> DFSchema {
+        let fields = by
+            .iter()
+            .map(|name| Field::new(*name, DataType::Int32, true))
+            .collect::<Vec<_>>();
+        DFSchema::try_from(Schema::new(fields)).unwrap()
+    }
+
+    fn names(by: &[&str]) -> Vec<String> {
+        by.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// `GROUP BY k, c` has a group for each `c` of a `k`: `k` is no key of
+    /// the groups, and determines no more of a group than it determined of
+    /// a row. The groups' key is the GROUP BY expressions together.
+    #[test]
+    fn a_determinant_that_leaves_a_group_by_column_free_is_no_key_of_the_groups() {
+        let by = ["k", "c"];
+        let dependencies = aggregate_functional_dependencies(
+            &rows_where_k_determines_a(),
+            &names(&by),
+            &grouped(&by),
+        );
+        assert_eq!(
+            dependencies.deps,
+            vec![
+                FunctionalDependence::new(vec![0], vec![0], false)
+                    .with_mode(Dependency::Multi),
+                FunctionalDependence::new(vec![0, 1], vec![0, 1], true)
+                    .with_mode(Dependency::Single),
+            ]
+        );
+    }
+
+    /// `GROUP BY k, a` has one group for each `k`, which determines `a`: `k`
+    /// is a key of the groups.
+    #[test]
+    fn a_determinant_of_every_group_by_column_is_a_key_of_the_groups() {
+        let by = ["k", "a"];
+        let dependencies = aggregate_functional_dependencies(
+            &rows_where_k_determines_a(),
+            &names(&by),
+            &grouped(&by),
+        );
+        assert_eq!(
+            dependencies.deps,
+            vec![
+                FunctionalDependence::new(vec![0], vec![0, 1], false)
+                    .with_mode(Dependency::Single),
+            ]
+        );
+    }
 
     #[test]
     fn constraints_iter() {
