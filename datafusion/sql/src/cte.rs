@@ -672,94 +672,113 @@ impl SqlToRel<'_> {
             None => (static_plan, static_columns, None),
         };
 
-        // Step 2.2 and 2.3: Create a temporary relation logical plan that will
-        // be used as the input to the recursive term: a scan of a table source
-        // standing for the work table, or planned as written, a reference to
-        // the item itself.
-        let work_table_plan = if as_written {
-            let schema = DFSchema::try_from_qualified_schema(
-                TableReference::bare(cte_name),
-                &work_table_schema,
-            )?;
-            CteReference::new(cte_name.to_string(), Arc::new(schema)).into_plan()
-        } else {
-            let work_table_source = self
-                .context_provider
-                .create_cte_work_table(cte_name, work_table_schema)?;
-            // The work table is scanned under the item's name as it was
-            // normalized, the name its RecursiveQuery carries: a name parsed
-            // again would fold an upper-case one.
-            LogicalPlanBuilder::scan(
-                TableReference::bare(cte_name),
-                work_table_source,
-                None,
-            )?
-            .build()?
-        };
-
         let name = cte_name.to_string();
+        let mut work_table_schema = work_table_schema;
+        // The recursive term may be planned more than once (below), each
+        // time from the planning state the first time began with: planning
+        // it numbers the placeholders it holds.
+        let before_recursive_term = planner_context.clone();
+        let recursive_plan = loop {
+            // Step 2.2 and 2.3: Create a temporary relation logical plan that will
+            // be used as the input to the recursive term: a scan of a table source
+            // standing for the work table, or planned as written, a reference to
+            // the item itself.
+            let work_table_plan = if as_written {
+                let schema = DFSchema::try_from_qualified_schema(
+                    TableReference::bare(cte_name),
+                    &work_table_schema,
+                )?;
+                CteReference::new(cte_name.to_string(), Arc::new(schema)).into_plan()
+            } else {
+                let work_table_source = self
+                    .context_provider
+                    .create_cte_work_table(cte_name, Arc::clone(&work_table_schema))?;
+                // The work table is scanned under the item's name as it was
+                // normalized, the name its RecursiveQuery carries: a name parsed
+                // again would fold an upper-case one.
+                LogicalPlanBuilder::scan(
+                    TableReference::bare(cte_name),
+                    work_table_source,
+                    None,
+                )?
+                .build()?
+            };
 
-        // Step 2.4: Register the temporary relation in the planning context
-        // For all the self references in the variadic term, we'll replace it
-        // with the temporary relation we created above by temporarily registering
-        // it as a CTE. This temporary relation in the planning context will be
-        // replaced by the actual CTE plan once we're done with the planning.
-        planner_context.insert_cte(cte_name.to_string(), work_table_plan.clone());
+            // Step 2.4: Register the temporary relation in the planning context
+            // For all the self references in the variadic term, we'll replace it
+            // with the temporary relation we created above by temporarily registering
+            // it as a CTE. This temporary relation in the planning context will be
+            // replaced by the actual CTE plan once we're done with the planning.
+            planner_context.insert_cte(cte_name.to_string(), work_table_plan.clone());
 
-        // ---------- Step 3: Compile the recursive term ------------------
-        // this uses the named_relation we inserted above to resolve the
-        // relation. This ensures that the recursive term uses the named relation logical plan
-        // and thus the 'continuance' physical plan as its input and source
-        let recursive_plan = self.set_operation_input(right_expr, planner_context)?;
+            // ---------- Step 3: Compile the recursive term ------------------
+            // this uses the named_relation we inserted above to resolve the
+            // relation. This ensures that the recursive term uses the named relation logical plan
+            // and thus the 'continuance' physical plan as its input and source
+            let recursive_plan = self.set_operation_input(right_expr, planner_context)?;
 
-        // Check if the recursive term references the CTE itself,
-        // if not, it is a non-recursive CTE
-        if !has_work_table_reference(&recursive_plan, &work_table_plan) {
-            if search_or_cycle {
-                return Err(with_query_not_recursive());
-            }
-            // Remove the work table plan from the context
-            planner_context.remove_cte(cte_name);
-            // Compile it as a non-recursive CTE
-            let plan = self.set_operation_to_plan(
-                SetOperator::Union,
-                static_plan,
-                recursive_plan,
-                *set_quantifier,
-            )?;
-            return Ok(PlannedCte::of(under_with_list(
-                nested_with,
-                nested_items,
-                plan,
-            )));
-        }
-        let recursive_plan = match &search_cycle {
-            Some(search_cycle) => {
-                let reference = union_operand_select(right_expr)
-                    .and_then(|select| self.work_table_reference(select, cte_name))
-                    .ok_or_else(|| {
-                        sqlstate_datafusion_err(
-                            "0A000",
-                            format!(
-                                "with a SEARCH or CYCLE clause, the recursive reference to \
-                                 WITH query \"{cte_name}\" must be at the top level of its \
-                                 right-hand SELECT"
-                            ),
-                        )
-                    })?;
-                if as_written {
-                    recursive_plan
-                } else {
-                    self.extend_recursive_term(
-                        recursive_plan,
-                        &reference,
-                        static_plan.schema(),
-                        search_cycle,
-                        planner_context,
-                    )?
+            // Check if the recursive term references the CTE itself,
+            // if not, it is a non-recursive CTE
+            if !has_work_table_reference(&recursive_plan, &work_table_plan) {
+                if search_or_cycle {
+                    return Err(with_query_not_recursive());
                 }
+                // Remove the work table plan from the context
+                planner_context.remove_cte(cte_name);
+                // Compile it as a non-recursive CTE
+                let plan = self.set_operation_to_plan(
+                    SetOperator::Union,
+                    static_plan,
+                    recursive_plan,
+                    *set_quantifier,
+                )?;
+                return Ok(PlannedCte::of(under_with_list(
+                    nested_with,
+                    nested_items,
+                    plan,
+                )));
             }
-            None => recursive_plan,
+            let recursive_plan = match &search_cycle {
+                Some(search_cycle) => {
+                    let reference = union_operand_select(right_expr)
+                        .and_then(|select| self.work_table_reference(select, cte_name))
+                        .ok_or_else(|| {
+                            sqlstate_datafusion_err(
+                                "0A000",
+                                format!(
+                                    "with a SEARCH or CYCLE clause, the recursive reference to \
+                                     WITH query \"{cte_name}\" must be at the top level of its \
+                                     right-hand SELECT"
+                                ),
+                            )
+                        })?;
+                    if as_written {
+                        recursive_plan
+                    } else {
+                        self.extend_recursive_term(
+                            recursive_plan,
+                            &reference,
+                            static_plan.schema(),
+                            search_cycle,
+                            planner_context,
+                        )?
+                    }
+                }
+                None => recursive_plan,
+            };
+
+            // A later step reads the rows the recursive term returned: a column
+            // the term may return NULL in is one the work table may hold NULL in,
+            // whatever the non-recursive term says of it. What the term returns
+            // is planned from what it reads, so it is planned again over the
+            // work table its own rows make.
+            match nullable_as_returned(&work_table_schema, recursive_plan.schema()) {
+                Some(returned) => {
+                    work_table_schema = returned;
+                    *planner_context = before_recursive_term.clone();
+                }
+                None => break recursive_plan,
+            }
         };
 
         // ---------- Step 4: Create the final plan ------------------
@@ -1773,6 +1792,32 @@ impl Visitor for WithListReferences<'_> {
 /// or planned as written, a reference to the item. Relation planning rebuilds
 /// an extension node it passes through, so a reference is recognized by what
 /// it reads rather than by the node it was cloned from.
+/// `work_table`'s columns with each one nullable that `returned`, the
+/// columns the recursive term returns, has nullable. `None` where no column
+/// changes.
+fn nullable_as_returned(
+    work_table: &SchemaRef,
+    returned: &DFSchema,
+) -> Option<SchemaRef> {
+    let gains_null = |held: &FieldRef, returned: &FieldRef| {
+        returned.is_nullable() && !held.is_nullable()
+    };
+    let columns = || work_table.fields().iter().zip(returned.fields());
+    if !columns().any(|(held, returned)| gains_null(held, returned)) {
+        return None;
+    }
+    let mut fields: Vec<FieldRef> = work_table.fields().iter().cloned().collect();
+    for (field, (held, returned)) in fields.iter_mut().zip(columns()) {
+        if gains_null(held, returned) {
+            *field = Arc::new(held.as_ref().clone().with_nullable(true));
+        }
+    }
+    Some(Arc::new(Schema::new_with_metadata(
+        fields,
+        work_table.metadata().clone(),
+    )))
+}
+
 fn has_work_table_reference(plan: &LogicalPlan, work_table: &LogicalPlan) -> bool {
     let mut has_reference = false;
     plan.apply(|node| {

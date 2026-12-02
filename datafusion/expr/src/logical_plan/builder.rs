@@ -328,12 +328,14 @@ impl LogicalPlanBuilder {
         // Ensure that the recursive term has the same field types as the static term
         let coerced_recursive_term =
             coerce_plan_expr_for_schema(recursive_term, self.plan.schema())?;
-        Ok(Self::from(LogicalPlan::RecursiveQuery(RecursiveQuery {
-            name,
-            static_term: self.plan,
-            recursive_term: Arc::new(coerced_recursive_term),
-            is_distinct,
-        })))
+        Ok(Self::from(LogicalPlan::RecursiveQuery(
+            RecursiveQuery::try_new(
+                name,
+                self.plan,
+                Arc::new(coerced_recursive_term),
+                is_distinct,
+            )?,
+        )))
     }
 
     /// Create a values list based relation, and the schema is inferred from data, consuming

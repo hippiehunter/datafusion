@@ -2763,12 +2763,13 @@ fn test_recursive_cte_unparse() {
         .unwrap(),
     ));
 
-    let recursive_query = RecursiveQuery {
-        name: "numbers".to_string(),
+    let recursive_query = RecursiveQuery::try_new(
+        "numbers".to_string(),
         static_term,
         recursive_term,
-        is_distinct: false, // UNION ALL
-    };
+        false, // UNION ALL
+    )
+    .unwrap();
 
     let plan = LogicalPlan::RecursiveQuery(recursive_query);
     let sql = plan_to_sql(&plan).unwrap();
@@ -2823,12 +2824,13 @@ fn test_recursive_cte_union_distinct() {
         .unwrap(),
     ));
 
-    let recursive_query = RecursiveQuery {
-        name: "tree".to_string(),
+    let recursive_query = RecursiveQuery::try_new(
+        "tree".to_string(),
         static_term,
         recursive_term,
-        is_distinct: true, // UNION (distinct)
-    };
+        true, // UNION (distinct)
+    )
+    .unwrap();
 
     let plan = LogicalPlan::RecursiveQuery(recursive_query);
     let sql = plan_to_sql(&plan).unwrap();

@@ -884,11 +884,7 @@ impl LogicalPlan {
             LogicalPlan::CopyFrom(CopyFrom { output_schema, .. }) => output_schema,
             LogicalPlan::Ddl(ddl) => ddl.schema(),
             LogicalPlan::Unnest(Unnest { schema, .. }) => schema,
-            LogicalPlan::RecursiveQuery(RecursiveQuery { static_term, .. }) => {
-                // The recursive term is coerced to the static term's columns,
-                // so the static term's schema is the whole query's.
-                static_term.schema()
-            }
+            LogicalPlan::RecursiveQuery(RecursiveQuery { schema, .. }) => schema,
             LogicalPlan::JsonTable(JsonTable { schema, .. }) => schema,
             LogicalPlan::GraphTable(GraphTable { schema, .. }) => schema,
         }
@@ -1271,7 +1267,14 @@ impl LogicalPlan {
                 };
                 Ok(LogicalPlan::Distinct(distinct))
             }
-            LogicalPlan::RecursiveQuery(_) => Ok(self),
+            LogicalPlan::RecursiveQuery(RecursiveQuery {
+                name,
+                static_term,
+                recursive_term,
+                is_distinct,
+                schema: _,
+            }) => RecursiveQuery::try_new(name, static_term, recursive_term, is_distinct)
+                .map(LogicalPlan::RecursiveQuery),
             LogicalPlan::Analyze(_) => Ok(self),
             LogicalPlan::Explain(_) => Ok(self),
             LogicalPlan::TableScan(_) => Ok(self),
@@ -1817,12 +1820,13 @@ impl LogicalPlan {
             }) => {
                 self.assert_no_expressions(expr)?;
                 let (static_term, recursive_term) = self.only_two_inputs(inputs)?;
-                Ok(LogicalPlan::RecursiveQuery(RecursiveQuery {
-                    name: name.clone(),
-                    static_term: Arc::new(static_term),
-                    recursive_term: Arc::new(recursive_term),
-                    is_distinct: *is_distinct,
-                }))
+                RecursiveQuery::try_new(
+                    name.clone(),
+                    Arc::new(static_term),
+                    Arc::new(recursive_term),
+                    *is_distinct,
+                )
+                .map(LogicalPlan::RecursiveQuery)
             }
             LogicalPlan::Analyze(a) => {
                 self.assert_no_expressions(expr)?;
@@ -3029,7 +3033,7 @@ impl PartialOrd for EmptyRelation {
 ///   intermediate table, then empty the intermediate table.
 ///
 /// [Postgres Docs]: https://www.postgresql.org/docs/current/queries-with.html#QUERIES-WITH-RECURSIVE
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RecursiveQuery {
     /// Name of the query
     pub name: String,
@@ -3041,6 +3045,69 @@ pub struct RecursiveQuery {
     /// Should the output of the recursive term be deduplicated (`UNION`) or
     /// not (`UNION ALL`).
     pub is_distinct: bool,
+    /// The columns of the query's rows: the static term's, each one nullable
+    /// where either term's is. A row of the query is a row of either term,
+    /// so nothing the static term's rows alone determine, a key among them,
+    /// is said of the query's.
+    pub schema: DFSchemaRef,
+}
+
+impl RecursiveQuery {
+    /// A recursive query of `static_term` and `recursive_term`, whose
+    /// columns are the static term's in name and type.
+    pub fn try_new(
+        name: String,
+        static_term: Arc<LogicalPlan>,
+        recursive_term: Arc<LogicalPlan>,
+        is_distinct: bool,
+    ) -> Result<Self> {
+        let rows = static_term.schema();
+        let stepped = recursive_term.schema();
+        if rows.fields().len() != stepped.fields().len() {
+            return plan_err!(
+                "Non-recursive term and recursive term must have the same number of columns ({} != {})",
+                rows.fields().len(),
+                stepped.fields().len()
+            );
+        }
+        let fields = rows
+            .iter()
+            .zip(stepped.fields())
+            .map(|((qualifier, field), stepped)| {
+                let field = if stepped.is_nullable() && !field.is_nullable() {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                } else {
+                    Arc::clone(field)
+                };
+                (qualifier.cloned(), field)
+            })
+            .collect();
+        let schema = DFSchema::new_with_metadata(fields, rows.metadata().clone())?;
+        Ok(Self {
+            name,
+            static_term,
+            recursive_term,
+            is_distinct,
+            schema: Arc::new(schema),
+        })
+    }
+}
+
+// Manual implementation needed because of `schema` field. Comparison excludes this field.
+impl PartialOrd for RecursiveQuery {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let key = |query: &Self| {
+            (
+                query.name.clone(),
+                Arc::clone(&query.static_term),
+                Arc::clone(&query.recursive_term),
+                query.is_distinct,
+            )
+        };
+        key(self)
+            .partial_cmp(&key(other))
+            .filter(|cmp| *cmp != Ordering::Equal || self == other)
+    }
 }
 
 /// Values expression. See

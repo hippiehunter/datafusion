@@ -351,6 +351,71 @@ fn a_recursive_item_scans_its_work_table_under_its_own_name() {
     assert_eq!(names, ["R"]);
 }
 
+/// Whether each column of the recursive query in `plan`, and of the work
+/// table its recursive term scans, is nullable.
+fn recursive_item_nullability(plan: &LogicalPlan) -> (Vec<bool>, Vec<bool>) {
+    let nullable = |fields: &arrow::datatypes::Fields| -> Vec<bool> {
+        fields.iter().map(|field| field.is_nullable()).collect()
+    };
+    let mut item = Vec::new();
+    let mut work_table = Vec::new();
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::RecursiveQuery(query) = node {
+            item = nullable(query.schema.fields());
+            query
+                .recursive_term
+                .apply_with_subqueries(|inner| {
+                    if let LogicalPlan::TableScan(scan) = inner
+                        && scan.table_name.table() == query.name
+                    {
+                        work_table = nullable(scan.projected_schema.fields());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .expect("walk the recursive term");
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("walk the plan");
+    (item, work_table)
+}
+
+/// A recursive item's rows are rows of either term, and a later step reads
+/// the rows the recursive term returned: a column that term may return NULL
+/// in is nullable in the item and in the work table, whatever the
+/// non-recursive term says of it. A column neither term returns NULL in
+/// stays as the non-recursive term has it.
+#[test]
+fn a_recursive_item_is_nullable_where_either_term_is() {
+    let plan = postgres(
+        "WITH RECURSIVE r(n, d) AS (SELECT 0, j1_id FROM j1 UNION ALL \
+         SELECT n + 1, CASE WHEN d = 1 THEN NULL ELSE d END FROM r WHERE n < 3) \
+         SELECT n, d FROM r",
+    )
+    .expect("planned");
+    assert_eq!(
+        recursive_item_nullability(&plan),
+        (vec![false, true], vec![false, true])
+    );
+}
+
+/// A column the recursive term copies from one it may return NULL in is
+/// nullable as well, though the term returns no NULL in it from the
+/// non-recursive term's rows.
+#[test]
+fn a_recursive_item_is_nullable_where_a_later_step_makes_it_so() {
+    let plan = postgres(
+        "WITH RECURSIVE r(n, a, b) AS (SELECT 0, j1_id, j1_id FROM j1 UNION ALL \
+         SELECT n + 1, CASE WHEN a = 1 THEN NULL ELSE a END, a FROM r WHERE n < 3) \
+         SELECT n, a, b FROM r",
+    )
+    .expect("planned");
+    assert_eq!(
+        recursive_item_nullability(&plan),
+        (vec![false, true, true], vec![false, true, true])
+    );
+}
+
 #[test]
 fn without_the_dialect_rule_an_item_reads_the_table_of_its_name() {
     let context = MockContextProvider {
