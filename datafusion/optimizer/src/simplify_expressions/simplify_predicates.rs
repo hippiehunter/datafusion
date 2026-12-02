@@ -25,6 +25,7 @@
 //! For example, it can simplify `x > 5 AND x > 6` to just `x > 6`, as the latter condition
 //! encompasses the former, resulting in fewer checks during query execution.
 
+use arrow::datatypes::DataType;
 use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_expr::{BinaryExpr, Expr, Operator};
 use std::collections::BTreeMap;
@@ -133,14 +134,28 @@ fn simplify_column_predicates(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
     let mut result = Vec::new();
 
     if !eq_predicates.is_empty() {
-        // If there are many equality predicates, we can only keep one if they are all the same
-        if eq_predicates.len() == 1
-            || eq_predicates.iter().all(|e| e == &eq_predicates[0])
-        {
-            result.push(eq_predicates.pop().unwrap());
-        } else {
-            // If they are not the same, add a false predicate
+        // Each equality compares the column with a literal, written on
+        // either side. Equalities with one literal are one predicate. No
+        // row satisfies equalities with two integers or two Booleans: for
+        // those types two literals that differ are two values. Two strings
+        // that differ may be equal under the column's collation, and two
+        // floats under IEEE comparison, so such a pair is left as it is.
+        let values: Vec<&ScalarValue> =
+            eq_predicates.iter().filter_map(compared_literal).collect();
+        let one_value = values.len() == eq_predicates.len()
+            && values.windows(2).all(|pair| pair[0] == pair[1]);
+        let two_values = values.iter().enumerate().any(|(index, value)| {
+            differs_only_as_another_value(&value.data_type())
+                && values[..index].iter().any(|earlier| {
+                    earlier.data_type() == value.data_type() && earlier != value
+                })
+        });
+        if one_value {
+            result.push(eq_predicates.swap_remove(0));
+        } else if two_values {
             result.push(Expr::Literal(ScalarValue::Boolean(Some(false)), None));
+        } else {
+            result.extend(eq_predicates);
         }
     }
 
@@ -230,6 +245,21 @@ fn find_most_restrictive_predicate(
     Ok(Some(predicates[most_restrictive_idx].clone()))
 }
 
+/// Whether two literals of `data_type` that differ are two values no column
+/// is equal to at once: the type's equality is the identity of its values.
+fn differs_only_as_another_value(data_type: &DataType) -> bool {
+    data_type.is_integer() || matches!(data_type, DataType::Boolean)
+}
+
+/// The literal a comparison of a column with a literal compares it with,
+/// whichever side the literal is written on.
+fn compared_literal(predicate: &Expr) -> Option<&ScalarValue> {
+    let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = predicate else {
+        return None;
+    };
+    right.as_literal().or_else(|| left.as_literal())
+}
+
 /// Extracts a column reference from an expression, if present.
 ///
 /// This function checks if the given expression is a column reference or contains one,
@@ -250,7 +280,6 @@ fn extract_column_from_expr(expr: &Expr) -> Option<Column> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::DataType;
     use datafusion_expr::{cast, col, lit};
 
     #[test]
@@ -337,5 +366,44 @@ mod tests {
             }) if left == &Box::new(col("b")) && right == &Box::new(lit(20i32)))
         });
         assert!(has_b_predicate, "Should have b > 20 predicate");
+    }
+
+    #[test]
+    fn an_equality_written_both_ways_is_one_predicate() {
+        // a = 1 AND 1 = a holds for the rows a = 1 holds for.
+        let predicates = vec![col("a").eq(lit(1i32)), lit(1i32).eq(col("a"))];
+
+        let result = simplify_predicates(predicates).unwrap();
+
+        assert_eq!(result, vec![col("a").eq(lit(1i32))]);
+    }
+
+    #[test]
+    fn equalities_with_two_values_hold_for_no_row() {
+        let predicates = vec![col("a").eq(lit(1i32)), lit(2i32).eq(col("a"))];
+
+        let result = simplify_predicates(predicates).unwrap();
+
+        assert_eq!(result, vec![lit(false)]);
+    }
+
+    #[test]
+    fn equalities_with_two_strings_are_kept() {
+        // Under a case-insensitive collation both hold for one row.
+        let predicates = vec![col("a").eq(lit("x")), col("a").eq(lit("X"))];
+
+        let result = simplify_predicates(predicates.clone()).unwrap();
+
+        assert_eq!(result, predicates);
+    }
+
+    #[test]
+    fn equalities_with_values_of_two_types_are_kept() {
+        // Nothing here says how an Int32 one compares with an Int64 one.
+        let predicates = vec![col("a").eq(lit(1i32)), col("a").eq(lit(1i64))];
+
+        let result = simplify_predicates(predicates.clone()).unwrap();
+
+        assert_eq!(result, predicates);
     }
 }
