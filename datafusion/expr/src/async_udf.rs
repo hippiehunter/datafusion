@@ -46,7 +46,7 @@ pub trait AsyncScalarUDFImpl: ScalarUDFImpl {
     /// Invoke the function asynchronously with the async arguments
     async fn invoke_async_with_args(
         &self,
-        args: ScalarFunctionArgs,
+        args: ScalarFunctionArgs<'_>,
     ) -> Result<ColumnarValue>;
 }
 
@@ -95,7 +95,7 @@ impl AsyncScalarUDF {
     /// Invoke the function asynchronously with the async arguments
     pub async fn invoke_async_with_args(
         &self,
-        args: ScalarFunctionArgs,
+        args: ScalarFunctionArgs<'_>,
     ) -> Result<ColumnarValue> {
         self.inner.invoke_async_with_args(args).await
     }
@@ -181,7 +181,7 @@ mod tests {
     impl AsyncScalarUDFImpl for TestAsyncUDFImpl1 {
         async fn invoke_async_with_args(
             &self,
-            _args: ScalarFunctionArgs,
+            _args: ScalarFunctionArgs<'_>,
         ) -> Result<ColumnarValue> {
             todo!()
         }
@@ -218,7 +218,7 @@ mod tests {
     impl AsyncScalarUDFImpl for TestAsyncUDFImpl2 {
         async fn invoke_async_with_args(
             &self,
-            _args: ScalarFunctionArgs,
+            _args: ScalarFunctionArgs<'_>,
         ) -> Result<ColumnarValue> {
             todo!()
         }

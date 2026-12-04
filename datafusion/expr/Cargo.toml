@@ -59,6 +59,7 @@ itertools = { workspace = true }
 paste = { workspace = true }
 recursive = { workspace = true, optional = true }
 serde_json = { workspace = true }
+smallvec = { workspace = true }
 
 [dev-dependencies]
 ctor = { workspace = true }

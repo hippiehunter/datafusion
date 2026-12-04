@@ -22,7 +22,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{internal_err, not_impl_err};
-use datafusion_expr::ScalarFunctionArgs;
+use datafusion_expr::{ArgumentValues, ScalarFunctionArgs};
 use datafusion_expr::async_udf::AsyncScalarUDF;
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -159,16 +159,16 @@ impl AsyncFuncExpr {
                     .args()
                     .iter()
                     .map(|e| e.evaluate(&current_batch))
-                    .collect::<Result<Vec<_>>>()?;
+                    .collect::<Result<ArgumentValues>>()?;
                 result_batches.push(
                     async_udf
                         .invoke_async_with_args(ScalarFunctionArgs {
                             args,
-                            arg_fields: arg_fields.clone(),
+                            arg_fields: &arg_fields,
                             number_rows: current_batch.num_rows(),
-                            return_field: Arc::clone(&self.return_field),
-                            config_options: Arc::clone(&config_options),
-                            session: scalar_function_expr.session().cloned(),
+                            return_field: &self.return_field,
+                            config_options: &config_options,
+                            session: scalar_function_expr.session(),
                         })
                         .await?,
                 );
@@ -178,17 +178,17 @@ impl AsyncFuncExpr {
                 .args()
                 .iter()
                 .map(|e| e.evaluate(batch))
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<ArgumentValues>>()?;
 
             result_batches.push(
                 async_udf
                     .invoke_async_with_args(ScalarFunctionArgs {
-                        args: args.to_vec(),
-                        arg_fields,
+                        args,
+                        arg_fields: &arg_fields,
                         number_rows: batch.num_rows(),
-                        return_field: Arc::clone(&self.return_field),
-                        config_options: Arc::clone(&config_options),
-                        session: scalar_function_expr.session().cloned(),
+                        return_field: &self.return_field,
+                        config_options: &config_options,
+                        session: scalar_function_expr.session(),
                     })
                     .await?,
             );

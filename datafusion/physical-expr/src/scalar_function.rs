@@ -46,8 +46,8 @@ use datafusion_expr::session::SessionProvider;
 use datafusion_expr::sort_properties::ExprProperties;
 use datafusion_expr::type_coercion::functions::data_types_with_scalar_udf;
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, Volatility,
-    expr_vec_fmt,
+    ArgumentValues, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    Volatility, expr_vec_fmt,
 };
 
 /// Physical expression of a scalar function
@@ -59,7 +59,7 @@ pub struct ScalarFunctionExpr {
     config_options: Arc<ConfigOptions>,
     /// Captured per-session context. Stamped at physical-planning time from
     /// [`datafusion_expr::execution_props::ExecutionProps::session`] and
-    /// cloned into every invocation via
+    /// lent to every invocation via
     /// [`datafusion_expr::udf::ScalarFunctionArgs::session`].
     session: Option<Arc<dyn SessionProvider>>,
 }
@@ -139,15 +139,15 @@ impl ScalarFunctionExpr {
 
     /// Attach a `SessionProvider` to this physical expression. Stamped
     /// during `create_physical_expr` from `ExecutionProps::session` and
-    /// passed into every invocation via `ScalarFunctionArgs::session`.
+    /// lent to every invocation via `ScalarFunctionArgs::session`.
     pub fn with_session(mut self, session: Option<Arc<dyn SessionProvider>>) -> Self {
         self.session = session;
         self
     }
 
-    /// Access the captured session provider, if any.
-    pub fn session(&self) -> Option<&Arc<dyn SessionProvider>> {
-        self.session.as_ref()
+    /// The captured session provider, if any, as an invocation borrows it.
+    pub fn session(&self) -> Option<&dyn SessionProvider> {
+        self.session.as_deref()
     }
 
     /// Get the scalar function implementation
@@ -284,7 +284,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
             .args
             .iter()
             .map(|e| e.evaluate(batch))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<ArgumentValues>>()?;
 
         let arg_fields = self
             .args
@@ -300,11 +300,11 @@ impl PhysicalExpr for ScalarFunctionExpr {
         // evaluate the function
         let output = self.fun.invoke_with_args(ScalarFunctionArgs {
             args,
-            arg_fields,
+            arg_fields: &arg_fields,
             number_rows: batch.num_rows(),
-            return_field: Arc::clone(&self.return_field),
-            config_options: Arc::clone(&self.config_options),
-            session: self.session.clone(),
+            return_field: &self.return_field,
+            config_options: &self.config_options,
+            session: self.session.as_deref(),
         })?;
 
         if let ColumnarValue::Array(array) = &output

@@ -31,6 +31,7 @@ use datafusion_common::{
 };
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::interval_arithmetic::Interval;
+use smallvec::SmallVec;
 use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -348,7 +349,7 @@ impl ScalarUDF {
     /// See [`ScalarUDFImpl::invoke_with_args`] for details.
     pub fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         #[cfg(debug_assertions)]
-        let return_field = Arc::clone(&args.return_field);
+        let return_field = args.return_field;
         let result = self.inner.invoke_with_args(args)?;
         // Maybe this could be enabled always?
         // This doesn't use debug_assert!, but it's meant to run anywhere except on production. It's same in spirit, thus conditioning on debug_assertions.
@@ -471,32 +472,44 @@ where
     }
 }
 
+/// The evaluated arguments of one scalar function call, held inline for a
+/// call of up to four: building them allocates nothing in the common case,
+/// and a function consumes them as it would a vector (`remove`, `into_iter`,
+/// indexing, slicing).
+pub type ArgumentValues = SmallVec<[ColumnarValue; 4]>;
+
 /// Arguments passed to [`ScalarUDFImpl::invoke_with_args`] when invoking a
 /// scalar function.
+///
+/// Everything but the evaluated arguments is lent for the call (`'a`): the
+/// caller keeps its fields, options and settings, so building the arguments
+/// takes no reference count and allocates nothing for them. A function that
+/// passes them on to a nested call lends them again; one that keeps one of
+/// them past the call clones it there.
 #[derive(Debug, Clone)]
-pub struct ScalarFunctionArgs {
+pub struct ScalarFunctionArgs<'a> {
     /// The evaluated arguments to the function
-    pub args: Vec<ColumnarValue>,
+    pub args: ArgumentValues,
     /// Field associated with each arg, if it exists
-    pub arg_fields: Vec<FieldRef>,
+    pub arg_fields: &'a [FieldRef],
     /// The number of rows in record batch being evaluated
     pub number_rows: usize,
     /// The return field of the scalar function returned (from `return_type`
     /// or `return_field_from_args`) when creating the physical expression
     /// from the logical expression
-    pub return_field: FieldRef,
+    pub return_field: &'a FieldRef,
     /// The config options at execution time (static config — DataFusion
     /// execution settings, extension knobs). Do not use this to carry
     /// per-session state; use `session` instead.
-    pub config_options: Arc<ConfigOptions>,
+    pub config_options: &'a ConfigOptions,
     /// The settings of the statement this evaluation belongs to, which a
     /// function whose result depends on a setting reads as it runs. `None`
     /// where no statement's settings apply, such as const-folding during
     /// planning; a function that reads a setting fails loudly there.
-    pub session: Option<Arc<dyn SessionProvider>>,
+    pub session: Option<&'a dyn SessionProvider>,
 }
 
-impl ScalarFunctionArgs {
+impl ScalarFunctionArgs<'_> {
     /// The return type of the function. See [`Self::return_field`] for more
     /// details.
     pub fn return_type(&self) -> &DataType {
@@ -1288,11 +1301,11 @@ mod tests {
         };
         let invoke = |value: ScalarValue, promised: DataType| {
             udf.invoke_with_args(ScalarFunctionArgs {
-                arg_fields: vec![Arc::new(Field::new("a", value.data_type(), true))],
-                args: vec![ColumnarValue::Scalar(value)],
+                arg_fields: &[Arc::new(Field::new("a", value.data_type(), true))],
+                args: [ColumnarValue::Scalar(value)].into_iter().collect(),
                 number_rows: 1,
-                return_field: Arc::new(Field::new("r", promised, true)),
-                config_options: Arc::new(ConfigOptions::default()),
+                return_field: &Arc::new(Field::new("r", promised, true)),
+                config_options: &ConfigOptions::default(),
                 session: None,
             })
         };
