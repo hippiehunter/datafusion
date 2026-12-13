@@ -85,7 +85,7 @@ half = { version = "2.7.0", default-features = false }
 hashbrown = { version = "0.16", features = ["allocator-api2"] }
 indexmap = "2.12.1"
 insta = { version = "1.43.2", features = ["glob", "filters"] }
-jsonb = { git = "https://github.com/hippiehunter/jsonb.git", branch = "main" }
+jsonb = { git = "https://github.com/hippiehunter/jsonb.git", rev = "08e5261c189302b5a736d58e1494fb5f018cdb26" }
 itertools = "0.14"
 log = "^0.4"
 num-traits = { version = "0.2" }
