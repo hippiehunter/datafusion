@@ -17,8 +17,8 @@
 
 use crate::definition_plan::{SetReturningCall, WithQuery, as_definition_node};
 use crate::planner::{
-    PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm, RawWindowExpr,
-    RoutineCallKind, SqlToRel, TypeNamedCall,
+    BoundCall, PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm, RawWindowExpr,
+    RoutineCallKind, SqlToRel,
 };
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -45,8 +45,8 @@ use datafusion_expr::utils::{
     ORACLE_VECTOR_KEYWORD_METADATA_KEY, ORACLE_VECTOR_METRIC, ORACLE_VECTOR_STORAGE,
 };
 use sqlparser::ast::{
-    AstBox as SQLBox, CastKind, DuplicateTreatment, Expr as SQLExpr,
-    Function as SQLFunction, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
+    AstBox as SQLBox, DuplicateTreatment, Expr as SQLExpr,
+    Function as SQLFunction, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause,
     FunctionArgumentList, FunctionArguments, ListAggOnOverflow, ObjectName, OracleVectorKeyword,
     OrderByExpr, Spanned, Value, VectorUnconstrainedPosition, WindowSpec, WindowType,
 };
@@ -80,32 +80,6 @@ pub(crate) fn oracle_vector_keyword_literal(keyword: OracleVectorKeyword) -> Exp
             position.to_string(),
         )]))),
     )
-}
-
-/// The value a `VARIADIC value` argument labels, or the argument itself.
-fn labelled_value(argument: &Expr) -> &Expr {
-    match argument {
-        Expr::ScalarFunction(marker)
-            if marker.func.name() == VARIADIC_MARKER_FUNCTION
-                && marker.args.len() == 1 =>
-        {
-            &marker.args[0]
-        }
-        argument => argument,
-    }
-}
-
-/// [`labelled_value`] of an owned argument.
-fn into_labelled_value(argument: Expr) -> Expr {
-    match argument {
-        Expr::ScalarFunction(mut marker)
-            if marker.func.name() == VARIADIC_MARKER_FUNCTION
-                && marker.args.len() == 1 =>
-        {
-            marker.args.swap_remove(0)
-        }
-        argument => argument,
-    }
 }
 
 /// `error`, a refusal of a call, reported at the call's name `span`.
@@ -660,20 +634,6 @@ impl SqlToRel<'_> {
             return Ok(self.written_sublink(array, expr::ARRAY_SUBLINK));
         }
 
-        // PostgreSQL typecast-as-function syntax: bpchar(expr) → CAST(expr AS CHARACTER)
-        if name.eq_ignore_ascii_case("bpchar")
-            && let FunctionArguments::List(list) = &function.args
-            && list.args.len() == 1
-            && let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) = &list.args[0]
-        {
-            let inner_expr =
-                self.sql_expr_to_logical_expr(inner, schema, planner_context)?;
-            return Ok(Expr::Cast(datafusion_expr::Cast::new(
-                Box::new(inner_expr),
-                DataType::Utf8,
-            )));
-        }
-
         // The SQL/JSON forms carry their behaviour in clauses rather than in
         // ordinary arguments, so they are resolved before the generic binder
         // sees the call.
@@ -711,16 +671,20 @@ impl SqlToRel<'_> {
         // it shouldn't have ordering requirement as function argument
         // required ordering should be defined in OVER clause.
         let is_function_window = over.is_some();
-        let sql_parser_span = object_name.0[0].span();
+        let call_span = crate::utils::convert_parser_span(object_name.0[0].span());
         let name_parts = self.normalized_function_name_parts(object_name)?;
         let name = name_parts.join(".");
+        let normal_form_args = unicode_normal_form_args(&name, args);
+        let args = normal_form_args.as_deref().unwrap_or(args);
+        let variadic = crate::utils::writes_variadic(args)?;
         let call_form = |resolved| RawCallForm {
             name: name.clone(),
-            name_span: crate::utils::convert_parser_span(sql_parser_span),
+            name_span: call_span,
             args: Vec::new(),
             arg_spans: Vec::new(),
             within_group: 0,
             star: false,
+            variadic,
             distinct,
             order_by: !order_by.is_empty(),
             filter: filter.is_some(),
@@ -743,20 +707,30 @@ impl SqlToRel<'_> {
             );
         }
 
-        // A call that writes WITHIN GROUP is checked against the routine its
-        // arguments and sort keys select before any family plans it.
+        // A call that writes WITHIN GROUP is looked up by its arguments and
+        // its sort keys together.
+        let mut bound = None;
         if !within_group.is_empty() {
-            self.check_call_form(
+            let (mut call, names) = self.written_call_form(
                 call_form(None),
                 args,
                 within_group,
                 schema,
                 planner_context,
             )?;
+            bound = self.bind_routine_call(&name_parts, &mut call, &names, schema)?;
+            if bound.is_none() {
+                self.check_call_form(&call, schema)?;
+            }
             if over.is_some() && !orders_its_values {
                 return plan_err!(
                     "OVER and WITHIN GROUP clause cannot be used together. \
                     OVER is for window functions, whereas WITHIN GROUP is for ordered set aggregate functions"
+                );
+            }
+            if !matches!(bound, None | Some(BoundCall::Aggregate(_))) {
+                return plan_err!(
+                    "WITHIN GROUP is only supported for ordered-set aggregate functions"
                 );
             }
         }
@@ -843,6 +817,57 @@ impl SqlToRel<'_> {
             return Ok(function.call(args));
         }
 
+        // The arguments are planned once, for the routine the call binds and
+        // for whichever way below plans the call. A name written without an
+        // argument list is a variable or a value of the session, and ROW's
+        // arguments are the fields of a row, so neither is a routine's call.
+        let mut planned_args = None;
+        if within_group.is_empty() && !function_without_parentheses && name != "row" {
+            let (mut call, names) = self.written_call_form(
+                call_form(None),
+                args,
+                &[],
+                schema,
+                planner_context,
+            )?;
+            bound = self.bind_routine_call(&name_parts, &mut call, &names, schema)?;
+            planned_args = (!call.star).then_some((call.args, names));
+        }
+        // Only the routine a call binds says how it takes a VARIADIC array.
+        if variadic && bound.is_none() {
+            return Err(self.undefined_function(
+                &name_parts,
+                args,
+                call_span,
+                schema,
+                planner_context,
+            )?);
+        }
+        match bound {
+            Some(BoundCall::Function {
+                function,
+                args,
+                written,
+            }) => {
+                return self.plan_scalar_call(
+                    ScalarCall {
+                        function,
+                        args,
+                        written,
+                        object_name,
+                        name_parts: &name_parts,
+                        span: call_span,
+                    },
+                    schema,
+                );
+            }
+            Some(BoundCall::Cast { value, target }) => {
+                return self.plan_written_cast(value, &target, schema);
+            }
+            Some(BoundCall::Value(value)) => return Ok(value),
+            other => bound = other,
+        }
+
         // A set-returning function multiplies the row it is written in: each
         // of its rows becomes a row of the query, so the call plans as the
         // unnest of the lists it expands to. In the SELECT list that unnest
@@ -850,17 +875,24 @@ impl SqlToRel<'_> {
         // `Expr::Unnest` into the plan's `Unnest`. A plan made to be printed
         // keeps the call as written, typed as the row that unnest produces.
         'set_returning: {
-            if over.is_some() || !self.context_provider.is_set_returning_function(&name) {
+            let (returns_set, routine) = match &bound {
+                Some(BoundCall::SetReturning(routine)) => (true, Some(*routine)),
+                Some(_) => (false, None),
+                None => (self.context_provider.is_set_returning_function(&name), None),
+            };
+            if over.is_some() || !returns_set {
                 break 'set_returning;
             }
             let (srf_args, arg_names) =
-                self.function_args_to_expr_with_names(args, schema, planner_context)?;
+                self.call_args(planned_args.take(), args, schema, planner_context)?;
             // The arguments can select another function of the name, which
             // the call then plans as below.
-            if !self
+            if bound.is_none()
+                && !self
                 .context_provider
                 .set_returning_function_takes(&name, &srf_args, schema)?
             {
+                planned_args = Some((srf_args, arg_names));
                 break 'set_returning;
             }
             // A call kept as written keeps its arguments in written order
@@ -882,7 +914,8 @@ impl SqlToRel<'_> {
                 .then(|| srf_args.clone());
             let expanded = match self
                 .context_provider
-                .plan_set_returning_function(&name, &srf_args, schema, None, None)?
+                .plan_set_returning_function(&name, &srf_args, variadic, schema, None, None,
+            )?
             {
                 Some(crate::planner::SetReturningColumns::Lists(columns)) => {
                     self.set_returning_expr(&name, columns)?
@@ -890,12 +923,14 @@ impl SqlToRel<'_> {
                 Some(crate::planner::SetReturningColumns::Rows(rows)) => {
                     Expr::Unnest(Unnest::new(rows))
                 }
-                None => self.set_returning_source_expr(&name, srf_args, schema)?,
+                None => {
+                    self.set_returning_source_expr(&name, srf_args, variadic, schema)?
+                }
             };
             return match written_args {
                 Some(args) => {
                     let (_, row) = expanded.to_field(schema)?;
-                    let call = SetReturningCall::new(name.clone(), row).call(args);
+                    let call = SetReturningCall::new(name.clone(), row).call(routine, args);
                     match written_positions {
                         Some(written) => self.plan_written_named_call(call, &written),
                         None => Ok(call),
@@ -913,7 +948,11 @@ impl SqlToRel<'_> {
         // coercion. WITHIN GROUP is an ordered-set aggregate's clause, which
         // no scalar function takes: a call that writes it belongs to the
         // aggregate family of its name whatever its argument types.
-        let scalar_udf = match self.context_provider.get_function_meta(&name) {
+        let named = match &bound {
+            Some(BoundCall::Aggregate(_) | BoundCall::Window(_)) => None,
+            _ => self.context_provider.get_function_meta(&name),
+        };
+        let scalar_udf = match named {
             Some(_)
                 if !within_group.is_empty()
                     && self.context_provider.get_aggregate_meta(&name).is_some() =>
@@ -921,8 +960,8 @@ impl SqlToRel<'_> {
                 None
             }
             Some(fm) if self.context_provider.get_aggregate_meta(&name).is_some() => {
-                let (probe_args, _) =
-                    self.function_args_to_expr_with_names(args, schema, planner_context)?;
+                let (probe_args, names) =
+                    self.call_args(planned_args.take(), args, schema, planner_context)?;
                 let accepts = match probe_args
                     .iter()
                     .map(|arg| arg.get_type(schema))
@@ -936,6 +975,7 @@ impl SqlToRel<'_> {
                     }
                     Err(_) => true,
                 };
+                planned_args = Some((probe_args, names));
                 accepts.then_some(fm)
             }
             other => other,
@@ -946,29 +986,27 @@ impl SqlToRel<'_> {
                     "WITHIN GROUP is only supported for ordered-set aggregate functions"
                 );
             }
-            let normal_form_args = unicode_normal_form_args(&name, args);
-            let args = normal_form_args.as_deref().unwrap_or(args);
             // The clauses of an aggregate or window call, and the `*` of
-            // `count(*)`, are the routine's to accept, and a scalar function
-            // takes none of them.
+            // `count(*)`, are none a scalar function takes.
             if over.is_some()
                 || filter.is_some()
                 || distinct
                 || !order_by.is_empty()
                 || args.iter().any(is_star_argument)
             {
-                self.check_call_form(
+                let (call, _) = self.written_call_form(
                     call_form(Some(RoutineCallKind::Scalar)),
                     args,
                     &[],
                     schema,
                     planner_context,
                 )?;
+                self.check_call_form(&call, schema)?;
             }
             let (args, arg_names) = if name == "row" {
                 self.row_constructor_args_to_expr(args, schema, planner_context)?
             } else {
-                self.function_args_to_expr_with_names(args, schema, planner_context)?
+                self.call_args(planned_args.take(), args, schema, planner_context)?
             };
 
             // Special handling for JSON_OBJECT: convert named args (key: value) to positional args
@@ -999,7 +1037,6 @@ impl SqlToRel<'_> {
             };
 
             let mut written_arguments = None;
-            let positional = arg_names.iter().all(Option::is_none);
             let (fm, resolved_args) = if arg_names.iter().any(|name| name.is_some()) {
                 if let Some((chosen, resolved)) = self
                     .context_provider
@@ -1029,10 +1066,7 @@ impl SqlToRel<'_> {
                             &name, &args, &arg_names, schema,
                         )?
                     {
-                        let span = crate::utils::convert_parser_span(sql_parser_span);
-                        let message = error.to_string();
-                        return Err(
-                            error.with_diagnostic(Diagnostic::new_error(message, span))
+                        return Err(at_call_span(error, call_span)
                         );
                     }
                     return plan_err!(
@@ -1044,69 +1078,22 @@ impl SqlToRel<'_> {
                 (fm, args)
             };
 
-            // After resolution, all arguments are positional
-            let mut resolved_args = resolved_args;
-            // One positional argument under a type's name is the cast to
-            // that type when the provider reads the call as one. A
-            // `VARIADIC` label is no part of the value cast.
-            if positional
-                && let [argument] = resolved_args.as_slice()
-                && let Some(target) = self.context_provider.function_syntax_cast(
-                    &fm,
-                    labelled_value(argument),
-                    schema,
-                )?
-            {
-                let argument = into_labelled_value(resolved_args.swap_remove(0));
-                return self.finish_cast_expr(
-                    argument,
-                    &target,
-                    CastKind::Cast,
-                    None,
-                    schema,
-                );
-            }
-            let call_span = crate::utils::convert_parser_span(sql_parser_span);
-            for planner in self.context_provider.get_expr_planners() {
-                match planner.plan_function_arguments(
-                    &fm,
+            return self.plan_scalar_call(
+                ScalarCall {
+                    function: fm,
+                    args: resolved_args,
+                    written: written_arguments,
                     object_name,
-                    call_span,
-                    resolved_args,
-                    schema,
-                )? {
-                    PlannerResult::Planned(expr) => return Ok(expr),
-                    PlannerResult::Original(args) => resolved_args = args,
-                }
+                    name_parts: &name_parts,
+                    span: call_span,
+                },
+                schema,
+            );
             }
-            let inner = ScalarFunction::new_udf(fm, resolved_args);
-            self.refuse_mismatched_call(&name_parts, &inner, call_span, schema)?;
-
-            if let Some(written) = written_arguments {
-                return self
-                    .plan_written_named_call(Expr::ScalarFunction(inner), &written);
-            }
-            if name.eq_ignore_ascii_case(inner.name()) {
-                return Ok(Expr::ScalarFunction(inner));
-            } else {
-                // If the function is called by an alias, a verbose string representation is created
-                // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
-                // to ensure the output column name matches the user's query.
-                let arg_names = inner
-                    .args
-                    .iter()
-                    .map(|arg| arg.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let verbose_alias = format!("{name}({arg_names})");
-
-                return Ok(Expr::ScalarFunction(inner).alias(verbose_alias));
-            }
-        }
 
         // Build Unnest expression
         if name.eq("unnest") {
-            let mut exprs = self.function_args_to_expr(args, schema, planner_context)?;
+            let (mut exprs, _) = self.call_args(planned_args.take(), args, schema, planner_context)?;
             if exprs.len() != 1 {
                 return plan_err!("unnest() requires exactly one argument");
             }
@@ -1119,10 +1106,7 @@ impl SqlToRel<'_> {
             let message = "aggregate ORDER BY is not implemented for window functions";
             return Err(sqlstate_datafusion_err("0A000", message).with_diagnostic(
                 Diagnostic::new_error(
-                    message,
-                    crate::utils::convert_parser_span(sql_parser_span),
-                ),
-            ));
+                    message, call_span)));
         }
         // Then, window function
         if let Some((window, window_reference)) = window {
@@ -1156,9 +1140,20 @@ impl SqlToRel<'_> {
                 )
             };
 
-            if let Ok(fun) = self.find_window_func(&name) {
+            let window_function = match &bound {
+                Some(BoundCall::Aggregate(aggregate)) => {
+                    Ok(WindowFunctionDefinition::AggregateUDF(
+                        std::sync::Arc::clone(aggregate),
+                    ))
+                }
+                Some(BoundCall::Window(window)) => Ok(
+                    WindowFunctionDefinition::WindowUDF(std::sync::Arc::clone(window)),
+                ),
+                _ => self.find_window_func(&name),
+            };
+            if let Ok(fun) = window_function {
                 let (mut args, arg_names) =
-                    self.function_args_to_expr_with_names(args, schema, planner_context)?;
+                    self.call_args(planned_args.take(), args, schema, planner_context)?;
                 self.append_overflow_arguments(on_overflow, &mut args, schema, planner_context)?;
 
                 let resolved_args = if arg_names.iter().any(|name| name.is_some()) {
@@ -1189,7 +1184,7 @@ impl SqlToRel<'_> {
                 let planned = self.plan_window_call(
                     RawWindowExpr {
                         name: name.clone(),
-                        name_span: crate::utils::convert_parser_span(sql_parser_span),
+                        name_span: call_span,
                         func_def: fun,
                         args: resolved_args,
                         partition_by,
@@ -1223,7 +1218,14 @@ impl SqlToRel<'_> {
             }
         } else {
             // User defined aggregate functions (UDAF) have precedence in case it has the same name as a scalar built-in function
-            if let Some(fm) = self.context_provider.get_aggregate_meta(&name) {
+            let aggregate = match &bound {
+                Some(BoundCall::Aggregate(aggregate)) => {
+                    Some(std::sync::Arc::clone(aggregate))
+                }
+                Some(_) => None,
+                None => self.context_provider.get_aggregate_meta(&name),
+            };
+            if let Some(fm) = aggregate {
                 if null_treatment.is_some() && !fm.supports_null_handling_clause() {
                     return plan_err!(
                         "[IGNORE | RESPECT] NULLS are not permitted for {}",
@@ -1239,22 +1241,22 @@ impl SqlToRel<'_> {
                 // `f(*)` passes an ordered-set aggregate no argument. The
                 // direct arguments of an ordered-set aggregate keep every
                 // argument the call wrote.
-                let mut args_with_names = Vec::with_capacity(args.len());
-                for arg in args
+                let (mut args, mut arg_names) = if uses_within_group {
+                    args
                     .iter()
-                    .filter(|arg| !(uses_within_group && is_star_argument(arg)))
-                {
-                    let planned = self.sql_fn_arg_to_logical_expr_with_name(
+                    .filter(|arg| !is_star_argument(arg))
+                        .map(|arg| {
+                            self.sql_fn_arg_to_logical_expr_with_name(
                         arg,
                         schema,
                         planner_context,
-                    )?;
-                    if uses_within_group || !self.call_discards(arg, &planned.0) {
-                        args_with_names.push(planned);
-                    }
-                }
-                let (mut args, mut arg_names): (Vec<Expr>, Vec<Option<String>>) =
-                    args_with_names.into_iter().unzip();
+                    )
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter().unzip()
+                } else {
+                    self.call_args(planned_args.take(), args, schema, planner_context)?
+                };
 
                 if !within_group.is_empty() && !supports_within_group {
                     return plan_err!(
@@ -1394,7 +1396,7 @@ impl SqlToRel<'_> {
 
                 let mut aggregate_expr = RawAggregateExpr {
                     name: name.clone(),
-                    name_span: crate::utils::convert_parser_span(sql_parser_span),
+                    name_span: call_span,
                     func: fm,
                     args: resolved_args,
                     distinct,
@@ -1477,51 +1479,23 @@ impl SqlToRel<'_> {
             && within_group.is_empty()
             && self.context_provider.get_window_meta(&name).is_some()
         {
-            self.check_call_form(
+            let (call, _) = self.written_call_form(
                 call_form(Some(RoutineCallKind::Window)),
                 args,
                 &[],
                 schema,
                 planner_context,
             )?;
-        }
-
-        // A plain call of one positional argument that no function family
-        // answers to, under a type's name, is the cast to that type where the
-        // provider reads it as one (PostgreSQL's `func_get_detail` coercion).
-        if !function_without_parentheses
-            && over.is_none()
-            && filter.is_none()
-            && order_by.is_empty()
-            && within_group.is_empty()
-            && !distinct
-            && let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = args
-        {
-            let argument = self.sql_expr_to_logical_expr(argument, schema, planner_context)?;
-            match self
-                .context_provider
-                .type_named_call_cast(&name_parts, &argument, schema)?
-            {
-                Some(TypeNamedCall::Cast(target)) => {
-                    return self.finish_cast_expr(
-                        argument,
-                        &target,
-                        CastKind::Cast,
-                        None,
-                        schema,
-                    );
+            self
+                .check_call_form(&call, schema)?;
                 }
-                Some(TypeNamedCall::Value) => return Ok(argument),
-                None => {}
-            }
-        }
 
         // All function families have declined the call. Let its owner report
         // a dialect-specific error with the original argument identities.
         Err(self.undefined_function(
             &name_parts,
             args,
-            crate::utils::convert_parser_span(sql_parser_span),
+            call_span,
             schema,
             planner_context,
         )?)
@@ -1701,58 +1675,43 @@ impl SqlToRel<'_> {
                 };
                 Ok((value_expr, key_name))
             }
-            // PostgreSQL `VARIADIC expr`: the array is spread over the
-            // function's variadic parameter. The planner cannot spread it
-            // here (the array may be a column), so the argument is wrapped in
-            // the marker function the server registers under this name and
-            // resolves per callee before execution.
+            // The label of `VARIADIC expr` belongs to the call
+            // ([`RawCallForm::variadic`]).
             FunctionArg::Variadic(FunctionArgExpr::Expr(arg)) => {
                 let expr = self.sql_expr_to_logical_expr(arg, schema, planner_context)?;
-                let marker = self
-                    .context_provider
-                    .get_function_meta(VARIADIC_MARKER_FUNCTION)
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(
-                            "VARIADIC function arguments are not supported by this session"
-                                .to_string(),
-                        )
-                    })?;
-                Ok((
-                    Expr::ScalarFunction(ScalarFunction::new_udf(marker, vec![expr])),
-                    None,
-                ))
+                Ok((expr,
+                    None))
             }
             _ => not_impl_err!("Unsupported qualified wildcard argument: {sql:?}"),
         }
     }
 
-    /// Run [`crate::planner::ExprPlanner::check_call_form`] over `call`
-    /// with the written arguments `args` and `WITHIN GROUP` sort keys
-    /// `within_group` lowered against `schema`.
-    fn check_call_form(
+    /// `call` with the written arguments `args` and `WITHIN GROUP` sort keys
+    /// `within_group` lowered against `schema`, and the name each is written
+    /// with. Arguments written in no notation of a call are refused here,
+    /// before any routine is looked up.
+    fn written_call_form(
         &self,
         mut call: RawCallForm,
         args: &[FunctionArg],
         within_group: &[OrderByExpr],
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
-    ) -> Result<()> {
-        let planners = self.context_provider.get_expr_planners();
-        if planners.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<(RawCallForm, Vec<Option<String>>)> {
+        let mut names = Vec::with_capacity(args.len() + within_group.len());
         for arg in args {
             if is_star_argument(arg) {
                 call.star = true;
                 continue;
             }
-            let (expr, _) =
+            let (expr, name) =
                 self.sql_fn_arg_to_logical_expr_with_name(arg, schema, planner_context)?;
             // An ordered-set aggregate's direct arguments are all its own.
             if within_group.is_empty() && self.call_discards(arg, &expr) {
                 continue;
             }
             call.args.push(expr);
+            names.push(name);
             call.arg_spans.push(crate::utils::convert_parser_location(
                 arg.location(),
                 arg.span(),
@@ -1764,16 +1723,138 @@ impl SqlToRel<'_> {
                 schema,
                 planner_context,
             )?);
+            names.push(None);
             call.arg_spans.push(crate::utils::convert_parser_location(
                 sort.expr.location(),
                 sort.expr.span(),
             ));
         }
         call.within_group = within_group.len();
-        for planner in planners {
-            planner.check_call_form(&call, schema)?;
+        if !args.iter().any(is_json_member) {
+            crate::utils::check_call_notation(
+                &call.args,
+                &names,
+                &call.arg_spans,
+                schema,
+            )?;
+        }
+        Ok((call, names))
+    }
+
+    /// Run [`crate::planner::ExprPlanner::check_call_form`] over `call`.
+    fn check_call_form(&self, call: &RawCallForm, schema: &DFSchema) -> Result<()> {
+        for planner in self.context_provider.get_expr_planners() {
+            planner.check_call_form(call, schema)?;
         }
         Ok(())
+    }
+
+    /// [`crate::planner::ContextProvider::bind_routine_call`], a refusal that
+    /// names no position of its own reported at the call's name.
+    pub(super) fn bind_routine_call(
+        &self,
+        name_parts: &[String],
+        call: &mut RawCallForm,
+        argument_names: &[Option<String>],
+        schema: &DFSchema,
+    ) -> Result<Option<BoundCall>> {
+        let span = call.name_span;
+        self.context_provider
+            .bind_routine_call(name_parts, call, argument_names, schema)
+            .map_err(|error| match error.diagnostic() {
+                Some(_) => error,
+                None => at_call_span(error, span),
+            })
+    }
+
+    /// The arguments of a call: `planned` where its binding planned them,
+    /// otherwise `args` planned now.
+    fn call_args(
+        &self,
+        planned: Option<PlannedArgs>,
+        args: &[FunctionArg],
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<PlannedArgs> {
+        match planned {
+            Some(planned) => Ok(planned),
+            None => self.function_args_to_expr_with_names(args, schema, planner_context),
+        }
+    }
+
+    /// The expression of a scalar function call: what the first expression
+    /// planner to plan it whole makes of it, otherwise the call itself over
+    /// the arguments the planners leave.
+    fn plan_scalar_call(&self, call: ScalarCall<'_>, schema: &DFSchema) -> Result<Expr> {
+        let ScalarCall {
+            function,
+            args,
+            written,
+            object_name,
+            name_parts,
+            span,
+        } = call;
+        let args = match self.plan_bound_arguments(
+            &function,
+            object_name,
+            span,
+            args,
+            schema,
+        )? {
+            PlannerResult::Planned(expr) => return Ok(expr),
+            PlannerResult::Original(args) => args,
+        };
+        let inner = ScalarFunction::new_udf(function, args);
+        self.refuse_mismatched_call(name_parts, &inner, span, schema)?;
+
+        if let Some(written) = written {
+            return self.plan_written_named_call(Expr::ScalarFunction(inner), &written);
+        }
+        let name = name_parts.join(".");
+        if name.eq_ignore_ascii_case(inner.name()) {
+            return Ok(Expr::ScalarFunction(inner));
+        }
+        // If the function is called by an alias, a verbose string representation is created
+        // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
+        // to ensure the output column name matches the user's query.
+        let arg_names = inner
+            .args
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let verbose_alias = format!("{name}({arg_names})");
+        Ok(Expr::ScalarFunction(inner).alias(verbose_alias))
+    }
+
+    /// The arguments of a call of `function`, written `object_name`, as the
+    /// expression planners leave them, or the expression the first of them to
+    /// plan the call whole makes of it.
+    pub(super) fn plan_bound_arguments(
+        &self,
+        function: &std::sync::Arc<ScalarUDF>,
+        object_name: &ObjectName,
+        span: Option<datafusion_common::Span>,
+        mut args: Vec<Expr>, schema: &DFSchema,
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        let arity = args.len();
+        for planner in self.context_provider.get_expr_planners() {
+            match planner.plan_function_arguments(
+                function,
+                object_name,
+                span,
+                args,
+                schema,
+            )? {
+                PlannerResult::Planned(expr) => {
+                    return Ok(PlannerResult::Planned(carry_routine(
+                        expr, function, arity,
+                    )));
+        }
+                PlannerResult::Original(planned) => args = planned,
+            }
+        }
+        Ok(PlannerResult::Original(args))
     }
 
     pub(super) fn function_args_to_expr(
@@ -2351,6 +2432,7 @@ impl SqlToRel<'_> {
         &self,
         name: &str,
         args: Vec<Expr>,
+        variadic: bool,
         schema: &DFSchema,
     ) -> Result<Expr> {
         let args = args
@@ -2359,7 +2441,12 @@ impl SqlToRel<'_> {
             .collect::<Result<Vec<_>>>()?;
         let source = self
             .context_provider
-            .get_table_function_source(name, args)?;
+            .get_table_function_source_with_columns(name, args,
+                variadic,
+                &DFSchema::empty(),
+                &[],
+                None,
+            )?;
         let plan = match source.get_logical_plan() {
             Some(plan) => plan.into_owned(),
             None => LogicalPlanBuilder::scan(name, source, None)?.build()?,
@@ -2446,10 +2533,57 @@ impl SqlToRel<'_> {
     }
 }
 
-/// Name of the marker scalar function a `VARIADIC expr` argument is wrapped
-/// in. The context provider registers it; the server rewrites each call site
-/// according to the callee's variadic parameter before execution.
-pub const VARIADIC_MARKER_FUNCTION: &str = "__dbl_variadic";
+/// The arguments of a call as planned, each with the name it is written with.
+type PlannedArgs = (Vec<Expr>, Vec<Option<String>>);
+
+/// A scalar function call whose function is chosen and whose arguments are in
+/// its parameters' order.
+struct ScalarCall<'a> {
+    function: std::sync::Arc<ScalarUDF>,
+    args: Vec<Expr>,
+    /// For a call that names arguments, the parameter position and written
+    /// name of each, in written order.
+    written: Option<Vec<(usize, Option<String>)>>,
+    object_name: &'a ObjectName,
+    name_parts: &'a [String],
+    span: Option<datafusion_common::Span>,
+}
+
+/// `planned`, which an expression planner made of a call of `function` over
+/// `arity` arguments, as a call of the same catalog routine: a planner may
+/// choose another implementation of the routine the call was bound to.
+fn carry_routine(planned: Expr, function: &ScalarUDF, arity: usize) -> Expr {
+    let Some(routine) = function.routine() else {
+        return planned;
+    };
+    match planned {
+        Expr::Alias(mut alias) => {
+            alias.expr = Box::new(carry_routine(*alias.expr, function, arity));
+            Expr::Alias(alias)
+        }
+        Expr::ScalarFunction(mut call)
+            if call.args.len() == arity && call.func.routine().is_none() =>
+        {
+            call.func = std::sync::Arc::new(call.func.as_routine(routine));
+            Expr::ScalarFunction(call)
+        }
+        planned => planned,
+    }
+}
+
+/// Whether `arg` is a `key: value` or `key VALUE value` member of a JSON
+/// constructor, whose key names no parameter.
+fn is_json_member(arg: &FunctionArg) -> bool {
+    let (FunctionArg::Named { operator, .. } | FunctionArg::ExprNamed { operator, .. }) =
+        arg
+    else {
+        return false;
+    };
+    matches!(
+        operator,
+        FunctionArgOperator::Colon | FunctionArgOperator::Value
+    )
+}
 
 /// Whether `arg` is the bare `*` of `count(*)`.
 fn is_star_argument(arg: &FunctionArg) -> bool {

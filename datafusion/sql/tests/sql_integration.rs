@@ -5285,6 +5285,30 @@ Projection: orders.order_id AS oid, max(orders.order_id) ROWS BETWEEN UNBOUNDED 
 }
 
 #[test]
+fn window_calls_that_differ_in_a_cast_are_computed_apart() {
+    let plan = logical_plan(
+        "SELECT MAX(CAST(order_id AS text)) OVER (), MAX(order_id) OVER (), \
+         MAX(order_id) OVER () FROM orders",
+    )
+    .unwrap();
+    let LogicalPlan::Projection(projection) = &plan else {
+        panic!("the select list is a projection: {plan}");
+    };
+    let LogicalPlan::Window(window) = projection.input.as_ref() else {
+        panic!("one window node computes the calls: {plan}");
+    };
+    assert_eq!(window.window_expr.len(), 2);
+    let computed = window.schema.fields();
+    let types = computed[computed.len() - 2..]
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+    assert_ne!(types[0], types[1]);
+    let read = plan.schema().fields().iter().map(|field| field.data_type());
+    assert!(read.eq([&types[0], &types[1], &types[1]]), "{plan}");
+}
+
+#[test]
 fn empty_over_dup_with_alias() {
     let sql = "SELECT order_id oid, MAX(order_id) OVER () max_oid, MAX(order_id) OVER () max_oid_dup from orders";
     let plan = logical_plan(sql).unwrap();

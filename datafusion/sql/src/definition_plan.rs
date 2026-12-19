@@ -61,7 +61,7 @@ use datafusion_expr::logical_plan::written_dml::{
 use datafusion_expr::utils::is_system_column;
 use datafusion_expr::{
     ColumnarValue, Expr, Extension, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr,
+    RoutineMark, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr,
     UserDefinedLogicalNode, UserDefinedLogicalNodeCore, Volatility, WindowFrame,
 };
 use sqlparser::ast::{
@@ -477,6 +477,9 @@ pub struct FunctionRelationCall {
     pub name: String,
     /// The overload selected by the provider, if the call binds a user routine.
     pub function: Option<Arc<ScalarUDF>>,
+    /// The catalog routine the provider bound the call to, for a call it
+    /// expands itself rather than call `function`.
+    pub routine: Option<RoutineMark>,
     pub args: Vec<Expr>,
     pub column_definitions: Vec<FieldRef>,
 }
@@ -852,12 +855,17 @@ impl SetReturningCall {
         }
     }
 
-    /// The call over `args`.
-    pub fn call(self, args: Vec<Expr>) -> Expr {
+    /// The call over `args`, bound to the catalog routine `routine`, if the
+    /// provider bound it to one.
+    pub fn call(self, routine: Option<RoutineMark>, args: Vec<Expr>) -> Expr {
+        let function = ScalarUDF::new_from_impl(self);
+        let function = match routine {
+            Some(routine) => function.as_routine(routine),
+            None => function,
+        };
         Expr::ScalarFunction(ScalarFunction::new_udf(
-            Arc::new(ScalarUDF::new_from_impl(self)),
-            args,
-        ))
+            Arc::new(function),
+            args))
     }
 
     /// The written call `function` is, when it is one.

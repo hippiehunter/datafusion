@@ -67,14 +67,19 @@ impl OptimizerRule for EliminateGroupByConstant {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 }
 
-                let simplified_aggregate = LogicalPlan::Aggregate(Aggregate::try_new(
-                    aggregate.input,
-                    retained_group_expr.into_iter().cloned().collect(),
-                    aggregate.aggr_expr.clone(),
-                )?);
+                let simplified_aggregate =
+                    LogicalPlan::Aggregate(Aggregate::try_new_with_dependents(
+                        aggregate.input,
+                        retained_group_expr.into_iter().cloned().collect(),
+                        aggregate.aggr_expr.clone(),
+                        aggregate.dependents.clone(),
+                    )?);
 
-                let projection_expr =
-                    aggregate.group_expr.into_iter().chain(aggregate.aggr_expr);
+                let projection_expr = aggregate
+                    .group_expr
+                    .into_iter()
+                    .chain(aggregate.aggr_expr)
+                    .chain(aggregate.dependents);
 
                 let projection = LogicalPlanBuilder::from(simplified_aggregate)
                     .project(projection_expr)?

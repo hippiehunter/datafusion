@@ -39,6 +39,7 @@ use crate::function::{
     AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs,
 };
 use crate::groups_accumulator::GroupsAccumulator;
+use crate::udf::RoutineMark;
 use crate::udf_eq::UdfEq;
 use crate::utils::AggregateOrderSensitivity;
 use crate::utils::format_state_name;
@@ -76,9 +77,29 @@ use crate::{Documentation, Signature};
 /// [`create_udaf`]: crate::expr_fn::create_udaf
 /// [`simple_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udaf.rs
 /// [`advanced_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs
-#[derive(Debug, Clone, PartialOrd)]
+#[derive(Clone)]
 pub struct AggregateUDF {
     inner: Arc<dyn AggregateUDFImpl>,
+    /// The catalog routine a binder resolved calls of this function to;
+    /// `None` for a call no catalog row was found for.
+    routine: Option<RoutineMark>,
+}
+
+impl Debug for AggregateUDF {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut debug = f.debug_struct("AggregateUDF");
+        debug.field("inner", &self.inner);
+        if let Some(routine) = &self.routine {
+            debug.field("routine", routine);
+        }
+        debug.finish()
+    }
+}
+
+impl PartialOrd for AggregateUDF {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.inner.partial_cmp(&other.inner)
+    }
 }
 
 impl PartialEq for AggregateUDF {
@@ -131,7 +152,37 @@ impl AggregateUDF {
 
     /// Create a new `AggregateUDF` from a `[AggregateUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn AggregateUDFImpl>) -> AggregateUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            routine: None,
+        }
+    }
+
+    /// This function as the implementation of the catalog routine `routine`,
+    /// which a binder resolved a call to. The mark says how the call reads
+    /// back, not what it computes: the function compares and hashes the same
+    /// with or without it.
+    pub fn as_routine(&self, routine: RoutineMark) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            routine: Some(routine),
+        }
+    }
+
+    /// The catalog routine a binder resolved calls of this function to.
+    pub fn routine(&self) -> Option<RoutineMark> {
+        self.routine
+    }
+
+    /// Replacing a call's implementation does not change how the binder wrote it.
+    pub fn with_binding_marks_of(mut self: Arc<Self>, source: &Self) -> Arc<Self> {
+        if source
+            .routine
+            .is_some_and(|routine| self.routine != Some(routine))
+        {
+            Arc::make_mut(&mut self).routine = source.routine;
+        }
+        self
     }
 
     /// Return the underlying [`AggregateUDFImpl`] trait object for this function
@@ -144,10 +195,10 @@ impl AggregateUDF {
     ///
     /// If you implement [`AggregateUDFImpl`] directly you should return aliases directly.
     pub fn with_aliases(self, aliases: impl IntoIterator<Item = &'static str>) -> Self {
-        Self::new_from_impl(AliasedAggregateUDFImpl::new(
-            Arc::clone(&self.inner),
-            aliases,
-        ))
+        Self {
+            inner: Arc::new(AliasedAggregateUDFImpl::new(self.inner, aliases)),
+            ..self
+        }
     }
 
     /// Creates an [`Expr`] that calls the aggregate function.
@@ -276,9 +327,10 @@ impl AggregateUDF {
         self,
         beneficial_ordering: bool,
     ) -> Result<Option<AggregateUDF>> {
+        let routine = self.routine;
         self.inner
             .with_beneficial_ordering(beneficial_ordering)
-            .map(|updated_udf| updated_udf.map(|udf| Self { inner: udf }))
+            .map(|updated_udf| updated_udf.map(|inner| Self { inner, routine }))
     }
 
     /// Gets the order sensitivity of the UDF. See [`AggregateOrderSensitivity`]

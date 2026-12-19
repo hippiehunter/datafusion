@@ -1179,77 +1179,76 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
             // Rules for Multiply
             //
 
-            // A * 1 --> A (with type coercion if needed)
+            // A * 1 --> A (if A is a number)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Multiply,
                 right,
-            }) if is_one(&right) => {
-                simplify_right_is_one_case(info, left, &Multiply, &right)?
+            }) if is_one(&right) && info.get_data_type(&left)?.is_numeric() => {
+                Transformed::yes(operand_of_identity(info, left, Multiply, &right)?)
             }
-            // 1 * A --> A
+            // 1 * A --> A (if A is a number)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Multiply,
                 right,
-            }) if is_one(&left) => {
-                // 1 * A is equivalent to A * 1
-                simplify_right_is_one_case(info, right, &Multiply, &left)?
+            }) if is_one(&left) && info.get_data_type(&right)?.is_numeric() => {
+                Transformed::yes(operand_of_identity(info, right, Multiply, &left)?)
             }
 
-            // A * 0 --> 0 (if A is not null and not floating, since NAN * 0 -> NAN)
+            // A * 0 --> 0 (if A is an integer and not null). NaN and the
+            // infinities, which a floating-point or decimal A can be, give
+            // NaN, and a decimal product has the scale of both operands.
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Multiply,
                 right,
-            }) if !info.nullable(&left)?
-                && !info.get_data_type(&left)?.is_floating()
-                && is_zero(&right) =>
+            }) if is_zero(&right)
+                && !info.nullable(&left)?
+                && are_integers(info, &left, &right)? =>
             {
-                Transformed::yes(*right)
+                Transformed::yes(zero_of_operation(info, &left, Multiply, &right)?)
             }
-            // 0 * A --> 0 (if A is not null and not floating, since 0 * NAN -> NAN)
+            // 0 * A --> 0 (if A is an integer and not null)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Multiply,
                 right,
-            }) if !info.nullable(&right)?
-                && !info.get_data_type(&right)?.is_floating()
-                && is_zero(&left) =>
+            }) if is_zero(&left)
+                && !info.nullable(&right)?
+                && are_integers(info, &left, &right)? =>
             {
-                Transformed::yes(*left)
+                Transformed::yes(zero_of_operation(info, &left, Multiply, &right)?)
             }
 
             //
             // Rules for Divide
             //
 
-            // A / 1 --> A
+            // A / 1 --> A (if A is a number)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Divide,
                 right,
-            }) if is_one(&right) => {
-                simplify_right_is_one_case(info, left, &Divide, &right)?
+            }) if is_one(&right) && info.get_data_type(&left)?.is_numeric() => {
+                Transformed::yes(operand_of_identity(info, left, Divide, &right)?)
             }
 
             //
             // Rules for Modulo
             //
 
-            // A % 1 --> 0 (if A is not nullable and not floating, since NAN % 1 --> NAN)
+            // A % 1 --> 0 (if A is an integer and not null). The remainder of
+            // any other number is its fraction.
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: Modulo,
                 right,
-            }) if !info.nullable(&left)?
-                && !info.get_data_type(&left)?.is_floating()
-                && is_one(&right) =>
+            }) if is_one(&right)
+                && !info.nullable(&left)?
+                && are_integers(info, &left, &right)? =>
             {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_zero(&info.get_data_type(&left)?)?,
-                    None,
-                ))
+                Transformed::yes(zero_of_operation(info, &left, Modulo, &right)?)
             }
 
             //
@@ -1261,37 +1260,17 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if !info.nullable(&left)? && is_zero(&right) => Transformed::yes(*right),
+            }) if !info.nullable(&left)? && is_zero(&right) => {
+                Transformed::yes(zero_of_operation(info, &left, BitwiseAnd, &right)?)
+            }
 
             // 0 & A -> 0 (if A not nullable)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseAnd,
                 right,
-            }) if !info.nullable(&right)? && is_zero(&left) => Transformed::yes(*left),
-
-            // !A & A -> 0 (if A not nullable)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseAnd,
-                right,
-            }) if is_negative_of(&left, &right) && !info.nullable(&right)? => {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_zero(&info.get_data_type(&left)?)?,
-                    None,
-                ))
-            }
-
-            // A & !A -> 0 (if A not nullable)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseAnd,
-                right,
-            }) if is_negative_of(&right, &left) && !info.nullable(&left)? => {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_zero(&info.get_data_type(&left)?)?,
-                    None,
-                ))
+            }) if !info.nullable(&right)? && is_zero(&left) => {
+                Transformed::yes(zero_of_operation(info, &left, BitwiseAnd, &right)?)
             }
 
             // (..A..) & A --> (..A..)
@@ -1335,37 +1314,17 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 left,
                 op: BitwiseOr,
                 right,
-            }) if is_zero(&right) => Transformed::yes(*left),
+            }) if is_zero(&right) => {
+                Transformed::yes(operand_of_identity(info, left, BitwiseOr, &right)?)
+            }
 
             // 0 | A -> A (even if A is null)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseOr,
                 right,
-            }) if is_zero(&left) => Transformed::yes(*right),
-
-            // !A | A -> -1 (if A not nullable)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseOr,
-                right,
-            }) if is_negative_of(&left, &right) && !info.nullable(&right)? => {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_negative_one(&info.get_data_type(&left)?)?,
-                    None,
-                ))
-            }
-
-            // A | !A -> -1 (if A not nullable)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseOr,
-                right,
-            }) if is_negative_of(&right, &left) && !info.nullable(&left)? => {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_negative_one(&info.get_data_type(&left)?)?,
-                    None,
-                ))
+            }) if is_zero(&left) => {
+                Transformed::yes(operand_of_identity(info, right, BitwiseOr, &left)?)
             }
 
             // (..A..) | A --> (..A..)
@@ -1404,50 +1363,33 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
             // Rules for BitwiseXor
             //
 
-            // A ^ 0 -> A (if A not nullable)
+            // A ^ 0 -> A (even if A is null)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if !info.nullable(&left)? && is_zero(&right) => Transformed::yes(*left),
-
-            // 0 ^ A -> A (if A not nullable)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseXor,
-                right,
-            }) if !info.nullable(&right)? && is_zero(&left) => Transformed::yes(*right),
-
-            // !A ^ A -> -1 (if A not nullable)
-            Expr::BinaryExpr(BinaryExpr {
-                left,
-                op: BitwiseXor,
-                right,
-            }) if is_negative_of(&left, &right) && !info.nullable(&right)? => {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_negative_one(&info.get_data_type(&left)?)?,
-                    None,
-                ))
+            }) if is_zero(&right) => {
+                Transformed::yes(operand_of_identity(info, left, BitwiseXor, &right)?)
             }
 
-            // A ^ !A -> -1 (if A not nullable)
+            // 0 ^ A -> A (even if A is null)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if is_negative_of(&right, &left) && !info.nullable(&left)? => {
-                Transformed::yes(Expr::Literal(
-                    ScalarValue::new_negative_one(&info.get_data_type(&left)?)?,
-                    None,
-                ))
+            }) if is_zero(&left) => {
+                Transformed::yes(operand_of_identity(info,
+                right, BitwiseXor, &left)?)
             }
 
             // (..A..) ^ A --> (the expression without A, if number of A is odd, otherwise one A)
+            // (if A not nullable)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if expr_contains(&left, &right, BitwiseXor) => {
+            }) if expr_contains(&left, &right, BitwiseXor)
+                && !info.nullable(&right)? => {
                 let expr = delete_xor_in_complex_expr(&left, &right, false);
                 Transformed::yes(if expr == *right {
                     Expr::Literal(
@@ -1460,11 +1402,13 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
             }
 
             // A ^ (..A..) --> (the expression without A, if number of A is odd, otherwise one A)
+            // (if A not nullable)
             Expr::BinaryExpr(BinaryExpr {
                 left,
                 op: BitwiseXor,
                 right,
-            }) if expr_contains(&right, &left, BitwiseXor) => {
+            }) if expr_contains(&right, &left, BitwiseXor)
+                && !info.nullable(&left)? => {
                 let expr = delete_xor_in_complex_expr(&right, &left, true);
                 Transformed::yes(if expr == *left {
                     Expr::Literal(
@@ -1485,7 +1429,12 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 left,
                 op: BitwiseShiftRight,
                 right,
-            }) if is_zero(&right) => Transformed::yes(*left),
+            }) if is_zero(&right) => Transformed::yes(operand_of_identity(
+                info,
+                left,
+                BitwiseShiftRight,
+                &right,
+            )?),
 
             //
             // Rules for BitwiseShiftRight
@@ -1496,7 +1445,12 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 left,
                 op: BitwiseShiftLeft,
                 right,
-            }) if is_zero(&right) => Transformed::yes(*left),
+            }) if is_zero(&right) => Transformed::yes(operand_of_identity(
+                info,
+                left,
+                BitwiseShiftLeft,
+                &right,
+            )?),
 
             //
             // Rules for Not
@@ -1506,7 +1460,15 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
             //
             // Rules for Negative
             //
-            Expr::Negative(inner) => Transformed::yes(distribute_negation(*inner)),
+
+            // -(-A) --> A (if A is a number and no integer). The least integer
+            // has no negative, so negating it twice is an error and not A.
+            Expr::Negative(inner) => match *inner {
+                Expr::Negative(operand) if is_fractional(info, &operand)? => {
+                    Transformed::yes(*operand)
+                }
+                inner => Transformed::no(Expr::Negative(Box::new(inner))),
+            },
 
             //
             // Rules for Case
@@ -2252,30 +2214,59 @@ fn is_exactly_true(expr: Expr, info: &impl SimplifyInfo) -> Result<Expr> {
     }
 }
 
-// A * 1 -> A
-// A / 1 -> A
-//
-// Move this function body out of the large match branch avoid stack overflow
-fn simplify_right_is_one_case<S: SimplifyInfo>(
+/// The type of `left op right`, which either operand can widen.
+fn operation_type<S: SimplifyInfo>(
     info: &S,
-    left: Box<Expr>,
-    op: &Operator,
+    left: &Expr,
+    op: Operator,
     right: &Expr,
-) -> Result<Transformed<Expr>> {
-    // Check if resulting type would be different due to coercion
-    let left_type = info.get_data_type(&left)?;
+) -> Result<DataType> {
+    let left_type = info.get_data_type(left)?;
     let right_type = info.get_data_type(right)?;
-    match BinaryTypeCoercer::new(&left_type, op, &right_type).get_result_type() {
-        Ok(result_type) => {
-            // Only cast if the types differ
-            if left_type != result_type {
-                Ok(Transformed::yes(Expr::Cast(Cast::new(left, result_type))))
-            } else {
-                Ok(Transformed::yes(*left))
-            }
-        }
-        Err(_) => Ok(Transformed::yes(*left)),
+    BinaryTypeCoercer::new(&left_type, &op, &right_type).get_result_type()
+}
+
+/// What `operand op identity` is when `identity` is the constant that leaves
+/// every value of `op` as it is: the operand, in the type of the operation.
+///
+/// `int4 * 1::int8` is an `int8`, and a decimal times `1.00` has two more
+/// digits of scale than the decimal. A function of its own, as the ones below
+/// are, so that the rewriter's large match needs no more stack.
+fn operand_of_identity<S: SimplifyInfo>(
+    info: &S,
+    operand: Box<Expr>,
+    op: Operator,
+    identity: &Expr,
+) -> Result<Expr> {
+    let result_type = operation_type(info, &operand, op, identity)?;
+    if info.get_data_type(&operand)? == result_type {
+                Ok(*operand)
+    } else {
+        Ok(Expr::Cast(Cast::new(operand, result_type)))
     }
+}
+
+/// Zero in the type of `left op right`.
+fn zero_of_operation<S: SimplifyInfo>(
+    info: &S,
+    left: &Expr,
+    op: Operator,
+    right: &Expr,
+) -> Result<Expr> {
+    let result_type = operation_type(info, left, op, right)?;
+    Ok(Expr::Literal(ScalarValue::new_zero(&result_type)?, None))
+            }
+
+/// Whether both operands are integers, the numbers that have no fraction, no
+/// NaN and no infinity.
+fn are_integers<S: SimplifyInfo>(info: &S, left: &Expr, right: &Expr) -> Result<bool> {
+    Ok(info.get_data_type(left)?.is_integer() && info.get_data_type(right)?.is_integer())
+}
+
+/// Whether `expr` is a floating-point or decimal number.
+fn is_fractional<S: SimplifyInfo>(info: &S, expr: &Expr) -> Result<bool> {
+    let data_type = info.get_data_type(expr)?;
+    Ok(data_type.is_numeric() && !data_type.is_integer())
 }
 
 #[cfg(test)]
@@ -2283,7 +2274,7 @@ mod tests {
     use super::*;
     use crate::simplify_expressions::SimplifyContext;
     use crate::test::test_table_scan_with_name;
-    use arrow::datatypes::FieldRef;
+    use arrow::datatypes::{FieldRef, IntervalUnit, i256};
     use datafusion_common::{DFSchemaRef, ToDFSchema};
     use datafusion_expr::{
         expr::WindowFunction,
@@ -2537,18 +2528,20 @@ mod tests {
 
     #[test]
     fn test_simplify_multiply_by_one() {
-        let expr_a = col("c2") * lit(1);
-        let expr_b = lit(1) * col("c2");
-        let expected = col("c2");
+        let expr_a = col("c3") * lit(1);
+        let expr_b = lit(1) * col("c3");
+        let expected = col("c3");
 
         assert_eq!(simplify(expr_a), expected);
         assert_eq!(simplify(expr_b), expected);
 
-        let expr = col("c2") * lit(ScalarValue::Decimal128(Some(10000000000), 38, 10));
-        assert_eq!(simplify(expr), expected);
-
-        let expr = lit(ScalarValue::Decimal128(Some(10000000000), 31, 10)) * col("c2");
-        assert_eq!(simplify(expr), expected);
+        // The operand takes the type the product has.
+        let one = lit(ScalarValue::Decimal128(Some(100), 5, 2));
+        for expr in [col("c3") * one.clone(), one * col("c3")] {
+            let product = expr.get_type(&expr_test_schema()).unwrap();
+            assert!(matches!(product, DataType::Decimal128(_, 2)));
+        assert_eq!(simplify(expr), cast(col("c3"), product));
+    }
     }
 
     #[test]
@@ -2568,50 +2561,210 @@ mod tests {
 
     #[test]
     fn test_simplify_multiply_by_zero() {
-        // cannot optimize A * null (null * A) if A is nullable
+        // cannot optimize A * 0 (0 * A) if A is nullable
         {
-            let expr_a = col("c2") * lit(0);
-            let expr_b = lit(0) * col("c2");
+            let expr_a = col("c3") * lit(0);
+            let expr_b = lit(0) * col("c3");
 
             assert_eq!(simplify(expr_a.clone()), expr_a);
             assert_eq!(simplify(expr_b.clone()), expr_b);
         }
         // 0 * A --> 0 if A is not nullable
         {
-            let expr = lit(0) * col("c2_non_null");
-            assert_eq!(simplify(expr), lit(0));
+            let expr = lit(0) * col("c3_non_null");
+            assert_eq!(simplify(expr), lit(0_i64));
         }
         // A * 0 --> 0 if A is not nullable
         {
-            let expr = col("c2_non_null") * lit(0);
-            assert_eq!(simplify(expr), lit(0));
-        }
-        // A * Decimal128(0) --> 0 if A is not nullable
-        {
-            let expr = col("c2_non_null") * lit(ScalarValue::Decimal128(Some(0), 31, 10));
-            assert_eq!(
-                simplify(expr),
-                lit(ScalarValue::Decimal128(Some(0), 31, 10))
-            );
-            let expr = binary_expr(
-                lit(ScalarValue::Decimal128(Some(0), 31, 10)),
-                Operator::Multiply,
-                col("c2_non_null"),
-            );
-            assert_eq!(
-                simplify(expr),
-                lit(ScalarValue::Decimal128(Some(0), 31, 10))
-            );
+            let expr = col("c3_non_null") * lit(0);
+            assert_eq!(simplify(expr), lit(0_i64));
         }
     }
 
     #[test]
     fn test_simplify_divide_by_one() {
-        let expr = binary_expr(col("c2"), Operator::Divide, lit(1));
-        let expected = col("c2");
+            let expr = binary_expr(col("c3"), Operator::Divide, lit(1));
+        let expected = col("c3");
         assert_eq!(simplify(expr), expected);
-        let expr = col("c2") / lit(ScalarValue::Decimal128(Some(10000000000), 31, 10));
-        assert_eq!(simplify(expr), expected);
+        let expr = col("c3") / lit(ScalarValue::Decimal128(Some(100), 5, 2));
+        let quotient = expr.get_type(&expr_test_schema()).unwrap();
+            assert_eq!(
+                simplify(expr), cast(col("c3"), quotient));
+    }
+
+    /// A row of every kind of number, none of them nullable.
+    fn numbers() -> DFSchemaRef {
+        Arc::new(
+            DFSchema::from_unqualified_fields(
+                vec![
+                    Field::new("small", DataType::Int16, false),
+                    Field::new("int", DataType::Int32, false),
+                    Field::new("big", DataType::Int64, false),
+                    Field::new("real", DataType::Float32, false),
+                    Field::new("double", DataType::Float64, false),
+                    Field::new("decimal", DataType::Decimal128(8, 3), false),
+                    Field::new("wide", DataType::Decimal256(50, 3), false),
+                    Field::new("perhaps", DataType::Int32, true),
+                    Field::new(
+                        "span",
+                        DataType::Interval(IntervalUnit::MonthDayNano),
+                        false,
+                    ),
+                ]
+                .into(),
+                HashMap::new(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn simplify_number(expr: Expr) -> Expr {
+        let execution_props = ExecutionProps::new();
+        ExprSimplifier::new(SimplifyContext::new(&execution_props).with_schema(numbers()))
+            .simplify(expr)
+            .unwrap()
+    }
+
+    const FRACTIONAL: [&str; 4] = ["real", "double", "decimal", "wide"];
+
+    #[test]
+    fn zero_and_remainder_identities_hold_for_integers_only() {
+        let zeros = [
+            lit(0_i32),
+            lit(0.0_f64),
+            lit(ScalarValue::Decimal128(Some(0), 10, 0)),
+            lit(ScalarValue::Decimal128(Some(0), 2, 1)),
+            lit(ScalarValue::Decimal256(Some(i256::ZERO), 50, 1)),
+        ];
+            let ones = [
+            lit(1_i32),
+            lit(1.0_f64),
+            lit(ScalarValue::Decimal128(Some(1), 10, 0)),
+            lit(ScalarValue::Decimal128(Some(10), 2, 1)),
+            lit(ScalarValue::Decimal256(Some(i256::from(10)), 50, 1)),
+        ];
+        // NaN and the infinities times zero are NaN, a decimal product has
+        // the scale of both operands, and the remainder of one is a fraction.
+        for number in FRACTIONAL {
+            for zero in &zeros {
+                for product in [col(number) * zero.clone(), zero.clone() * col(number)] {
+                    assert_eq!(simplify_number(product.clone()), product);
+                }
+            }
+            for one in &ones {
+                let remainder = col(number) % one.clone();
+            assert_eq!(simplify_number(remainder.clone()), remainder);
+            }
+            for same in [
+                col(number) - col(number),
+                col(number) / col(number),
+                col(number) % col(number),
+            ] {
+                assert_eq!(simplify_number(same.clone()), same);
+            }
+        }
+        // An integer with a zero or a one that is none is no integer operation.
+        for mixed in [
+            col("int") * lit(0.0_f64),
+            col("int") * lit(ScalarValue::Decimal128(Some(0), 2, 1)),
+            col("int") % lit(1.0_f64),
+            col("int") % lit(ScalarValue::Decimal128(Some(10), 2, 1)),
+            col("span") * lit(0_i32),
+        ] {
+            assert_eq!(simplify_number(mixed.clone()), mixed);
+        }
+        // Of two integers the wider one types the result.
+        for (expr, zero) in [
+            (col("small") * lit(0_i16), lit(0_i16)),
+            (col("small") * lit(0_i32), lit(0_i32)),
+            (lit(0_i16) * col("int"), lit(0_i32)),
+            (col("big") * lit(0_i32), lit(0_i64)),
+            (col("small") % lit(1_i64), lit(0_i64)),
+            (col("big") % lit(1_i16), lit(0_i64)),
+            (col("big") & lit(0_i32), lit(0_i64)),
+            (lit(0_i64) & col("small"), lit(0_i64)),
+        ] {
+            assert_eq!(simplify_number(expr), zero);
+        }
+    }
+
+    #[test]
+    fn an_identity_operand_returns_the_number_in_the_type_of_the_operation() {
+        for number in FRACTIONAL.into_iter().chain(["small", "int", "big"]) {
+            for one in [
+                lit(1_i32),
+                lit(1.0_f64),
+                lit(ScalarValue::Decimal128(Some(100), 5, 2)),
+            ] {
+                for expr in [
+                    col(number) * one.clone(),
+                    one.clone() * col(number),
+                    col(number) / one.clone(),
+                ] {
+        let of_operation = expr.get_type(&numbers()).unwrap();
+                    let simplified = simplify_number(expr);
+                    assert_eq!(simplified.get_type(&numbers()).unwrap(), of_operation);
+                    let operand = match simplified {
+                        Expr::Cast(cast) => *cast.expr,
+                        operand => operand,
+                    };
+                    assert_eq!(operand, col(number));
+                }
+            }
+        }
+        let wide = |number: &str| cast(col(number), DataType::Int64);
+        for (expr, expected) in [
+            (col("int") | lit(0_i64), wide("int")),
+            (lit(0_i64) | col("small"), wide("small")),
+            (col("perhaps") ^ lit(0_i64), wide("perhaps")),
+            (lit(0_i32) ^ col("perhaps"), col("perhaps")),
+            (col("big") ^ lit(0_i32), col("big")),
+        ] {
+            assert_eq!(simplify_number(expr), expected);
+        }
+        let span = col("span") * lit(1_i32);
+        assert_eq!(simplify_number(span.clone()), span);
+    }
+
+    #[test]
+    fn arithmetic_negation_is_no_bitwise_complement() {
+        for kept in [
+            -col("int") & col("int"),
+            col("int") & -col("int"),
+            -col("int") | col("int"),
+            col("int") | -col("int"),
+            -col("int") ^ col("int"),
+            col("int") ^ -col("int"),
+            -(col("int") & lit(3)),
+            -(col("int") | lit(3)),
+            // The least integer has no negative.
+            -(-col("small")),
+            -(-col("int")),
+            -(-col("big")),
+        ] {
+            assert_eq!(simplify_number(kept.clone()), kept);
+        }
+        for number in FRACTIONAL {
+            assert_eq!(simplify_number(-(-col(number))), col(number));
+    }
+    }
+
+    #[test]
+    fn an_exclusive_or_with_itself_keeps_an_operand_that_can_be_null() {
+        for (kept, removed) in [
+            (col("perhaps") ^ col("perhaps"), col("int") ^ col("int")),
+            (
+                (col("perhaps") ^ lit(3)) ^ col("perhaps"),
+                (col("int") ^ lit(3)) ^ col("int"),
+            ),
+            (
+                col("perhaps") ^ (lit(3) ^ col("perhaps")),
+                col("int") ^ (lit(3) ^ col("int")),
+            ),
+        ] {
+            assert_eq!(simplify_number(kept.clone()), kept);
+            assert!(matches!(simplify_number(removed), Expr::Literal(_, _)));
+        }
     }
 
     #[test]
@@ -2687,9 +2840,6 @@ mod tests {
         let expr = col("c3_non_null") % lit(1);
         let expected = lit(0_i64);
         assert_eq!(simplify(expr), expected);
-        let expr =
-            col("c3_non_null") % lit(ScalarValue::Decimal128(Some(10000000000), 31, 10));
-        assert_eq!(simplify(expr), expected);
     }
 
     #[test]
@@ -2741,13 +2891,13 @@ mod tests {
     fn test_simplify_bitwise_and_by_zero() {
         // A & 0 --> 0
         {
-            let expr = col("c2_non_null") & lit(0);
-            assert_eq!(simplify(expr), lit(0));
+            let expr = col("c3_non_null") & lit(0);
+            assert_eq!(simplify(expr), lit(0_i64));
         }
         // 0 & A --> 0
         {
-            let expr = lit(0) & col("c2_non_null");
-            assert_eq!(simplify(expr), lit(0));
+            let expr = lit(0) & col("c3_non_null");
+            assert_eq!(simplify(expr), lit(0_i64));
         }
     }
 
@@ -2755,13 +2905,13 @@ mod tests {
     fn test_simplify_bitwise_or_by_zero() {
         // A | 0 --> A
         {
-            let expr = col("c2_non_null") | lit(0);
-            assert_eq!(simplify(expr), col("c2_non_null"));
+            let expr = col("c3_non_null") | lit(0);
+            assert_eq!(simplify(expr), col("c3_non_null"));
         }
         // 0 | A --> A
         {
-            let expr = lit(0) | col("c2_non_null");
-            assert_eq!(simplify(expr), col("c2_non_null"));
+            let expr = lit(0) | col("c3_non_null");
+            assert_eq!(simplify(expr), col("c3_non_null"));
         }
     }
 
@@ -2769,13 +2919,13 @@ mod tests {
     fn test_simplify_bitwise_xor_by_zero() {
         // A ^ 0 --> A
         {
-            let expr = col("c2_non_null") ^ lit(0);
-            assert_eq!(simplify(expr), col("c2_non_null"));
+            let expr = col("c3_non_null") ^ lit(0);
+            assert_eq!(simplify(expr), col("c3_non_null"));
         }
         // 0 ^ A --> A
         {
-            let expr = lit(0) ^ col("c2_non_null");
-            assert_eq!(simplify(expr), col("c2_non_null"));
+            let expr = lit(0) ^ col("c3_non_null");
+            assert_eq!(simplify(expr), col("c3_non_null"));
         }
     }
 
@@ -2783,8 +2933,8 @@ mod tests {
     fn test_simplify_bitwise_bitwise_shift_right_by_zero() {
         // A >> 0 --> A
         {
-            let expr = col("c2_non_null") >> lit(0);
-            assert_eq!(simplify(expr), col("c2_non_null"));
+            let expr = col("c3_non_null") >> lit(0);
+            assert_eq!(simplify(expr), col("c3_non_null"));
         }
     }
 
@@ -2792,8 +2942,8 @@ mod tests {
     fn test_simplify_bitwise_bitwise_shift_left_by_zero() {
         // A << 0 --> A
         {
-            let expr = col("c2_non_null") << lit(0);
-            assert_eq!(simplify(expr), col("c2_non_null"));
+            let expr = col("c3_non_null") << lit(0);
+            assert_eq!(simplify(expr), col("c3_non_null"));
         }
     }
 
@@ -2863,16 +3013,17 @@ mod tests {
         // c2 ^ ((c2 ^ (c2 | c1)) ^ (c1 & c2)) --> (c2 | c1) ^ (c1 & c2)
 
         let expr = bitwise_xor(
-            col("c2"),
+            col("c2_non_null"),
             bitwise_xor(
-                bitwise_xor(col("c2"), bitwise_or(col("c2"), col("c1"))),
-                bitwise_and(col("c1"), col("c2")),
+                bitwise_xor(col("c2_non_null"), bitwise_or(col("c2_non_null"), col("c1")),
+                ),
+                bitwise_and(col("c1"), col("c2_non_null")),
             ),
         );
 
         let expected = bitwise_xor(
-            bitwise_or(col("c2"), col("c1")),
-            bitwise_and(col("c1"), col("c2")),
+            bitwise_or(col("c2_non_null"), col("c1")),
+            bitwise_and(col("c1"), col("c2_non_null")),
         );
 
         assert_eq!(simplify(expr), expected);
@@ -2881,18 +3032,20 @@ mod tests {
         // c2 ^ (c2 ^ (c2 | c1)) ^ ((c1 & c2) ^ c2) --> c2 ^ ((c2 | c1) ^ (c1 & c2))
 
         let expr = bitwise_xor(
-            col("c2"),
+            col("c2_non_null"),
             bitwise_xor(
-                bitwise_xor(col("c2"), bitwise_or(col("c2"), col("c1"))),
-                bitwise_xor(bitwise_and(col("c1"), col("c2")), col("c2")),
+                bitwise_xor(col("c2_non_null"), bitwise_or(col("c2_non_null"), col("c1")),
+                ),
+                bitwise_xor(bitwise_and(col("c1"), col("c2_non_null")), col("c2_non_null"),
+                ),
             ),
         );
 
         let expected = bitwise_xor(
-            col("c2"),
+            col("c2_non_null"),
             bitwise_xor(
-                bitwise_or(col("c2"), col("c1")),
-                bitwise_and(col("c1"), col("c2")),
+                bitwise_or(col("c2_non_null"), col("c1")),
+                bitwise_and(col("c1"), col("c2_non_null")),
             ),
         );
 
@@ -2903,15 +3056,16 @@ mod tests {
 
         let expr = bitwise_xor(
             bitwise_xor(
-                bitwise_xor(col("c2"), bitwise_or(col("c2"), col("c1"))),
-                bitwise_and(col("c1"), col("c2")),
+                bitwise_xor(col("c2_non_null"), bitwise_or(col("c2_non_null"), col("c1")),
+                ),
+                bitwise_and(col("c1"), col("c2_non_null")),
             ),
-            col("c2"),
+            col("c2_non_null"),
         );
 
         let expected = bitwise_xor(
-            bitwise_or(col("c2"), col("c1")),
-            bitwise_and(col("c1"), col("c2")),
+            bitwise_or(col("c2_non_null"), col("c1")),
+            bitwise_and(col("c1"), col("c2_non_null")),
         );
 
         assert_eq!(simplify(expr), expected);
@@ -2921,98 +3075,21 @@ mod tests {
 
         let expr = bitwise_xor(
             bitwise_xor(
-                bitwise_xor(col("c2"), bitwise_or(col("c2"), col("c1"))),
-                bitwise_xor(bitwise_and(col("c1"), col("c2")), col("c2")),
+                bitwise_xor(col("c2_non_null"), bitwise_or(col("c2_non_null"), col("c1")),
+                ),
+                bitwise_xor(bitwise_and(col("c1"), col("c2_non_null")), col("c2_non_null"),
+                ),
             ),
-            col("c2"),
+            col("c2_non_null"),
         );
 
         let expected = bitwise_xor(
             bitwise_xor(
-                bitwise_or(col("c2"), col("c1")),
-                bitwise_and(col("c1"), col("c2")),
+                bitwise_or(col("c2_non_null"), col("c1")),
+                bitwise_and(col("c1"), col("c2_non_null")),
             ),
-            col("c2"),
+            col("c2_non_null"),
         );
-
-        assert_eq!(simplify(expr), expected);
-    }
-
-    #[test]
-    fn test_simplify_negated_bitwise_and() {
-        // !c4 & c4 --> 0
-        let expr = (-col("c4_non_null")) & col("c4_non_null");
-        let expected = lit(0u32);
-
-        assert_eq!(simplify(expr), expected);
-        // c4 & !c4 --> 0
-        let expr = col("c4_non_null") & (-col("c4_non_null"));
-        let expected = lit(0u32);
-
-        assert_eq!(simplify(expr), expected);
-
-        // !c3 & c3 --> 0
-        let expr = (-col("c3_non_null")) & col("c3_non_null");
-        let expected = lit(0i64);
-
-        assert_eq!(simplify(expr), expected);
-        // c3 & !c3 --> 0
-        let expr = col("c3_non_null") & (-col("c3_non_null"));
-        let expected = lit(0i64);
-
-        assert_eq!(simplify(expr), expected);
-    }
-
-    #[test]
-    fn test_simplify_negated_bitwise_or() {
-        // !c4 | c4 --> -1
-        let expr = (-col("c4_non_null")) | col("c4_non_null");
-        let expected = lit(-1i32);
-
-        assert_eq!(simplify(expr), expected);
-
-        // c4 | !c4 --> -1
-        let expr = col("c4_non_null") | (-col("c4_non_null"));
-        let expected = lit(-1i32);
-
-        assert_eq!(simplify(expr), expected);
-
-        // !c3 | c3 --> -1
-        let expr = (-col("c3_non_null")) | col("c3_non_null");
-        let expected = lit(-1i64);
-
-        assert_eq!(simplify(expr), expected);
-
-        // c3 | !c3 --> -1
-        let expr = col("c3_non_null") | (-col("c3_non_null"));
-        let expected = lit(-1i64);
-
-        assert_eq!(simplify(expr), expected);
-    }
-
-    #[test]
-    fn test_simplify_negated_bitwise_xor() {
-        // !c4 ^ c4 --> -1
-        let expr = (-col("c4_non_null")) ^ col("c4_non_null");
-        let expected = lit(-1i32);
-
-        assert_eq!(simplify(expr), expected);
-
-        // c4 ^ !c4 --> -1
-        let expr = col("c4_non_null") ^ (-col("c4_non_null"));
-        let expected = lit(-1i32);
-
-        assert_eq!(simplify(expr), expected);
-
-        // !c3 ^ c3 --> -1
-        let expr = (-col("c3_non_null")) ^ col("c3_non_null");
-        let expected = lit(-1i64);
-
-        assert_eq!(simplify(expr), expected);
-
-        // c3 ^ !c3 --> -1
-        let expr = col("c3_non_null") ^ (-col("c3_non_null"));
-        let expected = lit(-1i64);
 
         assert_eq!(simplify(expr), expected);
     }
@@ -3062,13 +3139,13 @@ mod tests {
     #[test]
     fn test_simplify_simple_bitwise_xor() {
         // c4 ^ c4 -> 0
-        let expr = (col("c4")).bitxor(col("c4"));
+        let expr = (col("c4_non_null")).bitxor(col("c4_non_null"));
         let expected = lit(0u32);
 
         assert_eq!(simplify(expr), expected);
 
         // c3 ^ c3 -> 0
-        let expr = col("c3").bitxor(col("c3"));
+        let expr = col("c3_non_null").bitxor(col("c3_non_null"));
         let expected = lit(0i64);
 
         assert_eq!(simplify(expr), expected);
@@ -3197,20 +3274,6 @@ mod tests {
         assert_eq!(simplify(expr), expected);
         // !(!c3) --> c3
         let expr = col("c3").not().not();
-        let expected = col("c3");
-        assert_eq!(simplify(expr), expected);
-
-        // Laws with bitwise operations
-        // !(c3 & c4) --> !c3 | !c4
-        let expr = -bitwise_and(col("c3"), col("c4"));
-        let expected = bitwise_or(-col("c3"), -col("c4"));
-        assert_eq!(simplify(expr), expected);
-        // !(c3 | c4) --> !c3 & !c4
-        let expr = -bitwise_or(col("c3"), col("c4"));
-        let expected = bitwise_and(-col("c3"), -col("c4"));
-        assert_eq!(simplify(expr), expected);
-        // !(!c3) --> c3
-        let expr = -(-col("c3"));
         let expected = col("c3");
         assert_eq!(simplify(expr), expected);
     }

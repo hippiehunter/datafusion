@@ -1174,8 +1174,10 @@ impl LogicalPlan {
                 input,
                 group_expr,
                 aggr_expr,
+                dependents,
                 schema: _,
-            }) => Aggregate::try_new(input, group_expr, aggr_expr)
+            }) => Aggregate::try_new_with_dependents(input, group_expr, aggr_expr, dependents,
+            )
                 .map(LogicalPlan::Aggregate),
             LogicalPlan::Sort(_) => Ok(self),
             LogicalPlan::Join(Join {
@@ -1613,12 +1615,18 @@ impl LogicalPlan {
                 let input = self.only_input(inputs)?;
                 Window::try_new(expr, Arc::new(input)).map(LogicalPlan::Window)
             }
-            LogicalPlan::Aggregate(Aggregate { group_expr, .. }) => {
+            LogicalPlan::Aggregate(Aggregate { group_expr,
+                aggr_expr,
+                .. }) => {
                 let input = self.only_input(inputs)?;
-                // group exprs are the first expressions
+                // The group expressions come first, then the aggregates, then
+                // the dependents.
+                let dependents = expr.split_off(group_expr.len() + aggr_expr.len());
                 let agg_expr = expr.split_off(group_expr.len());
 
-                Aggregate::try_new(Arc::new(input), expr, agg_expr)
+                Aggregate::try_new_with_dependents(Arc::new(input), expr, agg_expr,
+                    dependents,
+                )
                     .map(LogicalPlan::Aggregate)
             }
             LogicalPlan::Sort(Sort {
@@ -2790,13 +2798,20 @@ impl LogicalPlan {
                     LogicalPlan::Aggregate(Aggregate {
                         group_expr,
                         aggr_expr,
+                        dependents,
                         ..
-                    }) => write!(
+                    }) => {
+                        write!(
                         f,
                         "Aggregate: groupBy=[[{}]], aggr=[[{}]]",
                         expr_vec_fmt!(group_expr),
                         expr_vec_fmt!(aggr_expr)
-                    ),
+                    )?;
+                        if !dependents.is_empty() {
+                            write!(f, ", dependents=[[{}]]", expr_vec_fmt!(dependents))?;
+                        }
+                        Ok(())
+                    }
                     LogicalPlan::Sort(Sort { expr, fetch, .. }) => {
                         write!(f, "Sort: ")?;
                         for (i, expr_item) in expr.iter().enumerate() {
@@ -4749,8 +4764,8 @@ impl PartialOrd for DistinctOn {
 ///
 /// # Output Schema
 ///
-/// The output schema is the group expressions followed by the aggregate
-/// expressions in order.
+/// The output schema is the group expressions, then the aggregate expressions,
+/// then the dependent expressions, each in order.
 ///
 /// For example, given the input schema `"A", "B", "C"` and the aggregate
 /// `SUM(A) GROUP BY C+B`, the output schema will be `"C+B", "SUM(A)"` where
@@ -4766,6 +4781,13 @@ pub struct Aggregate {
     pub group_expr: Vec<Expr>,
     /// Aggregate expressions
     pub aggr_expr: Vec<Expr>,
+    /// Expressions over the input that the grouping keys determine, such as
+    /// the other columns of a table grouped by its primary key. Every row of
+    /// a group has the same value for one, so the group takes it from any of
+    /// its rows: it is no key, is never compared, and its type needs no
+    /// equality. Over grouping sets, every set holds the keys that determine
+    /// it.
+    pub dependents: Vec<Expr>,
     /// The schema description of the aggregate output
     pub schema: DFSchemaRef,
 }
@@ -4776,6 +4798,17 @@ impl Aggregate {
         input: Arc<LogicalPlan>,
         group_expr: Vec<Expr>,
         aggr_expr: Vec<Expr>,
+    ) -> Result<Self> {
+        Self::try_new_with_dependents(input, group_expr, aggr_expr, vec![])
+    }
+
+    /// Create a new aggregate operator that also returns `dependents`, the
+    /// expressions its grouping keys determine.
+    pub fn try_new_with_dependents(
+        input: Arc<LogicalPlan>,
+        group_expr: Vec<Expr>,
+        aggr_expr: Vec<Expr>,
+        dependents: Vec<Expr>,
     ) -> Result<Self> {
         let group_expr = enumerate_grouping_sets(group_expr)?;
 
@@ -4803,13 +4836,17 @@ impl Aggregate {
         }
 
         qualified_fields.extend(exprlist_to_fields(aggr_expr.as_slice(), &input)?);
+        qualified_fields.extend(exprlist_to_fields(dependents.as_slice(), &input)?);
 
         let schema = DFSchema::new_with_metadata(
             qualified_fields,
             input.schema().metadata().clone(),
         )?;
 
-        Self::try_new_with_schema(input, group_expr, aggr_expr, Arc::new(schema))
+        Self::try_new_with_schema(input, group_expr, aggr_expr,
+            dependents,
+            Arc::new(schema),
+        )
     }
 
     /// Create a new aggregate operator using the provided schema to avoid the overhead of
@@ -4822,8 +4859,14 @@ impl Aggregate {
         input: Arc<LogicalPlan>,
         group_expr: Vec<Expr>,
         aggr_expr: Vec<Expr>,
+        dependents: Vec<Expr>,
         schema: DFSchemaRef,
     ) -> Result<Self> {
+        if group_expr.is_empty() && !dependents.is_empty() {
+            return plan_err!(
+                "Aggregate without grouping expressions determines no other expression"
+            );
+        }
         if group_expr.is_empty() && aggr_expr.is_empty() {
             return plan_err!(
                 "Aggregate requires at least one grouping or aggregate expression. \
@@ -4832,11 +4875,10 @@ impl Aggregate {
                 single row. Please use VALUES instead."
             );
         }
-        let group_expr_count = grouping_set_expr_count(&group_expr)?;
-        if schema.fields().len() != group_expr_count + aggr_expr.len() {
+        let expected = grouping_set_expr_count(&group_expr)? + aggr_expr.len() + dependents.len();
+        if schema.fields().len() != expected {
             return plan_err!(
-                "Aggregate schema has wrong number of fields. Expected {} got {}",
-                group_expr_count + aggr_expr.len(),
+                "Aggregate schema has wrong number of fields. Expected {expected} got {}",
                 schema.fields().len()
             );
         }
@@ -4851,6 +4893,7 @@ impl Aggregate {
             input,
             group_expr,
             aggr_expr,
+            dependents,
             schema,
         })
     }
@@ -4869,6 +4912,7 @@ impl Aggregate {
             exprs.push(&INTERNAL_ID_EXPR);
         }
         exprs.extend(self.aggr_expr.iter());
+        exprs.extend(self.dependents.iter());
         debug_assert!(exprs.len() == self.schema.fields().len());
         Ok(exprs)
     }
@@ -4922,7 +4966,14 @@ impl PartialOrd for Aggregate {
         match self.input.partial_cmp(&other.input) {
             Some(Ordering::Equal) => {
                 match self.group_expr.partial_cmp(&other.group_expr) {
-                    Some(Ordering::Equal) => self.aggr_expr.partial_cmp(&other.aggr_expr),
+                    Some(Ordering::Equal) => {
+                        match self.aggr_expr.partial_cmp(&other.aggr_expr) {
+                            Some(Ordering::Equal) => {
+                                self.dependents.partial_cmp(&other.dependents)
+                            }
+                            cmp => cmp,
+                        }
+                    }
                     cmp => cmp,
                 }
             }

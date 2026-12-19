@@ -104,8 +104,13 @@ impl OptimizerRule for EliminateDuplicatedExpr {
                     Transformed::no
                 };
 
-                Aggregate::try_new(agg.input, unique_exprs, agg.aggr_expr)
-                    .map(|f| transformed(LogicalPlan::Aggregate(f)))
+                Aggregate::try_new_with_dependents(
+                    agg.input,
+                    unique_exprs,
+                    agg.aggr_expr,
+                    agg.dependents,
+                )
+                .map(|f| transformed(LogicalPlan::Aggregate(f)))
             }
             _ => Ok(Transformed::no(plan)),
         }

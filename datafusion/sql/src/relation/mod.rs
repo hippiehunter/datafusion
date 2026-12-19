@@ -191,16 +191,18 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<Expr>> {
         let mut arg_names: Vec<Option<String>> = Vec::new();
+        let mut arg_spans = Vec::new();
         let mut planned: Vec<Expr> = Vec::new();
         for arg in args {
             let name = match &arg {
-                FunctionArg::Named { name, .. } => Some(name.value.clone()),
-                FunctionArg::ExprNamed {
+                FunctionArg::Named { name, .. }
+                | FunctionArg::ExprNamed {
                     name: SQLExpr::Identifier(name),
                     ..
-                } => Some(name.value.clone()),
+                } => Some(self.ident_normalizer.normalize(name.clone())),
                 _ => None,
             };
+            let span = crate::utils::convert_parser_location(arg.location(), arg.span());
             let positional = matches!(arg, FunctionArg::Unnamed(FunctionArgExpr::Expr(_)));
             let expr = match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
@@ -221,6 +223,7 @@ impl SqlToRel<'_> {
                 continue;
             }
             arg_names.push(name);
+            arg_spans.push(span);
             // Every column in a function argument refers to the preceding
             // (implicit-lateral) FROM items.
             planned.push(outer_references_of(expr, schema)?);
@@ -228,6 +231,7 @@ impl SqlToRel<'_> {
         if !arg_names.iter().any(Option::is_some) {
             return Ok(planned);
         }
+        crate::utils::check_call_notation(&planned, &arg_names, &arg_spans, schema)?;
         let signature = self
             .context_provider
             .get_function_meta(function_name)

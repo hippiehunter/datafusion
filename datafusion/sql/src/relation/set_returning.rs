@@ -281,6 +281,7 @@ impl SqlToRel<'_> {
                 None => name.to_string(),
             };
             relation_name.get_or_insert_with(|| name.to_string());
+            let variadic = crate::utils::writes_variadic(&call.args)?;
             let args = self.plan_table_function_args(
                 name,
                 call.args,
@@ -306,6 +307,7 @@ impl SqlToRel<'_> {
                 FunctionRelationCall {
                     name: resolved_name.clone(),
                     function: None,
+                    routine: None,
                     args: args.clone(),
                     column_definitions: column_definitions.clone(),
                 }
@@ -322,6 +324,7 @@ impl SqlToRel<'_> {
                 match self.context_provider.plan_set_returning_function(
                     &resolved_name,
                     &args,
+                    variadic,
                     argument_schema,
                     Some(&column_definitions),
                     // Multi-argument unnest is retained as written, not as
@@ -363,6 +366,7 @@ impl SqlToRel<'_> {
                         let source = self.context_provider.get_table_function_source_with_columns(
                             &resolved_name,
                             args,
+                                variadic,
                             argument_schema,
                             &column_definitions,
                             definition.as_mut(),

@@ -129,8 +129,8 @@ pub use udaf::{
     udaf_default_window_function_schema_name,
 };
 pub use udf::{
-    ArgumentValues, CoercionContext, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl,
+    ArgumentValues, CoercionContext, ReturnFieldArgs, RoutineMark, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, VariadicForm,
 };
 pub use udwf::{LimitEffect, ReversedUDWF, WindowUDF, WindowUDFImpl};
 pub use window_frame::{

@@ -123,12 +123,14 @@ impl TreeNode for LogicalPlan {
                 input,
                 group_expr,
                 aggr_expr,
+                dependents,
                 schema,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::Aggregate(Aggregate {
                     input,
                     group_expr,
                     aggr_expr,
+                    dependents,
                     schema,
                 })
             }),
@@ -538,8 +540,9 @@ impl LogicalPlan {
             LogicalPlan::Aggregate(Aggregate {
                 group_expr,
                 aggr_expr,
+                dependents,
                 ..
-            }) => (group_expr, aggr_expr).apply_ref_elements(f),
+            }) => (group_expr, aggr_expr, dependents).apply_ref_elements(f),
             // There are two part of expression for join, equijoin(on) and non-equijoin(filter).
             // 1. the first part is `on.len()` equijoin expressions, and the struct of each expr is `left-on = right-on`.
             // 2. the second part is non-equijoin(filter).
@@ -718,17 +721,19 @@ impl LogicalPlan {
                 input,
                 group_expr,
                 aggr_expr,
+                dependents,
                 schema,
-            }) => (group_expr, aggr_expr).map_elements(f)?.update_data(
-                |(group_expr, aggr_expr)| {
+            }) => (group_expr, aggr_expr, dependents)
+                .map_elements(f)?
+                .update_data(|(group_expr, aggr_expr, dependents)| {
                     LogicalPlan::Aggregate(Aggregate {
                         input,
                         group_expr,
                         aggr_expr,
+                        dependents,
                         schema,
                     })
-                },
-            ),
+                }),
 
             // There are two part of expression for join, equijoin(on) and non-equijoin(filter).
             // 1. the first part is `on.len()` equijoin expressions, and the struct of each expr is `left-on = right-on`.

@@ -247,12 +247,19 @@ fn find_agg_expr<'a>(agg: &'a Aggregate, column: &Column) -> Result<Option<&'a E
                         "Tried to unproject column referring to internal grouping id"
                     )
                 }
-                Ordering::Greater => {
-                    Ok(agg.aggr_expr.get(index - grouping_expr.len() - 1))
-                }
+                Ordering::Greater => Ok(agg
+                    .aggr_expr
+                    .iter()
+                    .chain(&agg.dependents)
+                    .nth(index - grouping_expr.len() - 1)),
             }
         } else {
-            Ok(agg.group_expr.iter().chain(agg.aggr_expr.iter()).nth(index))
+            Ok(agg
+                .group_expr
+                .iter()
+                .chain(&agg.aggr_expr)
+                .chain(&agg.dependents)
+                .nth(index))
         }
     } else {
         Ok(None)

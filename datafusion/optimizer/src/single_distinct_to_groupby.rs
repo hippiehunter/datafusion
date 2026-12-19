@@ -23,7 +23,8 @@ use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
 use datafusion_common::{
-    DataFusionError, HashSet, Result, assert_eq_or_internal_err, tree_node::Transformed,
+    Column, DataFusionError, HashSet, Result, assert_eq_or_internal_err,
+    tree_node::Transformed,
 };
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::AggregateFunctionParams;
@@ -136,6 +137,7 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 aggr_expr,
                 schema,
                 group_expr,
+                dependents,
                 ..
             }) if is_single_distinct_agg(&aggr_expr)?
                 && !contains_grouping_set(&group_expr) =>
@@ -245,12 +247,24 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                     })
                     .collect::<Result<Vec<_>>>()?;
 
-                // construct the inner AggrPlan
-                let inner_agg = LogicalPlan::Aggregate(Aggregate::try_new(
-                    input,
-                    inner_group_exprs,
-                    inner_aggr_exprs,
-                )?);
+                // construct the inner AggrPlan. The keys determine the
+                // dependents of its finer groups as well, and the outer
+                // aggregate reads each from the inner one's output.
+                let dependent_count = dependents.len();
+                let inner_agg =
+                    LogicalPlan::Aggregate(Aggregate::try_new_with_dependents(
+                        input,
+                        inner_group_exprs,
+                        inner_aggr_exprs,
+                        dependents,
+                    )?);
+                let inner_schema = inner_agg.schema();
+                let inner_width = inner_schema.fields().len();
+                let outer_dependents = (inner_width - dependent_count..inner_width)
+                    .map(|index| {
+                        Expr::Column(Column::from(inner_schema.qualified_field(index)))
+                    })
+                    .collect::<Vec<_>>();
 
                 let outer_group_exprs = out_group_expr_with_alias
                     .iter()
@@ -276,13 +290,16 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                             expr.alias_qualified(qualifier.cloned(), field.name())
                         },
                     ))
+                    .chain(outer_dependents.iter().cloned())
                     .collect();
 
-                let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
-                    Arc::new(inner_agg),
-                    outer_group_exprs,
-                    outer_aggr_exprs,
-                )?);
+                let outer_aggr =
+                    LogicalPlan::Aggregate(Aggregate::try_new_with_dependents(
+                        Arc::new(inner_agg),
+                        outer_group_exprs,
+                        outer_aggr_exprs,
+                        outer_dependents,
+                    )?);
                 Ok(Transformed::yes(project(outer_aggr, alias_expr)?))
             }
             _ => Ok(Transformed::no(plan)),
@@ -467,6 +484,27 @@ mod tests {
         Projection: test.a, count(alias1) AS count(DISTINCT test.b) [a:UInt32, count(DISTINCT test.b):Int64]
           Aggregate: groupBy=[[test.a]], aggr=[[count(alias1)]] [a:UInt32, count(alias1):Int64]
             Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[]] [a:UInt32, alias1:UInt32]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    #[test]
+    fn single_distinct_passes_dependents_through_both_groupings() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate_with_dependents(
+                vec![col("a")],
+                vec![count_distinct(col("b"))],
+                vec![col("c")],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.a, count(alias1) AS count(DISTINCT test.b), test.c [a:UInt32, count(DISTINCT test.b):Int64, c:UInt32]
+          Aggregate: groupBy=[[test.a]], aggr=[[count(alias1)]], dependents=[[test.c]] [a:UInt32, count(alias1):Int64, c:UInt32]
+            Aggregate: groupBy=[[test.a, test.b AS alias1]], aggr=[[]], dependents=[[test.c]] [a:UInt32, alias1:UInt32, c:UInt32]
               TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )

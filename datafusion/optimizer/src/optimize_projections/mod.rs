@@ -145,11 +145,14 @@ fn optimize_projections(
             });
         }
         LogicalPlan::Aggregate(aggregate) => {
-            // Split parent requirements to GROUP BY and aggregate sections:
+            // Split parent requirements to GROUP BY, aggregate and dependent
+            // sections:
             let n_group_exprs = aggregate.group_expr_len()?;
-            // Offset aggregate indices so that they point to valid indices at
-            // `aggregate.aggr_expr`:
-            let (group_by_reqs, aggregate_reqs) = indices.split_off(n_group_exprs);
+            // Offset the later sections' indices so that they point to valid
+            // indices at `aggregate.aggr_expr` and `aggregate.dependents`:
+            let (group_by_reqs, computed_reqs) = indices.split_off(n_group_exprs);
+            let (aggregate_reqs, dependent_reqs) =
+                computed_reqs.split_off(aggregate.aggr_expr.len());
 
             // Get absolutely necessary GROUP BY fields:
             let group_by_expr_existing = aggregate
@@ -176,6 +179,7 @@ fn optimize_projections(
             // Only use the absolutely necessary aggregate expressions required
             // by the parent:
             let new_aggr_expr = aggregate_reqs.get_at_indices(&aggregate.aggr_expr);
+            let new_dependents = dependent_reqs.get_at_indices(&aggregate.dependents);
 
             if new_group_bys.is_empty() && new_aggr_expr.is_empty() {
                 // Global aggregation with no aggregate functions always produces 1 row and no columns.
@@ -187,7 +191,8 @@ fn optimize_projections(
                 )));
             }
 
-            let all_exprs_iter = new_group_bys.iter().chain(new_aggr_expr.iter());
+            let all_exprs_iter = new_group_bys.iter().chain(new_aggr_expr.iter())
+                .chain(new_dependents.iter());
             let schema = aggregate.input.schema();
             let necessary_indices =
                 RequiredIndices::new().with_exprs(schema, all_exprs_iter);
@@ -208,10 +213,11 @@ fn optimize_projections(
             .map_data(|aggregate_input| {
                 // Create a new aggregate plan with the updated input and only the
                 // absolutely necessary fields:
-                Aggregate::try_new(
+                Aggregate::try_new_with_dependents(
                     Arc::new(aggregate_input),
                     new_group_bys,
                     new_aggr_expr,
+                    new_dependents,
                 )
                 .map(LogicalPlan::Aggregate)
             });
@@ -1939,6 +1945,37 @@ mod tests {
             @r"
         Aggregate: groupBy=[[test.c]], aggr=[[max(test.b)]]
           TableScan: test projection=[b, c]
+        "
+        )
+    }
+
+    #[test]
+    fn aggregate_keeps_the_dependents_its_parent_reads() -> Result<()> {
+        let grouped = || -> Result<LogicalPlanBuilder> {
+            LogicalPlanBuilder::from(test_table_scan()?).aggregate_with_dependents(
+                vec![col("a")],
+                vec![max(col("b"))],
+                vec![col("c")],
+            )
+        };
+
+        let plan = grouped()?.project(vec![col("c")])?.build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.c
+          Aggregate: groupBy=[[test.a]], aggr=[[]], dependents=[[test.c]]
+            TableScan: test projection=[a, c]
+        "
+        )?;
+
+        let plan = grouped()?.project(vec![col("max(test.b)")])?.build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: max(test.b)
+          Aggregate: groupBy=[[test.a]], aggr=[[max(test.b)]]
+            TableScan: test projection=[a, b]
         "
         )
     }

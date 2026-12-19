@@ -24,6 +24,9 @@ use crate::simplify::{ExprSimplifyResult, SimplifyInfo};
 use crate::sort_properties::{ExprProperties, SortProperties};
 use crate::udf_eq::UdfEq;
 use crate::{ColumnarValue, Documentation, Expr, Signature};
+use arrow::array::{Array, BooleanArray};
+use arrow::buffer::NullBuffer;
+use arrow::compute::filter;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{
@@ -31,6 +34,7 @@ use datafusion_common::{
 };
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::interval_arithmetic::Interval;
+use datafusion_physical_expr_common::utils::scatter;
 use smallvec::SmallVec;
 use std::any::Any;
 use std::cmp::Ordering;
@@ -69,6 +73,42 @@ pub struct ScalarUDF {
     /// The range variable whose whole-row value a binder built calls of this
     /// record constructor as; `None` for a record the SQL constructed.
     whole_row_of: Option<TableReference>,
+    /// The catalog routine a binder resolved calls of this function to;
+    /// `None` for a call no catalog row was found for.
+    routine: Option<RoutineMark>,
+}
+
+/// The `pg_proc` row a binder resolved a call to. The function that runs is
+/// the row's implementation, which may serve several rows and need not have
+/// the row's name.
+///
+/// The OID and the form of a variadic call say how the call reads back: they
+/// take no part in comparison, as the other marks of a binder take none.
+/// `strict` decides what the call computes, so two calls that differ in it
+/// are different calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RoutineMark {
+    /// `pg_proc.oid`.
+    pub oid: u32,
+    /// A call with a NULL argument is NULL, and the function is not run for
+    /// it: `pg_proc.proisstrict`, where the function is run over the row's
+    /// parameters. Not set for a call that passes the elements of a variadic
+    /// array, of which a NULL is a member and no NULL argument, nor for a
+    /// routine whose body applies its own declaration, which can change after
+    /// the call was bound.
+    pub strict: bool,
+    /// How the call passes the array of a variadic row; `None` for a row
+    /// that is not variadic, where a written `VARIADIC` means nothing.
+    pub variadic: Option<VariadicForm>,
+}
+
+/// How a call passes the variadic array of the routine it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VariadicForm {
+    /// The trailing arguments are the elements of the array.
+    Elements,
+    /// The last argument, written `VARIADIC value`, is the array.
+    Array,
 }
 
 /// The context in which a binder inserted a call, without the SQL writing it,
@@ -102,13 +142,16 @@ impl Debug for ScalarUDF {
         if let Some(relation) = &self.whole_row_of {
             debug.field("whole_row_of", relation);
         }
+        if let Some(routine) = &self.routine {
+            debug.field("routine", routine);
+        }
         debug.finish()
     }
 }
 
 impl PartialEq for ScalarUDF {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.dyn_eq(other.inner.as_any())
+        self.is_strict() == other.is_strict() && self.inner.dyn_eq(other.inner.as_any())
     }
 }
 
@@ -145,7 +188,8 @@ impl Eq for ScalarUDF {}
 
 impl Hash for ScalarUDF {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner.dyn_hash(state)
+        self.inner.dyn_hash(state);
+        self.is_strict().hash(state);
     }
 }
 
@@ -166,6 +210,7 @@ impl ScalarUDF {
             inner: fun,
             inserted_coercion: None,
             whole_row_of: None,
+            routine: None,
         }
     }
 
@@ -176,6 +221,7 @@ impl ScalarUDF {
             inner: Arc::clone(&self.inner),
             inserted_coercion: Some(context),
             whole_row_of: self.whole_row_of.clone(),
+            routine: self.routine,
         }
     }
 
@@ -197,6 +243,7 @@ impl ScalarUDF {
             inner: Arc::clone(&self.inner),
             inserted_coercion: self.inserted_coercion,
             whole_row_of: Some(relation),
+            routine: self.routine,
         }
     }
 
@@ -204,6 +251,34 @@ impl ScalarUDF {
     /// `None` for a record the SQL constructed.
     pub fn whole_row_reference(&self) -> Option<&TableReference> {
         self.whole_row_of.as_ref()
+    }
+
+    /// This function as the implementation of the catalog routine `routine`,
+    /// which a binder resolved a call to.
+    pub fn as_routine(&self, routine: RoutineMark) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            inserted_coercion: self.inserted_coercion,
+            whole_row_of: self.whole_row_of.clone(),
+            routine: Some(routine),
+        }
+    }
+
+    /// The catalog routine a binder resolved calls of this function to.
+    pub fn routine(&self) -> Option<RoutineMark> {
+        self.routine
+    }
+
+    /// Whether the two functions run the same implementation object, whatever
+    /// marks a binder put on either.
+    pub fn same_implementation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Whether a call with a NULL argument is NULL without running the
+    /// function ([`RoutineMark::strict`]).
+    pub fn is_strict(&self) -> bool {
+        self.routine.is_some_and(|routine| routine.strict)
     }
 
     /// Replacing a call's implementation does not change how the binder wrote it.
@@ -215,12 +290,16 @@ impl ScalarUDF {
                 .whole_row_of
                 .as_ref()
                 .is_some_and(|relation| self.whole_row_of.as_ref() != Some(relation))
+            || source
+                .routine
+                .is_some_and(|routine| self.routine != Some(routine))
         {
             let function = Arc::make_mut(&mut self);
             function.inserted_coercion = source.inserted_coercion.or(function.inserted_coercion);
             if let Some(relation) = &source.whole_row_of {
                 function.whole_row_of = Some(relation.clone());
             }
+            function.routine = source.routine.or(function.routine);
         }
         self
     }
@@ -322,9 +401,16 @@ impl ScalarUDF {
 
     /// Return the datatype this function returns given the input argument types.
     ///
-    /// See [`ScalarUDFImpl::return_field_from_args`] for more details.
+    /// See [`ScalarUDFImpl::return_field_from_args`] for more details. A
+    /// strict routine's result is nullable when an argument is.
     pub fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        self.inner.return_field_from_args(args)
+        let nullable_argument =
+            self.is_strict() && args.arg_fields.iter().any(|field| field.is_nullable());
+        let field = self.inner.return_field_from_args(args)?;
+        if nullable_argument && !field.is_nullable() {
+            return Ok(Arc::new(field.as_ref().clone().with_nullable(true)));
+        }
+        Ok(field)
     }
 
     /// Do the function rewrite
@@ -344,10 +430,74 @@ impl ScalarUDF {
         self.inner.is_nullable(args, schema)
     }
 
-    /// Invoke the function on `args`, returning the appropriate result.
+    /// Invoke the function on `args`, returning the appropriate result. A
+    /// strict routine ([`RoutineMark::strict`]) answers NULL for the rows
+    /// with a NULL argument and runs for the others only.
     ///
     /// See [`ScalarUDFImpl::invoke_with_args`] for details.
     pub fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if self.is_strict() {
+            return self.invoke_strict(args);
+        }
+        self.invoke_implementation(args)
+    }
+
+    /// Run the implementation for the rows whose arguments are all non-NULL.
+    ///
+    /// An argument's nulls are its logical ones: a dictionary or run-end
+    /// array has none of its own for a value that is NULL. A composite whose
+    /// members are all NULL is a value, as PostgreSQL's `proisstrict` reads
+    /// it.
+    fn invoke_strict(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let null_result = |return_field: &FieldRef| {
+            ScalarValue::try_new_null(return_field.data_type()).map(ColumnarValue::Scalar)
+        };
+        let mut nulls: Option<NullBuffer> = None;
+        for argument in &args.args {
+            match argument {
+                ColumnarValue::Scalar(value) if value.is_null() => {
+                    return null_result(args.return_field);
+                }
+                ColumnarValue::Scalar(_) => {}
+                ColumnarValue::Array(array) => {
+                    if let Some(own) =
+                        array.logical_nulls().filter(|own| own.null_count() > 0)
+                    {
+                        nulls = NullBuffer::union(nulls.as_ref(), Some(&own));
+                    }
+                }
+            }
+        }
+        let Some(nulls) = nulls else {
+            return self.invoke_implementation(args);
+        };
+        let number_rows = nulls.len() - nulls.null_count();
+        if number_rows == 0 {
+            return null_result(args.return_field);
+        }
+        let called = BooleanArray::new(nulls.into_inner(), None);
+        let compacted = args
+            .args
+            .into_iter()
+            .map(|argument| match argument {
+                ColumnarValue::Array(array) => {
+                    Ok(ColumnarValue::Array(filter(&array, &called)?))
+                }
+                scalar @ ColumnarValue::Scalar(_) => Ok(scalar),
+            })
+            .collect::<Result<ArgumentValues>>()?;
+        let results = self
+            .invoke_implementation(ScalarFunctionArgs {
+                args: compacted,
+                number_rows,
+                ..args
+            })?
+            .into_array(number_rows)?;
+        Ok(ColumnarValue::Array(scatter(&called, &results)?))
+    }
+
+    /// Run the implementation on `args` as they are.
+    fn invoke_implementation(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         #[cfg(debug_assertions)]
         let return_field = args.return_field;
         let result = self.inner.invoke_with_args(args)?;
@@ -1138,8 +1288,12 @@ fn lists_of_one_element_type(actual: &DataType, promised: &DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{AsArray, DictionaryArray, Int32Array, Int64Array};
+    use arrow::compute::cast;
+    use arrow::datatypes::Int64Type;
     use datafusion_expr_common::signature::Volatility;
     use std::hash::DefaultHasher;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct TestScalarUDFImpl {
@@ -1237,6 +1391,203 @@ mod tests {
                 .as_whole_row_reference(relation.clone())
                 .inserted_coercion(),
             Some(CoercionContext::Implicit)
+        );
+    }
+
+    #[test]
+    fn a_routine_mark_reads_back_and_only_its_strictness_compares() {
+        let f = test_func("foo", "a");
+        assert_eq!(f.routine(), None);
+        assert!(!f.is_strict());
+        let mark = |oid, strict, variadic| RoutineMark {
+            oid,
+            strict,
+            variadic,
+        };
+        let called_on_null = f.as_routine(mark(1, false, None));
+        let array = f.as_routine(mark(2, false, Some(VariadicForm::Array)));
+        assert_eq!(
+            array.routine(),
+            Some(mark(2, false, Some(VariadicForm::Array)))
+        );
+        for same in [&called_on_null, &array] {
+            assert_eq!(same, &f);
+            assert_eq!(hash(same), hash(&f));
+            assert_eq!(same.partial_cmp(&f), Some(Ordering::Equal));
+        }
+        let strict = f.as_routine(mark(1, true, None));
+        assert!(strict.is_strict());
+        assert_ne!(strict, f);
+        assert_ne!(hash(&strict), hash(&f)); // hash can collide for different values but does not collide in this test
+        assert_eq!(strict.partial_cmp(&f), None);
+        assert_eq!(strict, f.as_routine(mark(3, true, None)));
+        assert!(strict.same_implementation(&f));
+        assert!(!strict.same_implementation(&test_func("foo", "a")));
+        // Each mark survives the others, and goes over to a replacement.
+        let relation = TableReference::partial("s", "t");
+        let marked = strict
+            .as_inserted_coercion(CoercionContext::Implicit)
+            .as_whole_row_reference(relation.clone());
+        assert_eq!(marked.routine(), strict.routine());
+        let replacement = Arc::new(test_func("bar", "a")).with_binding_marks_of(&marked);
+        assert_eq!(replacement.name(), "bar");
+        assert_eq!(replacement.routine(), strict.routine());
+        assert_eq!(replacement.whole_row_reference(), Some(&relation));
+        assert_eq!(
+            replacement.inserted_coercion(),
+            Some(CoercionContext::Implicit)
+        );
+    }
+
+    /// Adds its two arguments, refusing a batch in which one is NULL, and
+    /// counts the batches and rows it is given.
+    #[derive(Debug)]
+    struct StrictSum {
+        signature: Signature,
+        batches: AtomicUsize,
+        rows: AtomicUsize,
+    }
+
+    impl PartialEq for StrictSum {
+        fn eq(&self, other: &Self) -> bool {
+            self.signature == other.signature
+        }
+    }
+
+    impl Eq for StrictSum {}
+
+    impl Hash for StrictSum {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.signature.hash(state);
+        }
+    }
+
+    impl ScalarUDFImpl for StrictSum {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "strict_sum"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            self.batches.fetch_add(1, AtomicOrdering::Relaxed);
+            self.rows
+                .fetch_add(args.number_rows, AtomicOrdering::Relaxed);
+            let columns = args
+                .args
+                .into_iter()
+                .map(|argument| {
+                    let column = argument.into_array(args.number_rows)?;
+                    Ok(cast(&column, &DataType::Int64)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            assert!(columns.iter().all(|column| column.null_count() == 0));
+            let [left, right] =
+                [0, 1].map(|index| columns[index].as_primitive::<Int64Type>());
+            Ok(ColumnarValue::Array(Arc::new(
+                left.values()
+                    .iter()
+                    .zip(right.values())
+                    .map(|(left, right)| left + right)
+                    .collect::<Int64Array>(),
+            )))
+        }
+    }
+
+    /// The result of `strict_sum(left, right)`, bound to a strict row, with
+    /// the batches and rows the function was run for.
+    fn strict_sum(
+        left: ColumnarValue,
+        right: ColumnarValue,
+        number_rows: usize,
+    ) -> (Vec<Option<i64>>, usize, usize) {
+        let implementation = Arc::new(StrictSum {
+            signature: Signature::any(2, Volatility::Volatile),
+            batches: AtomicUsize::new(0),
+            rows: AtomicUsize::new(0),
+        });
+        let function = ScalarUDF::new_from_shared_impl(
+            Arc::clone(&implementation) as Arc<dyn ScalarUDFImpl>
+        )
+        .as_routine(RoutineMark {
+            oid: 1,
+            strict: true,
+            variadic: None,
+        });
+        let arg_fields = [&left, &right]
+            .map(|argument| Arc::new(Field::new("a", argument.data_type(), true)));
+        let result = function
+            .invoke_with_args(ScalarFunctionArgs {
+                args: [left, right].into_iter().collect(),
+                arg_fields: &arg_fields,
+                number_rows,
+                return_field: &Arc::new(Field::new("r", DataType::Int64, true)),
+                config_options: &ConfigOptions::default(),
+                session: None,
+            })
+            .unwrap();
+        assert_eq!(result.data_type(), DataType::Int64);
+        let result = result.into_array(number_rows).unwrap();
+        assert_eq!(result.len(), number_rows);
+        (
+            result.as_primitive::<Int64Type>().iter().collect(),
+            implementation.batches.load(AtomicOrdering::Relaxed),
+            implementation.rows.load(AtomicOrdering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn a_strict_routine_runs_only_for_rows_without_a_null_argument() {
+        let column = |values: &[Option<i64>]| {
+            ColumnarValue::Array(Arc::new(Int64Array::from(values.to_vec())))
+        };
+        let scalar =
+            |value: Option<i64>| ColumnarValue::Scalar(ScalarValue::Int64(value));
+        // A dictionary has no NULL of its own: its second key names a NULL.
+        let dictionary = || {
+            ColumnarValue::Array(Arc::new(DictionaryArray::new(
+                Int32Array::from(vec![0, 1, 0]),
+                Arc::new(Int64Array::from(vec![Some(10), None])),
+            )))
+        };
+        let full = || column(&[Some(1), Some(2), Some(3)]);
+        let mixed = || column(&[None, Some(2), Some(3)]);
+        for (left, right, expected, batches, rows) in [
+            (full(), full(), vec![Some(2), Some(4), Some(6)], 1, 3),
+            (
+                full(),
+                scalar(Some(5)),
+                vec![Some(6), Some(7), Some(8)],
+                1,
+                3,
+            ),
+            (scalar(Some(5)), mixed(), vec![None, Some(7), Some(8)], 1, 2),
+            (
+                mixed(),
+                column(&[Some(1), None, Some(3)]),
+                vec![None, None, Some(6)],
+                1,
+                1,
+            ),
+            (full(), dictionary(), vec![Some(11), None, Some(13)], 1, 2),
+            (full(), scalar(None), vec![None; 3], 0, 0),
+            (scalar(None), scalar(Some(1)), vec![None; 3], 0, 0),
+            (full(), column(&[None; 3]), vec![None; 3], 0, 0),
+        ] {
+            assert_eq!(strict_sum(left, right, 3), (expected, batches, rows));
+        }
+        // No row at all is no NULL argument.
+        assert_eq!(strict_sum(column(&[]), column(&[]), 0), (vec![], 1, 0)
         );
     }
 

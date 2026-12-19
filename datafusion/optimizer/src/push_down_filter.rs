@@ -1051,10 +1051,12 @@ impl OptimizerRule for PushDownFilter {
                 })))
             }
             LogicalPlan::Aggregate(agg) => {
-                // We can push down Predicate which in groupby_expr.
+                // A predicate over the grouping keys and what they determine
+                // has one answer for all the rows of a group.
                 let group_expr_columns = agg
                     .group_expr
                     .iter()
+                    .chain(&agg.dependents)
                     .map(|e| {
                         let (relation, name) = e.qualified_name();
                         Column::new(relation, name)
@@ -1099,7 +1101,7 @@ impl OptimizerRule for PushDownFilter {
                 // After push, we need to replace `a+b` with Column(a)+Column(b)
                 // So we need create a replace_map, add {`a+b` --> Expr(Column(a)+Column(b))}
                 let mut replace_map = HashMap::new();
-                for expr in &agg.group_expr {
+                for expr in agg.group_expr.iter().chain(&agg.dependents) {
                     replace_map.insert(expr.schema_name().to_string(), expr.clone());
                 }
                 let replaced_push_predicates = push_predicates
@@ -1774,6 +1776,30 @@ mod tests {
             @r"
         Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS total_salary]]
           TableScan: test, full_filters=[test.a > Int64(10)]
+        "
+        )
+    }
+
+    #[test]
+    fn filter_on_what_the_group_keys_determine_moves_below_the_aggregate() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate_with_dependents(
+                vec![col("a")],
+                vec![sum(col("b")).alias("total_salary")],
+                vec![col("c")],
+            )?
+            .filter(
+                col("c")
+                    .gt(lit(10i64))
+                    .and(col("total_salary").gt(lit(5i64))),
+            )?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: total_salary > Int64(5)
+          Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS total_salary]], dependents=[[test.c]]
+            TableScan: test, full_filters=[test.c > Int64(10)]
         "
         )
     }

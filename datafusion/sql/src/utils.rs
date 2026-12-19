@@ -20,25 +20,26 @@
 use std::vec;
 
 use arrow::datatypes::{
-    DECIMAL_DEFAULT_SCALE, DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType,
+    DataType, DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DECIMAL_DEFAULT_SCALE,
 };
+use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use datafusion_common::{
-    Column, DFSchemaRef, Diagnostic, HashMap, Location, Result, Span,
     assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, plan_err,
+    Column, DFSchema, DFSchemaRef, Diagnostic, HashMap, HashSet, Location, Result, Span,
 };
-use datafusion_common::error::sqlstate_datafusion_err;
+use datafusion_expr::arguments::check_argument_notation;
 use datafusion_expr::builder::get_struct_unnested_columns;
 use datafusion_expr::expr::{
     Alias, GroupingSet, Unnest, WindowFunction, WindowFunctionParams,
 };
 use datafusion_expr::utils::{expr_as_column_expr, find_column_exprs};
-use datafusion_expr::{ColumnUnnestList, Expr, ExprSchemable, LogicalPlan, col};
+use datafusion_expr::{col, ColumnUnnestList, Expr, ExprSchemable, LogicalPlan};
 
 use indexmap::IndexMap;
-use sqlparser::ast::{Ident, Value};
+use sqlparser::ast::{FunctionArg, Ident, Value};
 
 /// Convert a parser source span at the SQL frontend boundary. Empty parser
 /// spans represent missing location information and are not propagated. An
@@ -66,6 +67,21 @@ pub fn convert_parser_location(
     convert_parser_span(extent).map(|extent| {
         Span::new(Location::new(location.line, location.column), extent.end)
     })
+}
+
+/// Whether the last of a call's arguments is written `VARIADIC`, the one place
+/// PostgreSQL's grammar has the label.
+pub(crate) fn writes_variadic(args: &[FunctionArg]) -> Result<bool> {
+    let labelled = args
+        .iter()
+        .position(|arg| matches!(arg, FunctionArg::Variadic(_)));
+    match labelled {
+        Some(position) if position + 1 < args.len() => Err(sqlstate_datafusion_err(
+            "42601",
+            "syntax error: VARIADIC labels the last argument of a call",
+        )),
+        labelled => Ok(labelled.is_some()),
+    }
 }
 
 /// Make a best-effort attempt at resolving all columns in the expression tree
@@ -108,15 +124,67 @@ pub(crate) fn rebase_expr(
     base_exprs: &[Expr],
     plan: &LogicalPlan,
 ) -> Result<Expr> {
+    rebase_expr_onto(expr, base_exprs, base_exprs, plan)
+}
+
+/// [`rebase_expr`] where `plan` computes each of `base_exprs` as the
+/// expression at its position in `computed`.
+pub(crate) fn rebase_expr_onto(
+    expr: &Expr,
+    base_exprs: &[Expr],
+    computed: &[Expr],
+    plan: &LogicalPlan,
+) -> Result<Expr> {
     expr.clone()
         .transform_down(|nested_expr| {
-            if base_exprs.contains(&nested_expr) {
-                Ok(Transformed::yes(expr_as_column_expr(&nested_expr, plan)?))
-            } else {
-                Ok(Transformed::no(nested_expr))
+            match base_exprs.iter().position(|base| *base == nested_expr) {
+                Some(position) => Ok(Transformed::yes(expr_as_column_expr(
+                    &computed[position],
+                    plan,
+                )?)),
+                None => Ok(Transformed::no(nested_expr)),
             }
         })
         .data()
+}
+
+/// The window calls `window_exprs` as the window nodes of their query block
+/// compute them, each under an output name of its own. A call's schema name
+/// leaves out its casts and the schema of its function, so `max(a::text)` and
+/// `max(a)` share one; the argument of the later call takes a name instead.
+pub(crate) fn distinctly_named_window_exprs(window_exprs: &[Expr]) -> Vec<Expr> {
+    let mut names = HashSet::new();
+    window_exprs
+        .iter()
+        .enumerate()
+        .map(|(position, expr)| {
+            let mut expr = expr.clone();
+            if !names.insert(expr.schema_name().to_string())
+                && let Expr::WindowFunction(window) = &mut expr
+                && let Some(argument) = window.params.args.first_mut()
+            {
+                *argument = std::mem::take(argument)
+                    .alias(format!("\0window_argument_{position}"));
+            }
+            expr
+        })
+        .collect()
+}
+
+/// [`check_argument_notation`] over a call's analyzed `args`. PostgreSQL judges
+/// the notation after it has analyzed every argument, so an argument that is
+/// wrong in itself, such as a column nothing in scope has, is reported first.
+pub(crate) fn check_call_notation(
+    args: &[Expr],
+    arg_names: &[Option<String>],
+    arg_spans: &[Option<Span>],
+    schema: &DFSchema,
+) -> Result<()> {
+    check_argument_notation(arg_names, arg_spans).or_else(|fault| {
+        args.iter()
+            .try_for_each(|arg| arg.get_type(schema).map(drop))?;
+        Err(fault)
+    })
 }
 
 /// Determines if the set of `Expr`'s are a valid projection on the input
@@ -256,28 +324,33 @@ pub fn window_expr_common_partition_keys(window_exprs: &[Expr]) -> Result<&[Expr
 /// scale
 pub(crate) fn make_decimal_type(
     precision: Option<u64>,
-    scale: Option<u64>,
+    scale: Option<i64>,
 ) -> Result<DataType> {
     // postgres like behavior
-    let (precision, scale) = match (precision, scale) {
-        (Some(p), Some(s)) => (p as u8, s as i8),
-        (Some(p), None) => (p as u8, 0),
+    let (written_precision, written_scale) = match (precision, scale) {
+        (Some(p), s) => (p, s.unwrap_or(0)),
         (None, Some(_)) => {
             return plan_err!("Cannot specify only scale for decimal data type");
         }
-        (None, None) => (DECIMAL128_MAX_PRECISION, DECIMAL_DEFAULT_SCALE),
+        (None, None) => (
+            u64::from(DECIMAL128_MAX_PRECISION),
+            i64::from(DECIMAL_DEFAULT_SCALE),
+        ),
     };
 
-    if precision == 0
-        || precision > DECIMAL256_MAX_PRECISION
-        || scale.unsigned_abs() > precision
-    {
-        plan_err!(
-            "Decimal(precision = {precision}, scale = {scale}) should satisfy `0 < precision <= 76`, and `scale <= precision`."
-        )
-    } else if precision > DECIMAL128_MAX_PRECISION
-        && precision <= DECIMAL256_MAX_PRECISION
-    {
+    let declared = u8::try_from(written_precision)
+        .ok()
+        .zip(i8::try_from(written_scale).ok())
+        .filter(|(precision, scale)| {
+            (1..=DECIMAL256_MAX_PRECISION).contains(precision)
+                && scale.unsigned_abs() <= *precision
+        });
+    let Some((precision, scale)) = declared else {
+        return plan_err!(
+            "Decimal(precision = {written_precision}, scale = {written_scale}) should satisfy `0 < precision <= 76`, and `scale <= precision`."
+        );
+    };
+    if precision > DECIMAL128_MAX_PRECISION {
         Ok(DataType::Decimal256(precision, scale))
     } else {
         Ok(DataType::Decimal128(precision, scale))
@@ -641,7 +714,7 @@ pub(crate) fn rewrite_recursive_unnest_bottom_up(
                 transformed_expr.alias(inner_name.clone()),
             );
             Ok(vec![
-                Expr::Column(Column::from_name(inner_name)).alias(column_name),
+                Expr::Column(Column::from_name(inner_name)).alias(column_name)
             ])
         }
     } else {
@@ -656,12 +729,12 @@ pub(crate) fn rewrite_recursive_unnest_bottom_up(
 mod tests {
     use std::{ops::Add, sync::Arc};
 
+    use crate::utils::{make_decimal_type, rewrite_recursive_unnest_bottom_up};
     use arrow::datatypes::{DataType as ArrowDataType, Field, Fields, Schema};
     use datafusion_common::{Column, DFSchema, Result};
     use datafusion_expr::{
-        ColumnUnnestList, EmptyRelation, Expr, LogicalPlan, col, lit, unnest,
+        col, lit, unnest, ColumnUnnestList, EmptyRelation, Expr, LogicalPlan,
     };
-    use crate::utils::rewrite_recursive_unnest_bottom_up;
 
     // Note: test_transform_non_consecutive_unnests is disabled because it uses
     // FieldAccessor from datafusion_functions which was removed from this workspace.
@@ -731,15 +804,13 @@ mod tests {
         // Only the bottom most unnest exprs are transformed
         assert_eq!(
             transformed_exprs,
-            vec![
-                col("__unnest_placeholder(3d_col,depth=2)")
-                    .alias("UNNEST(UNNEST(3d_col))")
-                    .add(
-                        col("__unnest_placeholder(3d_col,depth=2)")
-                            .alias("UNNEST(UNNEST(3d_col))")
-                    )
-                    .add(col("i64_col"))
-            ]
+            vec![col("__unnest_placeholder(3d_col,depth=2)")
+                .alias("UNNEST(UNNEST(3d_col))")
+                .add(
+                    col("__unnest_placeholder(3d_col,depth=2)")
+                        .alias("UNNEST(UNNEST(3d_col))")
+                )
+                .add(col("i64_col"))]
         );
         column_unnests_eq(
             vec![
@@ -873,11 +944,9 @@ mod tests {
         // Only transform the unnest children
         assert_eq!(
             transformed_exprs,
-            vec![
-                col("__unnest_placeholder(array_col,depth=1)")
-                    .alias("UNNEST(array_col)")
-                    .add(lit(1i64))
-            ]
+            vec![col("__unnest_placeholder(array_col,depth=1)")
+                .alias("UNNEST(array_col)")
+                .add(lit(1i64))]
         );
 
         // Keep appending to the current vector
@@ -891,6 +960,39 @@ mod tests {
             ]
         );
 
+        Ok(())
+    }
+
+    /// A precision or scale is judged as written, not after it wrapped into
+    /// the narrower integer the Arrow type holds.
+    #[test]
+    fn a_decimal_modifier_is_checked_before_it_is_narrowed() -> Result<()> {
+        for (precision, scale) in [
+            (Some(0), None),
+            (Some(77), None),
+            (Some(257), None),
+            (Some(10), Some(11)),
+            (Some(10), Some(256)),
+            (Some(10), Some(-200)),
+            (None, Some(2)),
+        ] {
+            assert!(
+                make_decimal_type(precision, scale).is_err(),
+                "{precision:?}, {scale:?}"
+            );
+        }
+        assert_eq!(
+            make_decimal_type(Some(10), Some(-2))?,
+            ArrowDataType::Decimal128(10, -2)
+        );
+        assert_eq!(
+            make_decimal_type(Some(76), Some(76))?,
+            ArrowDataType::Decimal256(76, 76)
+        );
+        assert_eq!(
+            make_decimal_type(None, None)?,
+            ArrowDataType::Decimal128(38, 10)
+        );
         Ok(())
     }
 

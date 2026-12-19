@@ -28,7 +28,8 @@ use arrow::datatypes::DataType;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, internal_datafusion_err, plan_err,
+    Column, DFSchema, Result, ScalarValue, internal_datafusion_err,
+    sqlstate_datafusion_err,
 };
 use datafusion_expr::expr::{AggregateFunction, Alias};
 use datafusion_expr::logical_plan::LogicalPlan;
@@ -37,7 +38,6 @@ use datafusion_expr::{
     Aggregate, Expr, Projection, bitwise_and, bitwise_or, bitwise_shift_left,
     bitwise_shift_right, cast,
 };
-use itertools::Itertools;
 
 /// Replaces grouping aggregation function with value derived from internal grouping id
 #[derive(Default, Debug)]
@@ -77,6 +77,7 @@ fn replace_grouping_exprs(
     schema: &DFSchema,
     group_expr: Vec<Expr>,
     aggr_expr: Vec<Expr>,
+    dependents: Vec<Expr>,
 ) -> Result<LogicalPlan> {
     // Create HashMap from Expr to index in the grouping_id bitmap
     let is_grouping_set = matches!(group_expr.as_slice(), [Expr::GroupingSet(_)]);
@@ -85,7 +86,9 @@ fn replace_grouping_exprs(
     let mut new_agg_expr = Vec::new();
     let mut projection_exprs = Vec::new();
     let grouping_id_len = if is_grouping_set { 1 } else { 0 };
-    let group_expr_len = columns.len() - aggr_expr.len() - grouping_id_len;
+    let aggr_end = columns.len() - dependents.len();
+    let group_expr_len = aggr_end - aggr_expr.len() - grouping_id_len;
+    let dependent_columns = columns[aggr_end..].to_vec();
     projection_exprs.extend(
         columns
             .iter()
@@ -115,9 +118,14 @@ fn replace_grouping_exprs(
             }
         }
     }
+    projection_exprs.extend(dependent_columns.into_iter().map(Expr::Column));
     // Recreate aggregate without grouping functions
-    let new_aggregate =
-        LogicalPlan::Aggregate(Aggregate::try_new(input, group_expr, new_agg_expr)?);
+    let new_aggregate = LogicalPlan::Aggregate(Aggregate::try_new_with_dependents(
+        input,
+        group_expr,
+        new_agg_expr,
+        dependents,
+    )?);
     // Create projection with grouping functions calculations
     let projection = LogicalPlan::Projection(Projection::try_new(
         projection_exprs,
@@ -136,11 +144,18 @@ fn analyze_internal(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
             input,
             group_expr,
             aggr_expr,
+            dependents,
             schema,
             ..
-        }) if contains_grouping_function(&aggr_expr) => Ok(Transformed::yes(
-            replace_grouping_exprs(input, schema.as_ref(), group_expr, aggr_expr)?,
-        )),
+        }) if contains_grouping_function(&aggr_expr) => {
+            Ok(Transformed::yes(replace_grouping_exprs(
+                input,
+                schema.as_ref(),
+                group_expr,
+                aggr_expr,
+                dependents,
+            )?))
+        }
         _ => Ok(Transformed::no(plan)),
     })?;
 
@@ -167,15 +182,13 @@ fn validate_args(
         .args
         .iter()
         .find(|expr| !group_by_expr.contains_key(expr));
-    if let Some(expr) = expr_not_in_group_by {
-        plan_err!(
-            "Argument {} to grouping function is not in grouping columns {}",
-            expr,
-            group_by_expr.keys().map(|e| e.to_string()).join(", ")
-        )
-    } else {
-        Ok(())
+    if expr_not_in_group_by.is_some() {
+        return Err(sqlstate_datafusion_err(
+            "42803",
+            "arguments to GROUPING must be grouping expressions of the associated query level",
+        ));
     }
+    Ok(())
 }
 
 fn grouping_function_on_id(

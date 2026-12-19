@@ -1500,11 +1500,15 @@ impl<'a> SqlToRel<'a> {
     /// Lower SQL type syntax into a semantic Arrow field using the configured
     /// provider type planner. Catalog-backed frontend extensions use this at
     /// the same AST-to-logical-plan boundary as ordinary column definitions.
+    ///
+    /// # Errors
+    /// A type the provider's type planner refuses or does not know. The
+    /// default conversion is only for a provider that has no type planner.
     pub fn convert_data_type_to_field(&self, sql_type: &SQLDataType) -> Result<FieldRef> {
-        // First check if any of the registered type_planner can handle this type
-        if let Some(type_planner) = self.context_provider.get_type_planner()
-            && let Some(data_type) = type_planner.plan_type(sql_type)?
-        {
+        if let Some(type_planner) = self.context_provider.get_type_planner() {
+            let Some(data_type) = type_planner.plan_type(sql_type)? else {
+                return not_impl_err!("Unsupported SQL type {sql_type}");
+            };
             let nullable = type_planner.plan_field_nullable(sql_type)?.unwrap_or(true);
             let field = Field::new("", data_type, nullable);
             let field =
@@ -1516,7 +1520,6 @@ impl<'a> SqlToRel<'a> {
             return Ok(Arc::new(field));
         }
 
-        // If no type_planner can handle this type, use the default conversion
         match sql_type {
             SQLDataType::Array(ArrayElemTypeDef::AngleBracket(inner_sql_type)) => {
                 // Arrays may be multi-dimensional.
@@ -1703,7 +1706,7 @@ impl<'a> SqlToRel<'a> {
                         (Some(precision), Some(scale))
                     }
                 };
-                make_decimal_type(precision, scale.map(|s| s as u64))
+                make_decimal_type(precision, scale)
             }
             SQLDataType::Bytea
             | SQLDataType::Raw(_)

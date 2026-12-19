@@ -26,7 +26,7 @@ use crate::outer_aggregates::hoist_outer_level_aggregates;
 use crate::planner::{PlannerContext, SqlToRel, WindowClauseEntry};
 use crate::query::{to_order_by_exprs_with_select, without_repeated_sort_keys};
 use crate::utils::{
-    check_columns_satisfy_exprs, extract_aliases, rebase_expr, resolve_aliases_to_exprs,
+    check_columns_satisfy_exprs, distinctly_named_window_exprs, extract_aliases, rebase_expr, rebase_expr_onto, resolve_aliases_to_exprs,
     resolve_columns, rewrite_recursive_unnests_bottom_up,
 };
 
@@ -44,7 +44,7 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::{
-    self, Alias, WildcardOptions, WildcardRename, WildcardReplace, WindowReference,
+    self, Alias, AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource, WildcardOptions, WildcardRename, WildcardReplace, WindowReference,
 };
 use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
@@ -151,6 +151,46 @@ fn ordered_set_direct_arguments(aggregate: &Expr) -> &[Expr] {
         }
         _ => &[],
     }
+}
+
+/// Collect the columns of the aggregation's input that `expr`, evaluated once
+/// per group, reads of the group itself: all but the ones an aggregate reads
+/// of the group's rows, the ones a subquery in it correlates on included.
+fn columns_read_of_a_group(expr: &Expr, columns: &mut HashSet<Column>) -> Result<()> {
+    expr.apply(|expr| {
+        let subquery = match expr {
+            Expr::AggregateFunction(_) => {
+                for direct in ordered_set_direct_arguments(expr) {
+                    columns_read_of_a_group(direct, columns)?;
+                }
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            Expr::Column(column) => {
+                columns.insert(column.clone());
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            Expr::ScalarSubquery(subquery)
+            | Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::AnyExpr(AnyExpr {
+                source: QuantifiedSource::Subquery(subquery),
+                ..
+            })
+            | Expr::AllExpr(AllExpr {
+                source: QuantifiedSource::Subquery(subquery),
+                ..
+            }) => subquery,
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        columns.extend(subquery.outer_ref_columns.iter().filter_map(
+            |outer| match outer {
+                Expr::OuterReferenceColumn(_, column) => Some(column.clone()),
+                _ => None,
+            },
+        ));
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map(|_| ())
 }
 
 /// A grouping error raised for an ordered-set aggregate's direct argument
@@ -1032,30 +1072,37 @@ impl SqlToRel<'_> {
         // All of the window expressions (deduplicated and rewritten to reference aggregates as
         // columns from input).
         let window_func_exprs = find_window_exprs(windows_expr_haystack);
+        let window_outputs = distinctly_named_window_exprs(&window_func_exprs);
 
         // Process window functions after aggregation as they can reference
         // aggregate functions in their body
         let plan = if window_func_exprs.is_empty() {
             plan
         } else {
-            let plan = LogicalPlanBuilder::window_plan(plan, window_func_exprs.clone())?;
+            let plan = LogicalPlanBuilder::window_plan(plan, window_outputs.clone())?;
 
             // Re-write the projection
             select_exprs_post_aggr = select_exprs_post_aggr
                 .iter()
-                .map(|expr| rebase_expr(expr, &window_func_exprs, &plan))
+                .map(|expr| {
+                    rebase_expr_onto(expr, &window_func_exprs, &window_outputs, &plan)
+                })
                 .collect::<Result<Vec<Expr>>>()?;
 
             // DISTINCT ON and its ORDER BY read the window columns too
             if !distinct_on_rex.is_empty() {
                 distinct_on_rex = distinct_on_rex
                     .iter()
-                    .map(|expr| rebase_expr(expr, &window_func_exprs, &plan))
+                    .map(|expr| {
+                        rebase_expr_onto(expr, &window_func_exprs, &window_outputs, &plan)
+                    })
                     .collect::<Result<Vec<Expr>>>()?;
                 order_by_rex = order_by_rex
                     .iter()
                     .map(|sort| {
-                        rebase_expr(&sort.expr, &window_func_exprs, &plan)
+                        rebase_expr_onto(&sort.expr, &window_func_exprs, &window_outputs,
+                            &plan,
+                        )
                             .map(|expr| sort.with_expr(expr))
                     })
                     .collect::<Result<Vec<SortExpr>>>()?;
@@ -1075,14 +1122,18 @@ impl SqlToRel<'_> {
             }
 
             // now attempt to resolve columns and replace with fully-qualified columns
-            let windows_projection_exprs = window_func_exprs
-                .iter()
+            let resolved = |exprs: &[Expr]| {
+                exprs
+                    .iter()
                 .map(|expr| resolve_columns(expr, &plan))
-                .collect::<Result<Vec<Expr>>>()?;
+                .collect::<Result<Vec<Expr>>>()
+            };
+            let windows_projection_exprs = resolved(&window_func_exprs)?;
 
             // Rewrite the qualify expression to reference columns from the window plan
-            let qualify_expr_post_window =
-                rebase_expr(&qualify_expr, &windows_projection_exprs, &plan)?;
+            let qualify_expr_post_window = rebase_expr_onto(&qualify_expr, &windows_projection_exprs, &resolved(&window_outputs)?,
+                &plan,
+            )?;
 
             // Validate that the qualify expression can be resolved from the window plan schema
             self.validate_schema_satisfies_exprs(
@@ -1535,13 +1586,12 @@ impl SqlToRel<'_> {
             }
             LogicalPlan::Aggregate(agg) => {
                 let agg_expr = agg.aggr_expr.clone();
-                let (new_input, new_group_by_exprs) =
+                let key_count = agg.group_expr.len();
+                let (new_input, mut new_group_by_exprs) =
                     self.try_process_group_by_unnest(agg)?;
-                let options = LogicalPlanBuilderOptions::new()
-                    .with_add_implicit_group_by_exprs(true);
+                let dependents = new_group_by_exprs.split_off(key_count);
                 LogicalPlanBuilder::from(new_input)
-                    .with_options(options)
-                    .aggregate(new_group_by_exprs, agg_expr)?
+                    .aggregate_with_dependents(new_group_by_exprs, agg_expr, dependents)?
                     .build()
             }
             LogicalPlan::Filter(mut filter) => {
@@ -1556,7 +1606,8 @@ impl SqlToRel<'_> {
     }
 
     /// Try converting Unnest(Expr) of group by to Unnest/Projection.
-    /// Return the new input and group_by_exprs of Aggregate.
+    /// Return the new input of Aggregate, and its group_by_exprs followed by
+    /// its dependents.
     /// Select exprs can be different from agg exprs, for example:
     fn try_process_group_by_unnest(
         &self,
@@ -1566,10 +1617,12 @@ impl SqlToRel<'_> {
 
         let Aggregate {
             input,
-            group_expr,
+            mut group_expr,
             aggr_expr,
+            dependents,
             ..
         } = agg;
+        group_expr.extend(dependents);
 
         // Process unnest of group_by_exprs, and input of agg will be rewritten
         // for example:
@@ -2444,8 +2497,8 @@ impl SqlToRel<'_> {
     ) -> Result<AggregatePlanResult> {
         // create the aggregate plan
         //
-        // A column the query never reads must not join the grouping: it would
-        // change what `GROUPING()` reports without any query asking for it.
+        // Beside its keys, it returns the columns the keys determine that the
+        // query reads of a group.
         let mut referenced = HashSet::new();
         for expr in select_exprs
             .iter()
@@ -2455,11 +2508,11 @@ impl SqlToRel<'_> {
             .chain(distinct_on_exprs.iter())
             .chain(window_clause_exprs.iter())
         {
-            expr_to_columns(expr, &mut referenced)?;
+            columns_read_of_a_group(expr, &mut referenced)?;
         }
         let options = LogicalPlanBuilderOptions::new()
-            .with_add_implicit_group_by_exprs(true)
-            .with_implicit_group_by_candidates(
+            .with_grouping_dependents(true)
+            .with_grouping_dependent_candidates(
                 referenced
                     .iter()
                     .map(|column| column.flat_name())
@@ -2469,11 +2522,10 @@ impl SqlToRel<'_> {
             .with_options(options)
             .aggregate(group_by_exprs.to_vec(), aggr_exprs.to_vec())?
             .build()?;
-        let group_by_exprs = if let LogicalPlan::Aggregate(agg) = &plan {
-            &agg.group_expr
-        } else {
-            unreachable!();
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            return internal_err!("an aggregation plans as an aggregate, not {plan}");
         };
+        let group_by_exprs = &aggregate.group_expr;
 
         // in this next section of code we are re-writing the projection to refer to columns
         // output by the aggregate plan. For example, if the projection contains the expression
@@ -2499,6 +2551,7 @@ impl SqlToRel<'_> {
                 _ => aggr_projection_exprs.push(expr.clone()),
             }
         }
+        aggr_projection_exprs.extend_from_slice(&aggregate.dependents);
         let grouped_count = aggr_projection_exprs.len();
         aggr_projection_exprs.extend_from_slice(aggr_exprs);
 

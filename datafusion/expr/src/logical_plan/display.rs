@@ -492,13 +492,19 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
             LogicalPlan::Aggregate(Aggregate {
                 group_expr,
                 aggr_expr,
+                dependents,
                 ..
             }) => {
-                json!({
+                let mut object = json!({
                     "Node Type": "Aggregate",
                     "Group By": expr_vec_fmt!(group_expr),
                     "Aggregates": expr_vec_fmt!(aggr_expr)
-                })
+                });
+                if !dependents.is_empty() {
+                    object["Dependents"] =
+                        serde_json::Value::String(expr_vec_fmt!(dependents));
+                }
+                object
             }
             LogicalPlan::Sort(Sort { expr, fetch, .. }) => {
                 let mut object = json!({

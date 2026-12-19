@@ -19,22 +19,19 @@ use std::borrow::Borrow;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
+use sqlparser::ast::Spanned;
 use sqlparser::ast::{
     AccessExpr, ArrayElemTypeDef, AstBox as SQLBox, AttachedToken, BinaryOperator,
-    CastFormat, CastKind,
-    CeilFloorKind,
-    DataType as SQLDataType, DateTimeField, Expr as SQLExpr,
-    ExprWithAlias as SQLExprWithAlias, Ident, JsonPathElem, ListQuantifier,
-    ObjectName, OracleIsPredicate, OracleVectorKeyword, QuantifiedPredicateKind,
-    RowPatternSemantics,
-    StructField, Subscript, TrimWhereField, TypedString, Value, ValueWithSpan,
-    VectorDistanceOperator,
+    CastFormat, CastKind, CeilFloorKind, DataType as SQLDataType, DateTimeField,
+    Expr as SQLExpr, ExprWithAlias as SQLExprWithAlias, Ident, JsonPathElem,
+    ListQuantifier, ObjectName, OracleIsPredicate, OracleVectorKeyword,
+    QuantifiedPredicateKind, RowPatternSemantics, StructField, Subscript, TrimWhereField,
+    TypedString, Value, ValueWithSpan, VectorDistanceOperator,
 };
-use sqlparser::ast::Spanned;
 
 use datafusion_common::{
-    DFSchema, Result, ScalarValue, Span, internal_datafusion_err, internal_err, not_impl_err,
-    plan_datafusion_err, plan_err, sqlstate_datafusion_err,
+    DFSchema, Result, ScalarValue, Span, internal_datafusion_err, internal_err,
+    not_impl_err, plan_datafusion_err, plan_err, sqlstate_datafusion_err,
 };
 
 use datafusion_common::Diagnostic;
@@ -50,9 +47,9 @@ use datafusion_expr::{
 };
 
 use crate::planner::{
-    PlannerContext, PlannerResult, RawBinaryExpr, RawCastExpr, RawDistinctFromExpr,
-    RawFieldAccessExpr, RawLikeExpr, RawSubscriptExpr, SqlJsonItemType, SqlSyntaxCall,
-    SqlToRel, SubscriptStep, TrimSide, claimed_cast,
+    BoundCall, PlannerContext, PlannerResult, RawBinaryExpr, RawCallForm, RawCastExpr,
+    RawDistinctFromExpr, RawFieldAccessExpr, RawLikeExpr, RawSubscriptExpr,
+    SqlJsonItemType, SqlSyntaxCall, SqlToRel, SubscriptStep, TrimSide, claimed_cast,
 };
 
 mod binary_op;
@@ -151,9 +148,8 @@ impl SqlToRel<'_> {
                     // The operands are planned; what fails here is applying
                     // the operator to them, which PostgreSQL reports at the
                     // operator.
-                    let expr = self
-                        .build_logical_expr(op, left, right, schema)
-                        .map_err(|error| {
+                    let expr = self.build_logical_expr(op, left, right, schema).map_err(
+                        |error| {
                             if error.diagnostic().is_some() {
                                 return error;
                             }
@@ -162,7 +158,8 @@ impl SqlToRel<'_> {
                                 message,
                                 convert_parser_span(op_span),
                             ))
-                        })?;
+                        },
+                    )?;
                     eval_stack.push(expr);
                 }
             }
@@ -370,8 +367,9 @@ impl SqlToRel<'_> {
         right: Expr,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        let Some(vector_distance) =
-            self.context_provider.get_function_meta(VECTOR_DISTANCE_FUNCTION)
+        let Some(vector_distance) = self
+            .context_provider
+            .get_function_meta(VECTOR_DISTANCE_FUNCTION)
         else {
             return plan_err!(
                 "the operator {operator} needs the function {VECTOR_DISTANCE_FUNCTION}"
@@ -438,7 +436,10 @@ impl SqlToRel<'_> {
                             PlannerResult::Original(original) => comparison = original,
                         }
                     }
-                    (comparison.left, QuantifiedSource::Array(Box::new(comparison.right)))
+                    (
+                        comparison.left,
+                        QuantifiedSource::Array(Box::new(comparison.right)),
+                    )
                 }
                 _ => (left, source),
             };
@@ -495,7 +496,9 @@ impl SqlToRel<'_> {
         let mut operand = self.sql_expr_to_logical_expr(left, schema, planner_context)?;
         let elements = list
             .iter()
-            .map(|element| self.sql_expr_to_logical_expr(element, schema, planner_context))
+            .map(|element| {
+                self.sql_expr_to_logical_expr(element, schema, planner_context)
+            })
             .collect::<Result<Vec<_>>>()?;
         if elements.is_empty() {
             return plan_err!("a quantified comparison list has no element");
@@ -524,21 +527,19 @@ impl SqlToRel<'_> {
         let typed_operand = match &operand {
             Expr::Placeholder(Placeholder {
                 id, field: None, ..
-            }) => {
-                elements.iter().find_map(|element| {
-                    element
-                        .to_field(schema)
-                        .ok()
-                        .map(|(_, field)| field)
-                        .filter(|field| !field.data_type().is_null())
-                        .map(|field| {
-                            Expr::Placeholder(Placeholder::new_with_field(
-                                id.clone(),
-                                Some(field),
-                            ))
-                        })
-                })
-            }
+            }) => elements.iter().find_map(|element| {
+                element
+                    .to_field(schema)
+                    .ok()
+                    .map(|(_, field)| field)
+                    .filter(|field| !field.data_type().is_null())
+                    .map(|field| {
+                        Expr::Placeholder(Placeholder::new_with_field(
+                            id.clone(),
+                            Some(field),
+                        ))
+                    })
+            }),
             _ => None,
         };
         if let Some(typed) = typed_operand {
@@ -691,7 +692,8 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Box<Expr>> {
-        let argument = self.sql_expr_to_logical_expr(argument, schema, planner_context)?;
+        let argument =
+            self.sql_expr_to_logical_expr(argument, schema, planner_context)?;
         let argument = self.plan_condition_expr(argument, construct, schema)?;
         Ok(Box::new(argument))
     }
@@ -831,13 +833,12 @@ impl SqlToRel<'_> {
             // <expr>["foo"], <expr>[4] or <expr>[4:5]
             SQLExpr::CompoundFieldAccess {
                 root, access_chain, ..
-            } => self
-                .sql_compound_field_access_to_expr(
-                    root.as_ref(),
-                    access_chain,
-                    schema,
-                    planner_context,
-                ),
+            } => self.sql_compound_field_access_to_expr(
+                root.as_ref(),
+                access_chain,
+                schema,
+                planner_context,
+            ),
 
             SQLExpr::CompoundIdentifier(ids) => {
                 self.sql_compound_identifier_to_expr(ids, schema, planner_context)
@@ -872,12 +873,14 @@ impl SqlToRel<'_> {
                 planner_context,
             ),
 
-            SQLExpr::TypedString(literal @ TypedString {
-                data_type,
-                value,
-                uses_odbc_syntax: _,
-                extent: _,
-            }) => {
+            SQLExpr::TypedString(
+                literal @ TypedString {
+                    data_type,
+                    value,
+                    uses_odbc_syntax: _,
+                    extent: _,
+                },
+            ) => {
                 if let Some(expr) = self.context_provider.plan_typed_literal(literal)? {
                     return Ok(expr);
                 }
@@ -991,40 +994,39 @@ impl SqlToRel<'_> {
                 planner_context,
             ),
 
-            SQLExpr::IsTrue { expr, .. } => Ok(Expr::IsTrue(self.boolean_test_argument(
-                expr,
-                "IS TRUE",
-                schema,
-                planner_context,
-            )?)),
+            SQLExpr::IsTrue { expr, .. } => Ok(Expr::IsTrue(
+                self.boolean_test_argument(expr, "IS TRUE", schema, planner_context)?,
+            )),
 
-            SQLExpr::IsFalse { expr, .. } => Ok(Expr::IsFalse(self.boolean_test_argument(
-                expr,
-                "IS FALSE",
-                schema,
-                planner_context,
-            )?)),
+            SQLExpr::IsFalse { expr, .. } => Ok(Expr::IsFalse(
+                self.boolean_test_argument(expr, "IS FALSE", schema, planner_context)?,
+            )),
 
             SQLExpr::IsNotTrue { expr, .. } => Ok(Expr::IsNotTrue(
                 self.boolean_test_argument(expr, "IS NOT TRUE", schema, planner_context)?,
             )),
 
-            SQLExpr::IsNotFalse { expr, .. } => Ok(Expr::IsNotFalse(
-                self.boolean_test_argument(expr, "IS NOT FALSE", schema, planner_context)?,
-            )),
+            SQLExpr::IsNotFalse { expr, .. } => {
+                Ok(Expr::IsNotFalse(self.boolean_test_argument(
+                    expr,
+                    "IS NOT FALSE",
+                    schema,
+                    planner_context,
+                )?))
+            }
 
             SQLExpr::IsUnknown { expr, .. } => Ok(Expr::IsUnknown(
                 self.boolean_test_argument(expr, "IS UNKNOWN", schema, planner_context)?,
             )),
 
-            SQLExpr::IsNotUnknown { expr, .. } => Ok(Expr::IsNotUnknown(
-                self.boolean_test_argument(
+            SQLExpr::IsNotUnknown { expr, .. } => {
+                Ok(Expr::IsNotUnknown(self.boolean_test_argument(
                     expr,
                     "IS NOT UNKNOWN",
                     schema,
                     planner_context,
-                )?,
-            )),
+                )?))
+            }
 
             SQLExpr::IsJson {
                 expr,
@@ -1051,14 +1053,18 @@ impl SqlToRel<'_> {
                 // planner its implementation for the item type and the
                 // uniqueness constraint, which no ordinary call reaches.
                 let item_type = match json_predicate_type {
-                    Some(sqlparser::ast::JsonPredicateType::Array) => SqlJsonItemType::Array,
+                    Some(sqlparser::ast::JsonPredicateType::Array) => {
+                        SqlJsonItemType::Array
+                    }
                     Some(sqlparser::ast::JsonPredicateType::Object) => {
                         SqlJsonItemType::Object
                     }
                     Some(sqlparser::ast::JsonPredicateType::Scalar) => {
                         SqlJsonItemType::Scalar
                     }
-                    Some(sqlparser::ast::JsonPredicateType::Value) => SqlJsonItemType::Value,
+                    Some(sqlparser::ast::JsonPredicateType::Value) => {
+                        SqlJsonItemType::Value
+                    }
                     None => SqlJsonItemType::Any,
                 };
                 let unique = matches!(
@@ -1379,12 +1385,13 @@ impl SqlToRel<'_> {
                 substring_for,
                 special,
                 shorthand: true,
-                ..
+                extent,
             } => self.sql_substr_to_expr(
                 expr,
                 substring_from.as_ref(),
                 substring_for.as_ref(),
                 *special,
+                extent.0,
                 schema,
                 planner_context,
             ),
@@ -1396,12 +1403,13 @@ impl SqlToRel<'_> {
                 substring_for,
                 special,
                 shorthand: false,
-                ..
+                extent,
             } => self.sql_substring_to_expr(
                 expr,
                 substring_from.as_ref(),
                 substring_for.as_ref(),
                 *special,
+                extent.0,
                 schema,
                 planner_context,
             ),
@@ -1417,7 +1425,7 @@ impl SqlToRel<'_> {
                 expr,
                 pattern,
                 escape,
-                ..
+                extent,
             } => {
                 let value = self.sql_expr_to_logical_expr(
                     expr.as_ref(),
@@ -1434,10 +1442,18 @@ impl SqlToRel<'_> {
                     schema,
                     planner_context,
                 )?;
-                self.similar_to_call(
-                    "__dbl_substring_similar",
+                let call = match self.bind_grammar_call(
+                    "substring",
                     vec![value, pattern, escape],
-                )
+                    convert_parser_span(extent.0),
+                    schema,
+                )? {
+                    PlannerResult::Planned(call) => call,
+                    PlannerResult::Original(args) => {
+                        self.named_function_call("__dbl_substring_similar", args)?
+                    }
+                };
+                self.sql_syntax_call(SqlSyntaxCall::Substring, call)
             }
 
             SQLExpr::Trim {
@@ -1445,12 +1461,13 @@ impl SqlToRel<'_> {
                 trim_where,
                 trim_what,
                 trim_characters,
-                ..
+                extent,
             } => self.sql_trim_to_expr(
                 expr.as_ref(),
                 trim_where.as_ref(),
                 trim_what.as_ref(),
                 trim_characters.as_ref(),
+                convert_parser_span(extent.0),
                 schema,
                 planner_context,
             ),
@@ -1467,7 +1484,9 @@ impl SqlToRel<'_> {
             SQLExpr::Rollup(exprs, _) => {
                 self.sql_rollup_to_expr(exprs, schema, planner_context)
             }
-            SQLExpr::Cube(exprs, _) => self.sql_cube_to_expr(exprs, schema, planner_context),
+            SQLExpr::Cube(exprs, _) => {
+                self.sql_cube_to_expr(exprs, schema, planner_context)
+            }
             SQLExpr::GroupingSets(exprs, _) => {
                 self.sql_grouping_sets_to_expr(exprs, schema, planner_context)
             }
@@ -1500,12 +1519,13 @@ impl SqlToRel<'_> {
                 overlay_what,
                 overlay_from,
                 overlay_for,
-                ..
+                extent,
             } => self.sql_overlay_to_expr(
                 expr.as_ref(),
                 overlay_what.as_ref(),
                 overlay_from.as_ref(),
                 overlay_for.as_ref(),
+                convert_parser_span(extent.0),
                 schema,
                 planner_context,
             ),
@@ -1540,9 +1560,10 @@ impl SqlToRel<'_> {
             SQLExpr::Struct { values, fields, .. } => {
                 self.parse_struct(schema, planner_context, values, fields)
             }
-            SQLExpr::Position { expr, r#in, .. } => self.sql_position_to_expr(
+            SQLExpr::Position { expr, r#in, extent } => self.sql_position_to_expr(
                 expr.as_ref(),
                 r#in.as_ref(),
+                convert_parser_span(extent.0),
                 schema,
                 planner_context,
             ),
@@ -1724,8 +1745,11 @@ impl SqlToRel<'_> {
             SQLExpr::RowPatternSemantics {
                 semantics, expr, ..
             } => {
-                let operand =
-                    self.sql_expr_to_logical_expr(expr.as_ref(), schema, planner_context)?;
+                let operand = self.sql_expr_to_logical_expr(
+                    expr.as_ref(),
+                    schema,
+                    planner_context,
+                )?;
                 let function = match semantics {
                     RowPatternSemantics::Running => RowPatternFunction::Running,
                     RowPatternSemantics::Final => RowPatternFunction::Final,
@@ -1761,7 +1785,9 @@ impl SqlToRel<'_> {
                     options: Box::new(WildcardOptions::default()),
                 })
             }
-            SQLExpr::Tuple(values, _) => self.parse_tuple(schema, planner_context, values),
+            SQLExpr::Tuple(values, _) => {
+                self.parse_tuple(schema, planner_context, values)
+            }
             SQLExpr::JsonAccess { value, path, .. } => {
                 self.plan_json_access(value.as_ref(), &path.path, schema, planner_context)
             }
@@ -1991,13 +2017,24 @@ impl SqlToRel<'_> {
         &self,
         substr_expr: &SQLExpr,
         str_expr: &SQLExpr,
+        span: Option<Span>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
         let substr =
             self.sql_expr_to_logical_expr(substr_expr, schema, planner_context)?;
         let fullstr = self.sql_expr_to_logical_expr(str_expr, schema, planner_context)?;
-        let mut position_args = vec![fullstr, substr];
+        let mut position_args = match self.bind_grammar_call(
+            "position",
+            vec![fullstr, substr],
+            span,
+            schema,
+        )? {
+            PlannerResult::Planned(expr) => {
+                return self.sql_syntax_call(SqlSyntaxCall::Position, expr);
+            }
+            PlannerResult::Original(args) => args,
+        };
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_position(position_args)? {
                 PlannerResult::Planned(expr) => {
@@ -2010,6 +2047,86 @@ impl SqlToRel<'_> {
         }
 
         not_impl_err!("Position not supported by ExprPlanner: {position_args:?}")
+    }
+
+    /// The call of `pg_catalog`'s `function` over `args` that PostgreSQL's
+    /// grammar makes of the syntax at `span`. `Original` gives the arguments
+    /// back where the provider does not bind the call.
+    pub(super) fn bind_grammar_call(
+        &self,
+        function: &str,
+        args: Vec<Expr>,
+        span: Option<Span>,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        let name_parts = ["pg_catalog".to_string(), function.to_string()];
+        let argument_names = vec![None; args.len()];
+        let mut call = RawCallForm {
+            name: name_parts.join("."),
+            name_span: span,
+            args,
+            arg_spans: Vec::new(),
+            within_group: 0,
+            star: false,
+            variadic: false,
+            distinct: false,
+            order_by: false,
+            filter: false,
+            over: false,
+            resolved: None,
+        };
+        let (function, args) = match self.bind_routine_call(
+            &name_parts,
+            &mut call,
+            &argument_names,
+            schema,
+        )? {
+            None => return Ok(PlannerResult::Original(call.args)),
+            Some(BoundCall::Function { function, args, .. }) => (function, args),
+            Some(_) => {
+                return internal_err!("{} is not a scalar function", call.name);
+            }
+        };
+        let object_name = ObjectName::from(name_parts.map(Ident::new).to_vec());
+        let call = match self.plan_bound_arguments(
+            &function,
+            &object_name,
+            span,
+            args,
+            schema,
+        )? {
+            PlannerResult::Planned(expr) => expr,
+            PlannerResult::Original(args) => {
+                Expr::ScalarFunction(ScalarFunction::new_udf(function, args))
+            }
+        };
+        Ok(PlannerResult::Planned(call))
+    }
+
+    /// [`Self::bind_grammar_call`], or, where the provider binds no such
+    /// call, one of its function named `function`.
+    fn grammar_call(
+        &self,
+        function: &str,
+        args: Vec<Expr>,
+        span: Option<Span>,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        match self.bind_grammar_call(function, args, span, schema)? {
+            PlannerResult::Planned(call) => Ok(call),
+            PlannerResult::Original(args) => self.named_function_call(function, args),
+        }
+    }
+
+    /// A call of the provider's function named `name`.
+    fn named_function_call(&self, name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let func = self
+            .context_provider
+            .get_function_meta(name)
+            .ok_or_else(|| {
+                internal_datafusion_err!("Unable to find expected '{name}' function")
+            })?;
+        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(func, args)))
     }
 
     /// `planned`, marked by the first expression planner that marks the SQL
@@ -2131,33 +2248,18 @@ impl SqlToRel<'_> {
                     (pattern, single_char(text))
                 }
                 value => {
-                    // Over a bytea pattern the untyped escape string resolves
-                    // to `like_escape(bytea, bytea)`. The bytea a string
-                    // without a backslash spells is its own bytes.
-                    let binary_pattern = matches!(
-                        pattern.get_type(schema),
-                        Ok(DataType::Binary
-                            | DataType::LargeBinary
-                            | DataType::BinaryView
-                            | DataType::FixedSizeBinary(_))
-                    );
-                    let escape = match value {
-                        Value::SingleQuotedString(text)
-                            if binary_pattern && !text.contains('\\') =>
-                        {
-                            Expr::Literal(
-                                ScalarValue::Binary(Some(text.as_bytes().to_vec())),
-                                None,
-                            )
-                        }
-                        value => self.sql_expr_to_logical_expr(
-                            &SQLExpr::Value(value.clone().with_empty_span()),
-                            schema,
-                            planner_context,
-                        )?,
-                    };
+                    let escape = self.sql_expr_to_logical_expr(
+                        &SQLExpr::Value(value.clone().with_empty_span()),
+                        schema,
+                        planner_context,
+                    )?;
                     (
-                        self.similar_to_call("like_escape", vec![pattern, escape])?,
+                        self.grammar_call(
+                            "like_escape",
+                            vec![pattern, escape],
+                            None,
+                            schema,
+                        )?,
                         None,
                     )
                 }
@@ -2209,18 +2311,9 @@ impl SqlToRel<'_> {
         let pattern = self.sql_expr_to_logical_expr(pattern, schema, planner_context)?;
         let mut args = vec![pattern];
         if let Some(escape) = escape {
-            let escape =
-                self.sql_expr_to_logical_expr(escape, schema, planner_context)?;
-            // An untyped NULL escape is a text NULL, as PostgreSQL resolves the
-            // unknown literal against similar_to_escape(text, text).
-            args.push(match escape {
-                Expr::Literal(ScalarValue::Null, _) => {
-                    Expr::Literal(ScalarValue::Utf8(None), None)
-                }
-                escape => escape,
-            });
+            args.push(self.sql_expr_to_logical_expr(escape, schema, planner_context)?);
         }
-        let regex = self.similar_to_call("similar_to_escape", args)?;
+        let regex = self.grammar_call("similar_to_escape", args, None, schema)?;
         // Planned as the written operator is, so the extension planners
         // resolve `~` over the value's type before any coercion.
         let op = if negated {
@@ -2231,22 +2324,14 @@ impl SqlToRel<'_> {
         self.build_logical_expr(op, value, regex, schema)
     }
 
-    fn similar_to_call(&self, name: &str, args: Vec<Expr>) -> Result<Expr> {
-        let func = self
-            .context_provider
-            .get_function_meta(name)
-            .ok_or_else(|| {
-                internal_datafusion_err!("Unable to find expected '{name}' function")
-            })?;
-        Ok(Expr::ScalarFunction(ScalarFunction::new_udf(func, args)))
-    }
-
+    #[expect(clippy::too_many_arguments)]
     fn sql_trim_to_expr(
         &self,
         expr: &SQLExpr,
         trim_where: Option<&TrimWhereField>,
         trim_what: Option<&SQLBox<SQLExpr>>,
         trim_characters: Option<&Vec<SQLExpr>>,
+        span: Option<Span>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
@@ -2281,25 +2366,18 @@ impl SqlToRel<'_> {
             // PostgreSQL has no `trim` function: TRIM without a side is BOTH.
             Some(TrimWhereField::Both) | None => ("btrim", TrimSide::Both),
         };
-        let fun = self
-            .context_provider
-            .get_function_meta(fun_name)
-            .ok_or_else(|| {
-                internal_datafusion_err!("Unable to find expected '{fun_name}' function")
-            })?;
-
-        self.sql_syntax_call(
-            SqlSyntaxCall::Trim(side),
-            Expr::ScalarFunction(ScalarFunction::new_udf(fun, args)),
-        )
+        let call = self.grammar_call(fun_name, args, span, schema)?;
+        self.sql_syntax_call(SqlSyntaxCall::Trim(side), call)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn sql_overlay_to_expr(
         &self,
         expr: &SQLExpr,
         overlay_what: &SQLExpr,
         overlay_from: &SQLExpr,
         overlay_for: Option<&SQLBox<SQLExpr>>,
+        span: Option<Span>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
@@ -2308,7 +2386,7 @@ impl SqlToRel<'_> {
             self.sql_expr_to_logical_expr(overlay_what, schema, planner_context)?;
         let from_arg =
             self.sql_expr_to_logical_expr(overlay_from, schema, planner_context)?;
-        let mut overlay_args = match overlay_for {
+        let overlay_args = match overlay_for {
             Some(for_expr) => {
                 let for_expr = self.sql_expr_to_logical_expr(
                     for_expr.as_ref(),
@@ -2319,6 +2397,13 @@ impl SqlToRel<'_> {
             }
             None => vec![arg, what_arg, from_arg],
         };
+        let mut overlay_args =
+            match self.bind_grammar_call("overlay", overlay_args, span, schema)? {
+                PlannerResult::Planned(expr) => {
+                    return self.sql_syntax_call(SqlSyntaxCall::Overlay, expr);
+                }
+                PlannerResult::Original(args) => args,
+            };
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_overlay(overlay_args)? {
                 PlannerResult::Planned(expr) => {
@@ -2504,7 +2589,9 @@ impl SqlToRel<'_> {
         };
         let target = self.written_cast_target(&sql_data_type)?;
         let target = match self.context_provider.get_type_planner() {
-            Some(type_planner) => type_planner.cast_target_field(&expr, schema, target)?,
+            Some(type_planner) => {
+                type_planner.cast_target_field(&expr, schema, target)?
+            }
             None => target,
         };
         // A `::` cast is the provider's to plan first: its dialect may read
@@ -2598,9 +2685,12 @@ impl SqlToRel<'_> {
     }
 
     fn regclass_function_call(&self, name: &str, arg: Expr) -> Result<Expr> {
-        let fun = self.context_provider.get_function_meta(name).ok_or_else(|| {
-            internal_datafusion_err!("Unable to find expected '{name}' function")
-        })?;
+        let fun = self
+            .context_provider
+            .get_function_meta(name)
+            .ok_or_else(|| {
+                internal_datafusion_err!("Unable to find expected '{name}' function")
+            })?;
 
         let mut cast = Expr::ScalarFunction(ScalarFunction::new_udf(fun, vec![arg]));
         for planner in self.context_provider.get_expr_planners() {
@@ -2721,9 +2811,10 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        if let Some(index) = access_chain.iter().position(|access| {
-            matches!(access, AccessExpr::Dot(SQLExpr::Function(_)))
-        }) {
+        if let Some(index) = access_chain
+            .iter()
+            .position(|access| matches!(access, AccessExpr::Dot(SQLExpr::Function(_))))
+        {
             let receiver = if index == 0 {
                 root.clone()
             } else {
@@ -2738,7 +2829,9 @@ impl SqlToRel<'_> {
                     function,
                     Some(&receiver),
                     schema,
-                    &mut |expression| self.sql_expr_to_logical_expr(expression, schema, planner_context),
+                    &mut |expression| {
+                        self.sql_expr_to_logical_expr(expression, schema, planner_context)
+                    },
                 )?
             {
                 return self.sql_compound_field_access_to_expr(

@@ -39,9 +39,9 @@ use crate::logical_plan::{
 use crate::select_expr::SelectExpr;
 use crate::type_coercion::is_utf8_or_utf8view_or_large_utf8;
 use crate::utils::{
-    can_hash, columnize_expr, compare_sort_expr, expand_qualified_wildcard,
-    expand_wildcard, expr_to_columns, find_valid_equijoin_key_pair,
-    group_window_expr_by_sort_keys,
+    can_hash, columnize_expr, compare_sort_expr, enumerate_grouping_sets,
+    expand_qualified_wildcard, expand_wildcard, expr_to_columns,
+    find_valid_equijoin_key_pair, group_window_expr_by_sort_keys,
 };
 use crate::{
     DmlStatement, ExplainOption, Expr, ExprSchemable, Operator, RecursiveQuery,
@@ -71,15 +71,15 @@ pub const UNNAMED_TABLE: &str = "?table?";
 /// Options for [`LogicalPlanBuilder`]
 #[derive(Default, Debug, Clone)]
 pub struct LogicalPlanBuilderOptions {
-    /// Flag indicating whether the plan builder should add
-    /// functionally dependent expressions as additional aggregation groupings.
-    add_implicit_group_by_exprs: bool,
-    /// The flat names of the columns an implicit grouping may add, when the
-    /// caller knows which ones the query actually reads. Grouping by a column
-    /// nobody asked for is not wrong, but it is visible: `GROUPING()` reports
-    /// on the columns the aggregate groups by, so adding a column no query
-    /// reads would change that answer.
-    implicit_group_by_candidates: Option<Vec<String>>,
+    /// Whether an aggregation also returns the columns its grouping keys
+    /// determine ([`Aggregate::dependents`]).
+    return_grouping_dependents: bool,
+    /// The flat names of the dependent columns an aggregation may return, when
+    /// the caller knows which ones the query reads. Returning a column nobody
+    /// asked for costs each group a value, and over grouping sets it can show:
+    /// a column only some of the sets determine is a member of those sets,
+    /// and `GROUPING()` reports on the members.
+    grouping_dependent_candidates: Option<Vec<String>>,
 }
 
 impl LogicalPlanBuilderOptions {
@@ -87,15 +87,16 @@ impl LogicalPlanBuilderOptions {
         Default::default()
     }
 
-    /// Should the builder add functionally dependent expressions as additional aggregation groupings.
-    pub fn with_add_implicit_group_by_exprs(mut self, add: bool) -> Self {
-        self.add_implicit_group_by_exprs = add;
+    /// Should an aggregation also return the columns its grouping keys determine.
+    pub fn with_grouping_dependents(mut self, return_dependents: bool) -> Self {
+        self.return_grouping_dependents = return_dependents;
         self
     }
 
-    /// Restrict an implicit grouping to the columns named here.
-    pub fn with_implicit_group_by_candidates(mut self, candidates: Vec<String>) -> Self {
-        self.implicit_group_by_candidates = Some(candidates);
+    /// Restrict the dependent columns an aggregation returns to the ones
+    /// named here.
+    pub fn with_grouping_dependent_candidates(mut self, candidates: Vec<String>) -> Self {
+        self.grouping_dependent_candidates = Some(candidates);
         self
     }
 }
@@ -1520,19 +1521,30 @@ impl LogicalPlanBuilder {
         aggr_expr: impl IntoIterator<Item = impl Into<Expr>>,
     ) -> Result<Self> {
         let group_expr = normalize_cols(group_expr, &self.plan)?;
-        let aggr_expr = normalize_cols(aggr_expr, &self.plan)?;
-
-        let group_expr = if self.options.add_implicit_group_by_exprs {
-            add_group_by_exprs_from_dependencies(
+        let (group_expr, dependents) = if self.options.return_grouping_dependents {
+            grouping_dependents(
                 group_expr,
                 self.plan.schema(),
-                self.options.implicit_group_by_candidates.as_deref(),
+                self.options.grouping_dependent_candidates.as_deref(),
             )?
         } else {
-            group_expr
+            (group_expr, vec![])
         };
+        self.aggregate_with_dependents(group_expr, aggr_expr, dependents)
+    }
 
-        Aggregate::try_new(self.plan, group_expr, aggr_expr)
+    /// Apply an aggregate that also returns `dependents`, expressions over the
+    /// input that `group_expr` determines (see [`Aggregate::dependents`]).
+    pub fn aggregate_with_dependents(
+        self,
+        group_expr: impl IntoIterator<Item = impl Into<Expr>>,
+        aggr_expr: impl IntoIterator<Item = impl Into<Expr>>,
+        dependents: impl IntoIterator<Item = impl Into<Expr>>,
+    ) -> Result<Self> {
+        let group_expr = normalize_cols(group_expr, &self.plan)?;
+        let aggr_expr = normalize_cols(aggr_expr, &self.plan)?;
+        let dependents = normalize_cols(dependents, &self.plan)?;
+        Aggregate::try_new_with_dependents(self.plan, group_expr, aggr_expr, dependents)
             .map(LogicalPlan::Aggregate)
             .map(Self::new)
     }
@@ -2069,120 +2081,95 @@ pub fn requalify_sides_if_needed(
     // No conflicts found
     Ok((left, right, false))
 }
-/// Add additional "synthetic" group by expressions based on functional
-/// dependencies.
-///
-/// For example, if we are grouping on `[c1]`, and we know from
-/// functional dependencies that column `c1` determines `c2`, this function
-/// adds `c2` to the group by list.
-///
-/// This allows MySQL style selects like
-/// `SELECT col FROM t WHERE pk = 5` if col is unique
-pub fn add_group_by_exprs_from_dependencies(
-    mut group_expr: Vec<Expr>,
-    schema: &DFSchemaRef,
-    candidates: Option<&[String]>,
-) -> Result<Vec<Expr>> {
-    if let [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] = group_expr.as_slice() {
-        return Ok(vec![Expr::GroupingSet(GroupingSet::GroupingSets(
-            add_grouping_set_exprs_from_dependencies(sets, schema, candidates),
-        ))]);
-    }
 
-    // Names of the fields produced by the GROUP BY exprs for example, `GROUP BY
-    // c1 + 1` produces an output field named `"c1 + 1"`
-    let mut group_by_field_names = group_expr
+/// The columns of `schema` a GROUP BY returns beside its keys because the keys
+/// determine them, as [`Aggregate::dependents`] holds them: `GROUP BY pk`
+/// returns any column of the table `pk` is the primary key of.
+///
+/// Over grouping sets a column is a dependent where every set holds a whole
+/// key that determines it. A column only some of the sets determine has no
+/// value for a group of the others, so it becomes a member of the sets that
+/// determine it, whose groups it leaves as they are, and is NULL in the
+/// others as any ungrouped key is.
+///
+/// Only `candidates` are returned when the caller names them.
+fn grouping_dependents(
+    group_expr: Vec<Expr>,
+    schema: &DFSchema,
+    candidates: Option<&[String]>,
+) -> Result<(Vec<Expr>, Vec<Expr>)> {
+    // A GROUP BY that mixes plain keys with grouping sets is the sets their
+    // cross product makes, each of which holds the plain keys.
+    let group_expr = enumerate_grouping_sets(group_expr)?;
+    let names = |set: &[Expr]| {
+        set.iter()
+            .map(|expr| expr.schema_name().to_string())
+            .collect::<Vec<_>>()
+    };
+    let determined = |set: &[Expr]| {
+        get_target_functional_dependencies(schema, &names(set)).unwrap_or_default()
+    };
+    let is_candidate = |index: usize, grouped: &[String]| {
+        let column = Column::from(schema.qualified_field(index));
+        let flat = column.flat_name();
+        !grouped.contains(&flat)
+            && candidates.is_none_or(|candidates| {
+                candidates
+                    .iter()
+                    .any(|candidate| *candidate == flat || *candidate == column.name)
+            })
+    };
+    let column = |index: usize| Expr::Column(Column::from(schema.qualified_field(index)));
+
+    let [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] = group_expr.as_slice()
+    else {
+        let grouped = names(&group_expr);
+        let dependents = determined(&group_expr)
+            .into_iter()
+            .filter(|&index| is_candidate(index, &grouped))
+            .map(column)
+            .collect();
+        return Ok((group_expr, dependents));
+    };
+
+    // A column the query groups by in some set keeps that status in each of
+    // them: it is what tells the sets apart, and `GROUPING()` reports it.
+    let grouped = names(&sets.concat());
+    let of_sets = sets
         .iter()
-        .map(|e| e.schema_name().to_string())
-        .collect::<Vec<_>>();
-
-    if let Some(target_indices) =
-        get_target_functional_dependencies(schema, &group_by_field_names)
-    {
-        for idx in target_indices {
-            let column = Column::from(schema.qualified_field(idx));
-            if !is_implicit_group_by_candidate(&column, candidates) {
-                continue;
-            }
-            let expr = Expr::Column(column);
-            let expr_name = expr.schema_name().to_string();
-            if !group_by_field_names.contains(&expr_name) {
-                group_by_field_names.push(expr_name);
-                group_expr.push(expr);
-            }
-        }
-    }
-    Ok(group_expr)
-}
-
-/// Whether an implicit grouping may add this column: any dependent column when
-/// the caller named no candidates, and only a named one otherwise.
-fn is_implicit_group_by_candidate(
-    column: &Column,
-    candidates: Option<&[String]>,
-) -> bool {
-    match candidates {
-        None => true,
-        Some(candidates) => {
-            let flat = column.flat_name();
-            candidates
-                .iter()
-                .any(|candidate| *candidate == flat || *candidate == column.name)
-        }
-    }
-}
-
-/// The dependent columns a grouping set exposes, added to the sets that carry
-/// the key they depend on.
-///
-/// A set is only extended when it already holds the whole determinant: adding
-/// the dependent column there leaves the set's groups unchanged, while adding it
-/// to a set without the key would split groups that belong together.
-///
-/// A column the query already groups by in *some* set is never added to
-/// another: its grouping status is what distinguishes the sets, and `GROUPING()`
-/// reports that status. Forcing it into every set would report every column as
-/// grouped everywhere.
-fn add_grouping_set_exprs_from_dependencies(
-    sets: &[Vec<Expr>],
-    schema: &DFSchemaRef,
-    candidates: Option<&[String]>,
-) -> Vec<Vec<Expr>> {
-    let grouped_anywhere = sets
-        .iter()
-        .flatten()
-        .map(|expr| expr.schema_name().to_string())
-        .collect::<Vec<_>>();
-    sets.iter()
         .map(|set| {
-            let mut set_field_names = set
-                .iter()
-                .map(|expr| expr.schema_name().to_string())
-                .collect::<Vec<_>>();
-            let Some(target_indices) =
-                get_target_functional_dependencies(schema, &set_field_names)
-            else {
-                return set.clone();
-            };
-            let mut extended = set.clone();
-            for idx in target_indices {
-                let column = Column::from(schema.qualified_field(idx));
-                if !is_implicit_group_by_candidate(&column, candidates) {
-                    continue;
-                }
-                let expr = Expr::Column(column);
-                let expr_name = expr.schema_name().to_string();
-                if grouped_anywhere.contains(&expr_name) {
-                    continue;
-                }
-                if !set_field_names.contains(&expr_name) {
-                    set_field_names.push(expr_name);
-                    extended.push(expr);
-                }
-            }
-            extended
+            determined(set)
+                .into_iter()
+                .filter(|&index| is_candidate(index, &grouped))
+                .collect::<Vec<_>>()
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let in_every_set =
+        |index: usize| of_sets.iter().all(|determined| determined.contains(&index));
+    let dependents = of_sets
+        .first()
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|&index| in_every_set(index))
+        .map(column)
+        .collect();
+    let sets = sets
+        .iter()
+        .zip(&of_sets)
+        .map(|(set, determined)| {
+            let members = determined
+                .iter()
+                .copied()
+                .filter(|&index| !in_every_set(index))
+                .map(column);
+            set.iter().cloned().chain(members).collect()
+        })
+        .collect();
+    Ok((
+        vec![Expr::GroupingSet(GroupingSet::GroupingSets(sets))],
+        dependents,
+    ))
 }
 
 /// Errors if one or more expressions have equal names.
@@ -2213,7 +2200,8 @@ pub fn validate_unique_names<'a>(
 /// whose name an earlier expression of the same projection already has: a
 /// name the planner chose so the schema's names stay distinct, not one the
 /// query wrote. Its value is the exact internal field name it labels.
-pub const DEDUPLICATED_OUTPUT_NAME_METADATA_KEY: &str = "datafusion.deduplicated_output_name";
+pub const DEDUPLICATED_OUTPUT_NAME_METADATA_KEY: &str =
+    "datafusion.deduplicated_output_name";
 pub(crate) const REPEATED_RESULT_LABEL: &str = "datafusion.repeated_result_label";
 
 /// The public label of a result position. A field carried through a
@@ -2237,10 +2225,17 @@ pub(super) fn disambiguated_alias(
     label: String,
 ) -> Expr {
     let metadata = BTreeMap::from([
-        (DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_owned(), name.clone()),
+        (
+            DEDUPLICATED_OUTPUT_NAME_METADATA_KEY.to_owned(),
+            name.clone(),
+        ),
         (REPEATED_RESULT_LABEL.to_owned(), label),
     ]);
-    expr.alias_qualified_with_metadata(qualifier, name, Some(FieldMetadata::from(metadata)))
+    expr.alias_qualified_with_metadata(
+        qualifier,
+        name,
+        Some(FieldMetadata::from(metadata)),
+    )
 }
 
 /// Auto-alias projection expressions that share the same schema name.
@@ -2261,7 +2256,8 @@ fn deduplicate_expr_names(exprs: &mut [Expr], input: &DFSchema) -> Result<()> {
             let alias = format!("{name}:{}", *count - 1);
             let label = match expr {
                 Expr::Column(column) => {
-                    projection_output_name(input.qualified_field_from_column(column)?.1).to_owned()
+                    projection_output_name(input.qualified_field_from_column(column)?.1)
+                        .to_owned()
                 }
                 _ => expr.qualified_name().1,
             };
@@ -3392,7 +3388,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_builder_aggregate_without_implicit_group_by_exprs() -> Result<()> {
+    fn plan_builder_aggregate_without_grouping_dependents() -> Result<()> {
         let constraints =
             Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
         let table_source = table_source_with_constraints(&employee_schema(), constraints);
@@ -3411,13 +3407,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_builder_aggregate_with_implicit_group_by_exprs() -> Result<()> {
+    fn plan_builder_aggregate_with_grouping_dependents() -> Result<()> {
         let constraints =
             Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
         let table_source = table_source_with_constraints(&employee_schema(), constraints);
 
-        let options =
-            LogicalPlanBuilderOptions::new().with_add_implicit_group_by_exprs(true);
+        let options = LogicalPlanBuilderOptions::new().with_grouping_dependents(true);
         let plan =
             LogicalPlanBuilder::scan("employee_csv", table_source, Some(vec![0, 3, 4]))?
                 .with_options(options)
@@ -3425,10 +3420,145 @@ mod tests {
                 .build()?;
 
         assert_snapshot!(plan, @r"
-        Aggregate: groupBy=[[employee_csv.id, employee_csv.state, employee_csv.salary]], aggr=[[sum(employee_csv.salary)]]
+        Aggregate: groupBy=[[employee_csv.id]], aggr=[[sum(employee_csv.salary)]], dependents=[[employee_csv.state, employee_csv.salary]]
           TableScan: employee_csv projection=[id, state, salary]
         ");
+        assert_eq!(
+            plan.schema().field_names(),
+            [
+                "employee_csv.id",
+                "sum(employee_csv.salary)",
+                "employee_csv.state",
+                "employee_csv.salary",
+            ]
+        );
 
+        Ok(())
+    }
+
+    /// The aggregation of `employee_csv` by `group`, with the dependents among
+    /// `candidates`.
+    fn employees_grouped_by(group: Vec<Expr>, candidates: &[&str]) -> Result<Aggregate> {
+        let constraints =
+            Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+        let table_source = table_source_with_constraints(&employee_schema(), constraints);
+        let options = LogicalPlanBuilderOptions::new()
+            .with_grouping_dependents(true)
+            .with_grouping_dependent_candidates(
+                candidates.iter().map(|name| (*name).to_string()).collect(),
+            );
+        let plan = LogicalPlanBuilder::scan("employee_csv", table_source, None)?
+            .with_options(options)
+            .aggregate(group, vec![sum(col("salary"))])?
+            .build()?;
+        let LogicalPlan::Aggregate(aggregate) = plan else {
+            panic!("no aggregate in {plan}");
+        };
+        Ok(aggregate)
+    }
+
+    #[test]
+    fn grouping_dependents_are_the_candidates_the_keys_determine() -> Result<()> {
+        let state = [col("employee_csv.state")];
+        for (group, candidates, dependents) in [
+            (vec![col("id")], &["employee_csv.state"][..], &state[..]),
+            (vec![col("id")], &[], &[]),
+            // No key determines the first name's state, and a grouped column is
+            // a key already.
+            (vec![col("first_name")], &["employee_csv.state"], &[]),
+            (vec![col("id"), col("state")], &["employee_csv.state"], &[]),
+        ] {
+            let aggregate = employees_grouped_by(group.clone(), candidates)?;
+            assert_eq!(
+                aggregate.group_expr,
+                normalize_cols(group, &aggregate.input)?
+            );
+            assert_eq!(aggregate.dependents, dependents);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouping_dependents_hold_in_every_grouping_set() -> Result<()> {
+        let sets = |sets: &[&[&str]]| {
+            Expr::GroupingSet(GroupingSet::GroupingSets(
+                sets.iter()
+                    .map(|set| {
+                        set.iter()
+                            .map(|name| col(format!("employee_csv.{name}")))
+                            .collect()
+                    })
+                    .collect(),
+            ))
+        };
+        let rollup = |name: &str| Expr::GroupingSet(GroupingSet::Rollup(vec![col(name)]));
+        let state = [col("employee_csv.state")];
+        for (group, grouped, dependents) in [
+            // Every set holds the key.
+            (
+                vec![sets(&[&["id"], &["id", "first_name"]])],
+                sets(&[&["id"], &["id", "first_name"]]),
+                &state[..],
+            ),
+            (
+                vec![col("id"), rollup("first_name")],
+                sets(&[&["id"], &["id", "first_name"]]),
+                &state[..],
+            ),
+            // One set does not, so the other one takes the column.
+            (
+                vec![sets(&[&["id"], &["first_name"]])],
+                sets(&[&["id", "state"], &["first_name"]]),
+                &[],
+            ),
+            // A column grouped by in some set is no dependent of any.
+            (
+                vec![col("id"), rollup("state")],
+                sets(&[&["id"], &["id", "state"]]),
+                &[],
+            ),
+        ] {
+            let aggregate = employees_grouped_by(group, &["employee_csv.state"])?;
+            assert_eq!(aggregate.group_expr, [grouped]);
+            assert_eq!(aggregate.dependents, dependents);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_dependents_are_rewritten_with_its_expressions() -> Result<()> {
+        let aggregate = employees_grouped_by(vec![col("id")], &["employee_csv.state"])?;
+        let schema = Arc::clone(&aggregate.schema);
+        let plan = LogicalPlan::Aggregate(aggregate);
+        assert_eq!(
+            plan.expressions(),
+            [
+                col("employee_csv.id"),
+                sum(col("employee_csv.salary")),
+                col("employee_csv.state"),
+            ]
+        );
+        let rebuilt = plan.with_new_exprs(
+            plan.expressions(),
+            plan.inputs().into_iter().cloned().collect(),
+        )?;
+        assert_eq!(rebuilt, plan);
+        assert_eq!(rebuilt.clone().recompute_schema()?.schema(), &schema);
+
+        // An aggregation that groups by nothing has no key to determine a
+        // column.
+        let LogicalPlan::Aggregate(aggregate) = rebuilt else {
+            panic!("an aggregate rebuilds as one");
+        };
+        assert!(
+            Aggregate::try_new_with_dependents(
+                aggregate.input,
+                vec![],
+                aggregate.aggr_expr,
+                aggregate.dependents,
+            )
+            .is_err()
+        );
         Ok(())
     }
 

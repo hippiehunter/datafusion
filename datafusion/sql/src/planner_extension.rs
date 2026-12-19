@@ -38,13 +38,13 @@ use datafusion_expr::expr::{
 };
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::expr_schema::is_type_only_cast_target;
-use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
 use datafusion_expr::logical_plan::xml_table::XmlTable;
+use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion_expr::{
     AggregateUDF, BoundSqlExpression, Cast, Expr, ExprSchemable, GetFieldAccess,
-    ScalarUDF, SortExpr, TableSource, TryCast, WindowFrame, WindowFunctionDefinition,
-    WindowUDF,
+    RoutineMark, ScalarUDF, SortExpr, TableSource, TryCast, WindowFrame,
+    WindowFunctionDefinition, WindowUDF,
 };
 
 use sqlparser::ast::{
@@ -61,15 +61,35 @@ use crate::planner::{PlannerContext, SqlToRel};
 /// a FROM item, read as a value, is that column.
 pub const FUNCTION_SCALAR_COLUMN_METADATA_KEY: &str = "pg_function_scalar_column";
 
-/// What a positional call of one argument under a type's name is, where no
-/// function answers to the name ([`ContextProvider::type_named_call_cast`]).
+/// What a routine call is, as [`ContextProvider::bind_routine_call`] bound it.
 #[derive(Debug, Clone)]
-pub enum TypeNamedCall {
-    /// The cast of the argument to the type, planned as
-    /// `CAST(argument AS type)` is.
-    Cast(sqlparser::ast::DataType),
-    /// The argument itself: a value already of the type the name names.
-    Value,
+pub enum BoundCall {
+    /// A call of a scalar function. The arguments have the types of the
+    /// parameters they bind, in the parameters' order.
+    Function {
+        function: Arc<ScalarUDF>,
+        args: Vec<Expr>,
+        /// For a call that names arguments, the parameter position and
+        /// written name of each argument, in written order.
+        written: Option<Vec<(usize, Option<String>)>>,
+    },
+    /// A call of a set-returning function, which
+    /// [`ContextProvider::plan_set_returning_function`] expands, with the
+    /// catalog routine it calls.
+    SetReturning(RoutineMark),
+    /// A call of an aggregate.
+    Aggregate(Arc<AggregateUDF>),
+    /// A call of a window function.
+    Window(Arc<WindowUDF>),
+    /// `type_name(value)` read as the cast of the value to the type, planned
+    /// as `CAST(value AS type)` is.
+    Cast {
+        value: Expr,
+        target: sqlparser::ast::DataType,
+    },
+    /// `type_name(value)` whose value already has the type, or is a constant
+    /// the type's input function read.
+    Value(Expr),
 }
 
 /// Row expansion supplied by an embedding. List columns zip by position;
@@ -471,7 +491,11 @@ pub trait ContextProvider {
     /// decides what a path may say and how the context item, variables and
     /// path results are typed, and whether its dialect takes a DEFAULT
     /// namespace, `RETURNING SEQUENCE BY REF` and a clause without columns.
-    fn plan_xml_table(&self, _table: XmlTable, _schema: &DFSchema) -> Result<LogicalPlan> {
+    fn plan_xml_table(
+        &self,
+        _table: XmlTable,
+        _schema: &DFSchema,
+    ) -> Result<LogicalPlan> {
         not_impl_err!("XMLTABLE needs an embedding that evaluates XML paths")
     }
 
@@ -773,29 +797,22 @@ pub trait ContextProvider {
         not_impl_err!("Registered file types are not supported")
     }
 
-    /// Getter for a table function
-    fn get_table_function_source(
-        &self,
-        _name: &str,
-        _args: Vec<Expr>,
-    ) -> Result<Arc<dyn TableSource>> {
-        not_impl_err!("Table Functions are not supported")
-    }
-
     /// Getter for a table function whose anonymous record shape is supplied
     /// by the call site's `AS (name type, ...)` column definition list.
+    /// `variadic` says the call writes its last argument `VARIADIC`.
     /// In a stored definition, record the selected SQL name, overload and
     /// coerced arguments in `definition`. The name of the FROM item itself
     /// remains the written function name.
     fn get_table_function_source_with_columns(
         &self,
-        name: &str,
-        args: Vec<Expr>,
+        _name: &str,
+        _args: Vec<Expr>,
+        _variadic: bool,
         _argument_schema: &DFSchema,
         _column_definitions: &[FieldRef],
         _definition: Option<&mut FunctionRelationCall>,
     ) -> Result<Arc<dyn TableSource>> {
-        self.get_table_function_source(name, args)
+        not_impl_err!("Table Functions are not supported")
     }
 
     /// Whether `name` is a set-returning function: a call that produces rows
@@ -819,7 +836,8 @@ pub trait ContextProvider {
     }
 
     /// The row expansion of a set-returning function call, when the function
-    /// expands as lists. The arguments were planned against `schema`.
+    /// expands as lists. The arguments were planned against `schema`, and
+    /// `variadic` says the last one is written `VARIADIC`.
     /// `column_definitions` is the call's `AS (name type, ...)` list — `Some`
     /// (possibly empty) for a FROM item, `None` for a call in expression
     /// position, where no such list can be written. `Ok(None)` leaves the
@@ -830,6 +848,7 @@ pub trait ContextProvider {
         &self,
         _name: &str,
         _args: &[Expr],
+        _variadic: bool,
         _schema: &DFSchema,
         _column_definitions: Option<&[FieldRef]>,
         _definition: Option<&mut FunctionRelationCall>,
@@ -950,6 +969,15 @@ pub trait ContextProvider {
         Ok(None)
     }
 
+    /// The planner starts to bind text of a stored rewrite rule, its
+    /// qualification or an action, within the statement that fires the rule.
+    /// The provider reads names and constants as a stored definition's until
+    /// the matching [`Self::leave_rule_text`]. The two nest.
+    fn enter_rule_text(&self) {}
+
+    /// The end of the rule text [`Self::enter_rule_text`] started.
+    fn leave_rule_text(&self) {}
+
     /// `action`, the plan of an action of a rule on `relation`, reading and
     /// writing with the privileges of the rule's owner.
     fn plan_rule_action_reads(
@@ -958,6 +986,16 @@ pub trait ContextProvider {
         action: LogicalPlan,
     ) -> Result<LogicalPlan> {
         Ok(action)
+    }
+
+    /// The key inference compares `expr`, planned over `schema`, the row of
+    /// the target of an `INSERT ... ON CONFLICT`, by: a clause's element or
+    /// predicate and a unique index's key or predicate infer that index when
+    /// their keys are equal, so two expressions that compute the same thing,
+    /// however each was written and bound, must have one key. The default is
+    /// the planned expression's whole structure.
+    fn conflict_inference_key(&self, expr: &Expr, _schema: &DFSchema) -> Result<String> {
+        Ok(format!("{expr:?}"))
     }
 
     /// Provider-owned assignment coercion for semantic SQL types whose Arrow
@@ -1226,7 +1264,11 @@ pub trait ContextProvider {
 
     /// Gantry: the refusal of an INSERT whose source rows are `source_width`
     /// values wide for its `target_width` target columns.
-    fn insert_width_error(&self, source_width: usize, target_width: usize) -> DataFusionError {
+    fn insert_width_error(
+        &self,
+        source_width: usize,
+        target_width: usize,
+    ) -> DataFusionError {
         sqlstate_datafusion_err(
             "42601",
             if source_width > target_width {
@@ -1406,37 +1448,27 @@ pub trait ContextProvider {
         Ok(None)
     }
 
-    /// The type a positional call of `function` with the one `argument`
-    /// casts that argument to, when the call is a cast written in function
-    /// syntax rather than a call of the function: PostgreSQL reads
-    /// `typename(value)` as the cast to the type once no declaration of the
-    /// function takes the argument's type exactly. The cast plans as
-    /// `CAST(argument AS type)` does; `argument` is the value itself, without
-    /// a `VARIADIC` label written on it. `None` plans the call of the
-    /// function.
-    fn function_syntax_cast(
-        &self,
-        _function: &ScalarUDF,
-        _argument: &Expr,
-        _schema: &DFSchema,
-    ) -> Result<Option<sqlparser::ast::DataType>> {
-        Ok(None)
-    }
-
-    /// What a positional call of one `argument`, written `name_parts` (each
-    /// part as the identifier folding read it), is when no function answers
-    /// to the name: PostgreSQL's `func_get_detail` reads `typename(value)`
-    /// as the cast to the type the name names when the argument is an
-    /// untyped constant or its explicit cast to the type relabels it or
-    /// passes it through text, and `coerce_type` leaves a value already of
-    /// that type as it is. `None` leaves the call to
-    /// [`Self::undefined_function_error`].
-    fn type_named_call_cast(
+    /// Bind a call to the routine it runs, over every kind of routine the
+    /// database's catalog holds under the name: the schemas the name is
+    /// looked up in, the arguments' types and the names they are written
+    /// with choose one, as PostgreSQL's `ParseFuncOrColumn` does.
+    /// `name_parts` are the parts of the name as the identifier folding read
+    /// them, `call` holds the arguments, planned against `schema`, and
+    /// `argument_names` the name each is written with.
+    ///
+    /// A bound call takes what it needs out of `call.args`; one that
+    /// [`BoundCall`] gives no arguments leaves them there. The error is the
+    /// refusal of a call no routine takes, or of a clause the routine's kind
+    /// does not take. `None` is a name the catalog holds no routine of, or a
+    /// call with an argument `schema` cannot type: the lookups by name below
+    /// plan it.
+    fn bind_routine_call(
         &self,
         _name_parts: &[String],
-        _argument: &Expr,
+        _call: &mut RawCallForm,
+        _argument_names: &[Option<String>],
         _schema: &DFSchema,
-    ) -> Result<Option<TypeNamedCall>> {
+    ) -> Result<Option<BoundCall>> {
         Ok(None)
     }
 
@@ -1460,7 +1492,10 @@ pub trait ContextProvider {
     /// The implementation of a SQL/JSON grammar form planned as a scalar
     /// call ([`SqlJsonFunction`]). It is no function an ordinary call
     /// resolves: `None` means the embedding does not implement the form.
-    fn get_sql_json_function(&self, _function: SqlJsonFunction) -> Option<Arc<ScalarUDF>> {
+    fn get_sql_json_function(
+        &self,
+        _function: SqlJsonFunction,
+    ) -> Option<Arc<ScalarUDF>> {
         None
     }
 
@@ -1990,8 +2025,8 @@ pub trait ExprPlanner: Debug + Send + Sync {
         Ok(PlannerResult::Original(expr))
     }
 
-    /// Check a call's written form against the routine its name and
-    /// arguments resolve to, before the call is planned: a call that writes
+    /// Check the written form of a call [`ContextProvider::bind_routine_call`]
+    /// left to the lookups by name, before it is planned: a call that writes
     /// `WITHIN GROUP`, a scalar function call that writes `OVER`, `FILTER`,
     /// `DISTINCT` or an argument `ORDER BY`, and a window function call
     /// without `OVER`. Returns the error the call is refused with; `Ok`
@@ -2008,7 +2043,8 @@ pub enum RoutineCallKind {
     Window,
 }
 
-/// A routine call as written, for [`ExprPlanner::check_call_form`].
+/// A routine call as written, for [`ContextProvider::bind_routine_call`] and
+/// [`ExprPlanner::check_call_form`].
 #[derive(Debug, Clone)]
 pub struct RawCallForm {
     /// The routine name as the call wrote it, folded and joined as
@@ -2020,12 +2056,15 @@ pub struct RawCallForm {
     /// arguments, then the `WITHIN GROUP` sort keys. A bare `*` argument
     /// (`count(*)`) is no argument.
     pub args: Vec<Expr>,
-    /// Where each of `args` is written.
+    /// Where each of `args` is written; empty for a call the grammar makes
+    /// of other syntax.
     pub arg_spans: Vec<Option<Span>>,
     /// How many of `args`, at their end, are `WITHIN GROUP` sort keys.
     pub within_group: usize,
     /// Whether the call wrote a bare `*` argument.
     pub star: bool,
+    /// Whether the last argument is written `VARIADIC`.
+    pub variadic: bool,
     pub distinct: bool,
     /// Whether the argument list has an `ORDER BY` clause.
     pub order_by: bool,
@@ -2802,7 +2841,8 @@ pub trait RelationPlannerContext {
 pub trait TypePlanner: Debug + Send + Sync {
     /// Plan SQL [`sqlparser::ast::DataType`] to DataFusion [`DataType`]
     ///
-    /// Returns None if not possible
+    /// `None` is a type the planner does not know, which the SQL planner
+    /// refuses.
     fn plan_type(
         &self,
         _sql_type: &sqlparser::ast::DataType,
@@ -2841,6 +2881,16 @@ pub trait TypePlanner: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Whether `target`, a type as a written cast to it declares it, is a
+    /// domain whose base type declares a type modifier (a domain over
+    /// `varbit(3)`, say). A value such a type takes other than by a written
+    /// cast is held to that modifier as an assignment holds it, where a
+    /// written cast to the domain cuts a longer string short. `false` for
+    /// any other type.
+    fn domain_base_declares_modifier(&self, _target: &Field) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The field a written cast of `source` (typed over `schema`) to the
     /// declared field `target` yields. A type whose values carry more than
     /// the declaration states (the collation a character value carries
@@ -2871,7 +2921,8 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        let mut operand = self.sql_expr_to_logical_expr(operand, schema, planner_context)?;
+        let mut operand =
+            self.sql_expr_to_logical_expr(operand, schema, planner_context)?;
         if !self.context_provider.plans_definitions_as_written() {
             for planner in self.context_provider.get_expr_planners() {
                 match planner.plan_null_test(operand, negated, schema)? {

@@ -537,3 +537,46 @@ fn a_missing_from_entry_is_reported_where_its_reference_starts() {
         );
     }
 }
+
+/// PostgreSQL checks a call's argument notation before it looks the routine
+/// up: the refusal names no routine, and is reported at the argument at
+/// fault, a repeated name at the name. The places are PostgreSQL 18's.
+#[test]
+fn malformed_argument_notation_is_reported_at_the_argument_at_fault() {
+    let positional = "positional argument cannot follow named argument";
+    let repeated = "argument name \"a\" used more than once";
+    for (sql, message, column) in [
+        ("SELECT nosuch(a => 1, 2)", positional, 23),
+        ("SELECT nosuch(a => 1, (2))", positional, 24),
+        ("SELECT nosuch(a => 1, 2, a => 3)", positional, 23),
+        ("SELECT nosuch(a => 1, a => 2)", repeated, 23),
+        ("SELECT nosuch(a => 1, b => 2, A => 3)", repeated, 31),
+        ("SELECT nosuch(a => 1, a => 3, 2)", repeated, 23),
+        ("SELECT * FROM nosuch(a => 1, 2)", positional, 30),
+        ("SELECT * FROM nosuch(a => 1, A => 2)", repeated, 30),
+    ] {
+        let error = refusal(sql);
+        let DataFusionError::External(external) = error.find_root() else {
+            panic!("{sql}: not a SQLSTATE refusal: {error}");
+        };
+        let refused = external
+            .downcast_ref::<DataFusionSqlStateError>()
+            .expect("a SQLSTATE refusal");
+        assert_eq!(refused.sqlstate, "42601", "{sql}");
+        assert_eq!(refused.message, message, "{sql}");
+        assert_eq!(refusal_start(sql), Some(Location::new(1, column)), "{sql}");
+    }
+    // PostgreSQL analyzes every argument before it judges the notation.
+    for (sql, column) in [
+        ("SELECT nosuch(a => nocol, 2)", 20),
+        ("SELECT nosuch(a => 1, nocol)", 23),
+        ("SELECT * FROM nosuch(a => nocol, 2)", 27),
+    ] {
+        assert!(refusal(sql).to_string().contains("nocol"), "{sql}");
+        assert_eq!(
+            reference_refusal_start(sql),
+            Some(Location::new(1, column)),
+            "{sql}"
+        );
+    }
+}

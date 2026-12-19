@@ -326,6 +326,7 @@ impl ContextProvider for MockContextProvider {
         &self,
         name: &str,
         args: &[Expr],
+        _variadic: bool,
         _schema: &datafusion_common::DFSchema,
         _definitions: Option<&[FieldRef]>,
         _definition: Option<&mut datafusion_sql::definition_plan::FunctionRelationCall>,

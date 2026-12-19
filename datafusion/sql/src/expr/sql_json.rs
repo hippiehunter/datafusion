@@ -45,12 +45,12 @@ use datafusion_expr::{
     AggregateUDF, Expr, ExprSchemable, ScalarUDF, WindowFunctionDefinition, lit,
 };
 use sqlparser::ast::{
-    AttachedToken, CastKind, DataType as SQLDataType, DuplicateTreatment, Expr as SQLExpr,
-    ExprWithAlias, Function as SQLFunction, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArgumentList, FunctionArguments, JsonEncoding,
-    JsonFormatClause, JsonNullClause, JsonOnBehavior, JsonPredicateUniqueKeyConstraint,
-    Ident, JsonQueryWrapper, JsonQuotesBehavior, JsonQuotesClause, ObjectName,
-    ObjectNamePart, OrderByExpr, Spanned,
+    AttachedToken, CastKind, DataType as SQLDataType, DuplicateTreatment,
+    Expr as SQLExpr, ExprWithAlias, Function as SQLFunction, FunctionArg,
+    FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList, FunctionArguments,
+    Ident, JsonEncoding, JsonFormatClause, JsonNullClause, JsonOnBehavior,
+    JsonPredicateUniqueKeyConstraint, JsonQueryWrapper, JsonQuotesBehavior,
+    JsonQuotesClause, ObjectName, ObjectNamePart, OrderByExpr, Spanned,
 };
 
 use crate::planner::{
@@ -426,7 +426,8 @@ impl SqlToRel<'_> {
                 None,
                 schema,
             )?;
-            return self.sql_json_form_call(SqlJsonFunction::ToBytea, vec![text, lit("UTF8")]);
+            return self
+                .sql_json_form_call(SqlJsonFunction::ToBytea, vec![text, lit("UTF8")]);
         }
         self.finish_cast_expr(expr, &target, CastKind::Cast, None, schema)
     }
@@ -457,7 +458,10 @@ impl SqlToRel<'_> {
         if let JsonEncoding::Custom(_) = encoding {
             return Err(sqlstate_datafusion_err(
                 "22023",
-                format!("unrecognized JSON encoding: {}", json_encoding_name(encoding)),
+                format!(
+                    "unrecognized JSON encoding: {}",
+                    json_encoding_name(encoding)
+                ),
             ));
         }
         if !self.is_bytea_type(returning)? {
@@ -563,7 +567,11 @@ impl SqlToRel<'_> {
     }
 
     /// The call of a SQL/JSON grammar form's implementation.
-    fn sql_json_form_call(&self, function: SqlJsonFunction, args: Vec<Expr>) -> Result<Expr> {
+    fn sql_json_form_call(
+        &self,
+        function: SqlJsonFunction,
+        args: Vec<Expr>,
+    ) -> Result<Expr> {
         Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
             self.sql_json_form(function)?,
             args,
@@ -572,7 +580,10 @@ impl SqlToRel<'_> {
 
     /// The implementation of a SQL/JSON aggregate form, which no ordinary
     /// call reaches.
-    fn sql_json_aggregate(&self, aggregate: SqlJsonAggregate) -> Result<Arc<AggregateUDF>> {
+    fn sql_json_aggregate(
+        &self,
+        aggregate: SqlJsonAggregate,
+    ) -> Result<Arc<AggregateUDF>> {
         match self.context_provider.get_sql_json_aggregate(aggregate) {
             Some(func) => Ok(func),
             None => not_impl_err!("SQL/JSON {aggregate:?} is not implemented"),
@@ -617,7 +628,10 @@ impl SqlToRel<'_> {
     /// value is an error, where an explicit cast would cut it short. So the
     /// cast written here reaches the type without its length, and the
     /// function, which is given the type as declared, refuses the text the
-    /// length does not admit.
+    /// length does not admit. A domain whose base type declares a modifier
+    /// has no spelling without it, so its `DEFAULT` is cast to text, as
+    /// PostgreSQL coerces it, and the function reads that text by the
+    /// domain's input.
     ///
     /// A NULL has nothing to cast. A `jsonb` expression is handed over as it
     /// is: the function reads its document by the `RETURNING` type's input,
@@ -642,6 +656,21 @@ impl SqlToRel<'_> {
                 .unwrap_or_else(|| returning.clone()),
             None => returning.clone(),
         };
+        let held_beneath_domain = match self.context_provider.get_type_planner() {
+            Some(type_planner) => type_planner.domain_base_declares_modifier(
+                self.written_cast_target(&spelled)?.as_ref(),
+            )?,
+            None => false,
+        };
+        if held_beneath_domain {
+            return self.finish_cast_expr(
+                default,
+                &SQLDataType::Text,
+                CastKind::Cast,
+                None,
+                schema,
+            );
+        }
         let coerced = self.finish_cast_expr(
             default,
             &without_declared_length(&spelled),
@@ -726,9 +755,15 @@ impl SqlToRel<'_> {
                         ));
                     }
                 }
-                self.sql_json_form_call(SqlJsonFunction::FromBytea, vec![value, lit("UTF8")])?
+                self.sql_json_form_call(
+                    SqlJsonFunction::FromBytea,
+                    vec![value, lit("UTF8")],
+                )?
             }
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Null => {
                 if formatted.format.encoding.is_some() {
                     return Err(sqlstate_datafusion_err(
                         "42804",
@@ -921,7 +956,10 @@ impl SqlToRel<'_> {
                     .returning
                     .as_ref()
                     .map_or_else(null_text, |data_type| lit(data_type.to_string()));
-                self.sql_json_form_call(SqlJsonFunction::Serialize, vec![value, returning])
+                self.sql_json_form_call(
+                    SqlJsonFunction::Serialize,
+                    vec![value, returning],
+                )
                 .map(|expr| (expr, false))
             }
             "json_object" => {

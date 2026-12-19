@@ -44,7 +44,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dml_carry::{ReturningList, ReturningScope, ReturningStatement, returning_output};
-use crate::planner::{PlannerContext, SqlToRel};
+use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use arrow::datatypes::{FieldRef, Schema};
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -334,6 +334,23 @@ pub(crate) enum DmlRuleMode<'a> {
     /// conditional `INSTEAD` rules is true for, each written over the
     /// statement's `NEW` and `OLD`.
     Unclaimed(&'a [SQLExpr]),
+}
+
+/// The binding of a stored rule's text, which the provider reads as it reads
+/// its other stored definitions for as long as this lives.
+struct RuleText<'p>(&'p dyn ContextProvider);
+
+impl<'p> RuleText<'p> {
+    fn entered(provider: &'p dyn ContextProvider) -> Self {
+        provider.enter_rule_text();
+        Self(provider)
+    }
+}
+
+impl Drop for RuleText<'_> {
+    fn drop(&mut self) {
+        self.0.leave_rule_text();
+    }
 }
 
 /// What a rule's `NEW.<column>` and `OLD.<column>` stand for in the plan of
@@ -699,6 +716,9 @@ impl SqlToRel<'_> {
         plans_returning: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        // A statement that reads a rule's `NEW` and `OLD` is the rule's
+        // action, as the catalog holds it.
+        let _rule_text = rule.scope.map(|_| RuleText::entered(self.context_provider));
         match statement {
             Statement::Insert(insert) => self.insert_statement_to_plan_ref(
                 insert,
@@ -813,6 +833,7 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         let rows = values.rows_over(input.clone())?;
+        let _rule_text = RuleText::entered(self.context_provider);
         let mut predicate: Option<Expr> = None;
         for condition in conditions {
             let bound = self.sql_to_expr_ref(condition, rows.schema(), planner_context)?;

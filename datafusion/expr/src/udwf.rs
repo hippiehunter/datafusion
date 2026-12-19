@@ -29,6 +29,7 @@ use std::{
 use arrow::datatypes::{DataType, FieldRef};
 
 use crate::expr::WindowFunction;
+use crate::udf::RoutineMark;
 use crate::udf_eq::UdfEq;
 use crate::{
     Expr, PartitionEvaluator, Signature, function::WindowFunctionSimplification,
@@ -68,9 +69,29 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 /// [`create_udwf`]: crate::expr_fn::create_udwf
 /// [`simple_udwf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udwf.rs
 /// [`advanced_udwf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udwf.rs
-#[derive(Debug, Clone, PartialOrd)]
+#[derive(Clone)]
 pub struct WindowUDF {
     inner: Arc<dyn WindowUDFImpl>,
+    /// The catalog routine a binder resolved calls of this function to;
+    /// `None` for a call no catalog row was found for.
+    routine: Option<RoutineMark>,
+}
+
+impl Debug for WindowUDF {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let mut debug = f.debug_struct("WindowUDF");
+        debug.field("inner", &self.inner);
+        if let Some(routine) = &self.routine {
+            debug.field("routine", routine);
+        }
+        debug.finish()
+    }
+}
+
+impl PartialOrd for WindowUDF {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.inner.partial_cmp(&other.inner)
+    }
 }
 
 /// Defines how the WindowUDF is shown to users
@@ -107,7 +128,37 @@ impl WindowUDF {
 
     /// Create a new `WindowUDF` from a `[WindowUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn WindowUDFImpl>) -> WindowUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            routine: None,
+        }
+    }
+
+    /// This function as the implementation of the catalog routine `routine`,
+    /// which a binder resolved a call to. The mark says how the call reads
+    /// back, not what it computes: the function compares and hashes the same
+    /// with or without it.
+    pub fn as_routine(&self, routine: RoutineMark) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            routine: Some(routine),
+        }
+    }
+
+    /// The catalog routine a binder resolved calls of this function to.
+    pub fn routine(&self) -> Option<RoutineMark> {
+        self.routine
+    }
+
+    /// Replacing a call's implementation does not change how the binder wrote it.
+    pub fn with_binding_marks_of(mut self: Arc<Self>, source: &Self) -> Arc<Self> {
+        if source
+            .routine
+            .is_some_and(|routine| self.routine != Some(routine))
+        {
+            Arc::make_mut(&mut self).routine = source.routine;
+        }
+        self
     }
 
     /// Return the underlying [`WindowUDFImpl`] trait object for this function
@@ -120,7 +171,10 @@ impl WindowUDF {
     ///
     /// If you implement [`WindowUDFImpl`] directly you should return aliases directly.
     pub fn with_aliases(self, aliases: impl IntoIterator<Item = &'static str>) -> Self {
-        Self::new_from_impl(AliasedWindowUDFImpl::new(Arc::clone(&self.inner), aliases))
+        Self {
+            inner: Arc::new(AliasedWindowUDFImpl::new(self.inner, aliases)),
+            ..self
+        }
     }
 
     /// creates a [`Expr`] that calls the window function with default

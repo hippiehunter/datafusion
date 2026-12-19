@@ -222,12 +222,15 @@ impl SqlToRel<'_> {
             return Ok(None);
         }
         let schema = DFSchema::empty();
+        let mut variadic = false;
         let args = match &function.args {
             FunctionArguments::List(list) => {
+                variadic = crate::utils::writes_variadic(&list.args)?;
                 let mut args = Vec::with_capacity(list.args.len());
                 for arg in &list.args {
                     match arg {
                         FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+                        | FunctionArg::Variadic(FunctionArgExpr::Expr(expr))
                         | FunctionArg::Named {
                             arg: FunctionArgExpr::Expr(expr),
                             ..
@@ -249,7 +252,8 @@ impl SqlToRel<'_> {
         if is_set_returning
             && let Some(expansion) = self
                 .context_provider
-                .plan_set_returning_function(&name, &args, &schema, None, None)?
+                .plan_set_returning_function(&name, &args, variadic, &schema, None, None,
+            )?
         {
             let columns = match expansion {
                 crate::planner::SetReturningColumns::Lists(columns) => columns,
@@ -303,7 +307,12 @@ impl SqlToRel<'_> {
                 .build()?;
             return Ok(Some(plan));
         }
-        match self.context_provider.get_table_function_source(&name, args) {
+        match self.context_provider.get_table_function_source_with_columns(&name, args,
+                variadic,
+                &schema,
+                &[],
+                None,
+            ) {
             Ok(provider) => Ok(Some(
                 LogicalPlanBuilder::scan(&name, provider, None)?.build()?,
             )),

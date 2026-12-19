@@ -740,6 +740,7 @@ impl Unparser<'_> {
                         .aggr_expr
                         .iter()
                         .chain(agg.group_expr.iter())
+                        .chain(agg.dependents.iter())
                         .map(|expr| self.select_item_to_sql(expr))
                         .collect::<Result<Vec<_>>>()?;
                     select.projection(exprs);

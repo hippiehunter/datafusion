@@ -18,7 +18,9 @@
 //! Argument resolution logic for named function parameters
 
 use crate::Expr;
-use datafusion_common::{Result, ScalarValue, plan_err};
+use datafusion_common::{
+    Diagnostic, Result, ScalarValue, Span, plan_err, sqlstate_datafusion_err,
+};
 use std::collections::HashMap;
 
 /// Resolves function arguments, handling named and positional notation.
@@ -66,28 +68,49 @@ pub fn resolve_function_arguments(
         return Ok(args);
     }
 
-    validate_argument_order(&arg_names)?;
+    check_argument_notation(&arg_names, &[])?;
 
     reorder_named_arguments(param_names, param_defaults, args, arg_names)
 }
 
-/// Validates that positional arguments come before named arguments
-fn validate_argument_order(arg_names: &[Option<String>]) -> Result<()> {
-    let mut seen_named = false;
-    for (i, arg_name) in arg_names.iter().enumerate() {
-        match arg_name {
-            Some(_) => seen_named = true,
-            None if seen_named => {
-                return plan_err!(
-                    "Positional argument at position {} follows named argument. \
-                     All positional arguments must come before named arguments.",
-                    i
-                );
-            }
-            None => {}
-        }
-    }
-    Ok(())
+/// The first argument that breaks the notation of a call, positional
+/// arguments and then named ones with no name written twice, and PostgreSQL's
+/// message for it. `arg_names` holds the name each argument is written with.
+pub fn argument_notation_fault(arg_names: &[Option<String>]) -> Option<(usize, String)> {
+    let first_named = arg_names.iter().position(Option::is_some)?;
+    (first_named + 1..arg_names.len()).find_map(|position| match &arg_names[position] {
+        None => Some((
+            position,
+            "positional argument cannot follow named argument".to_string(),
+        )),
+        Some(name) => arg_names[first_named..position]
+            .iter()
+            .flatten()
+            .any(|earlier| earlier == name)
+            .then(|| {
+                (
+                    position,
+                    format!("argument name \"{name}\" used more than once"),
+                )
+            }),
+    })
+}
+
+/// Refuse a call whose arguments break the notation of a call
+/// ([`argument_notation_fault`]). PostgreSQL's `ParseFuncOrColumn` makes the
+/// check for every kind of routine before it looks one up, and reports the
+/// argument at fault: `arg_spans` says where each argument is written, as far
+/// as the caller knows.
+pub fn check_argument_notation(
+    arg_names: &[Option<String>],
+    arg_spans: &[Option<Span>],
+) -> Result<()> {
+    let Some((position, message)) = argument_notation_fault(arg_names) else {
+        return Ok(());
+    };
+    let span = arg_spans.get(position).copied().flatten();
+    Err(sqlstate_datafusion_err("42601", message.as_str())
+        .with_diagnostic(Diagnostic::new_error(message, span)))
 }
 
 /// Reorders arguments based on named parameters to match signature order
@@ -134,17 +157,13 @@ fn reorder_named_arguments(
                 })?;
 
             if result[param_index].is_some() {
-                // A name repeated in the call is a malformed argument list; a
-                // name that lands on a slot a positional argument already
-                // filled means no declaration accepts this argument list.
-                if param_index < positional_count {
-                    return plan_err!(
-                        "Parameter '{}' is already supplied positionally at position {}",
-                        name,
-                        param_index + 1
-                    );
-                }
-                return plan_err!("Parameter '{}' specified multiple times", name);
+                // No name is written twice, so a positional argument filled
+                // the slot: no declaration accepts this argument list.
+                return plan_err!(
+                    "Parameter '{}' is already supplied positionally at position {}",
+                    name,
+                    param_index + 1
+                );
             }
 
             result[param_index] = Some(arg);
@@ -262,7 +281,7 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("Positional argument")
+                .contains("positional argument cannot follow named argument")
         );
     }
 
@@ -298,8 +317,35 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("specified multiple times")
+                .contains("argument name \"a\" used more than once")
         );
+    }
+
+    #[test]
+    fn a_fault_of_the_notation_is_the_first_argument_at_fault() {
+        let name = |name: &str| Some(name.to_string());
+        for (arg_names, fault) in [
+            (vec![], None),
+            (vec![None, None], None),
+            (vec![None, name("b"), name("a")], None),
+            (vec![name("a"), name("A")], None),
+            (vec![name("a"), None, name("a")], Some((1, "positional"))),
+            (vec![name("a"), name("a"), None], Some((1, "\"a\""))),
+            (
+                vec![None, name("b"), name("c"), name("b")],
+                Some((3, "\"b\"")),
+            ),
+        ] {
+            let found = argument_notation_fault(&arg_names);
+            assert_eq!(
+                found.as_ref().map(|(position, _)| *position),
+                fault.map(|(position, _)| position),
+                "{arg_names:?}"
+            );
+            if let (Some((_, message)), Some((_, part))) = (found, fault) {
+                assert!(message.contains(part), "{message}");
+            }
+        }
     }
 
     #[test]
