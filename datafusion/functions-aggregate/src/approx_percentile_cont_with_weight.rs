@@ -25,7 +25,8 @@ use arrow::compute::{and, filter, is_not_null};
 use arrow::datatypes::FieldRef;
 use arrow::{array::ArrayRef, datatypes::DataType};
 use datafusion_common::ScalarValue;
-use datafusion_common::{Result, not_impl_err, plan_err};
+use datafusion_common::refusal_err;
+use datafusion_common::{Result, not_impl_err};
 use datafusion_expr::Volatility::Immutable;
 use datafusion_expr::expr::{AggregateFunction, Sort};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -174,22 +175,22 @@ impl AggregateUDFImpl for ApproxPercentileContWithWeight {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!(
+            return refusal_err!("42883",
                 "approx_percentile_cont_with_weight requires numeric input types"
             );
         }
         if !arg_types[1].is_numeric() {
-            return plan_err!(
+            return refusal_err!("42883",
                 "approx_percentile_cont_with_weight requires numeric weight input types"
             );
         }
         if arg_types[2] != DataType::Float64 {
-            return plan_err!(
+            return refusal_err!("42883",
                 "approx_percentile_cont_with_weight requires float64 percentile input types"
             );
         }
         if arg_types.len() == 4 && !arg_types[3].is_integer() {
-            return plan_err!(
+            return refusal_err!("42883",
                 "approx_percentile_cont_with_weight requires integer centroids input types"
             );
         }
@@ -204,7 +205,7 @@ impl AggregateUDFImpl for ApproxPercentileContWithWeight {
         }
 
         if acc_args.exprs.len() != 3 && acc_args.exprs.len() != 4 {
-            return plan_err!(
+            return refusal_err!("42883",
                 "approx_percentile_cont_with_weight requires three or four arguments: value, weight, percentile[, centroids]"
             );
         }

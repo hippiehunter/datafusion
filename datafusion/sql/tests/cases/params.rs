@@ -106,7 +106,7 @@ fn test_prepare_statement_to_plan_panic_param_format() {
             .unwrap_err()
             .strip_backtrace(),
         @r###"
-        Error during planning: Unknown placeholder: $foo
+        External error: there is no parameter $foo
         "###
     );
 }
@@ -132,7 +132,7 @@ fn test_prepare_statement_to_plan_panic_param_zero() {
     assert_snapshot!(
         logical_plan(sql).unwrap_err().strip_backtrace(),
         @r###"
-        Error during planning: Invalid placeholder, zero is not a valid index: $0
+        External error: there is no parameter $0
         "###
     );
 }
@@ -280,7 +280,7 @@ fn test_prepare_statement_to_plan_one_param_no_value_panic() {
         .unwrap_err()
         .strip_backtrace(),
         @r###"
-        Error during planning: Expected 1 parameters, got 0
+        External error: Expected 1 parameters, got 0
         "###);
 }
 
@@ -297,7 +297,7 @@ fn test_prepare_statement_to_plan_one_param_one_value_different_type_panic() {
             .unwrap_err()
             .strip_backtrace(),
         @r###"
-        Error during planning: Expected parameter of type Int32, got Float64 at index 0
+        External error: Expected parameter of type Int32, got Float64 at index 0
         "###
     );
 }
@@ -315,7 +315,7 @@ fn test_prepare_statement_to_plan_no_param_on_value_panic() {
             .unwrap_err()
             .strip_backtrace(),
         @r###"
-        Error during planning: Expected 0 parameters, got 1
+        External error: Expected 0 parameters, got 1
         "###
     );
 }
@@ -1062,7 +1062,7 @@ fn test_prepare_statement_unknown_list_param() {
     let err = plan.replace_params_with_values(&param_values).unwrap_err();
     assert_contains!(
         err.to_string(),
-        "Error during planning: No value found for placeholder with id $2"
+        "External error: No value found for placeholder with id $2"
     );
 }
 
@@ -1076,7 +1076,7 @@ fn test_prepare_statement_unknown_hash_param() {
     let err = plan.replace_params_with_values(&param_values).unwrap_err();
     assert_contains!(
         err.to_string(),
-        "Error during planning: No value found for placeholder with name $bar"
+        "External error: No value found for placeholder with name $bar"
     );
 }
 

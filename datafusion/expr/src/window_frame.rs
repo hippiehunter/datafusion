@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion_common::tree_node::{Transformed, TreeNodeContainer, TreeNodeRecursion};
-use datafusion_common::{Result, ScalarValue, plan_err};
+use datafusion_common::refusal_err;
+use datafusion_common::{Result, ScalarValue};
 
 /// The frame specification determines which output rows are read by an aggregate
 /// window function. The ending frame boundary can be omitted if the `BETWEEN`
@@ -250,10 +251,10 @@ impl WindowFrame {
                 }
             }
             WindowFrameUnits::Range if order_by.len() != 1 => {
-                return plan_err!("RANGE requires exactly one ORDER BY column");
+                return refusal_err!("42P20", "RANGE requires exactly one ORDER BY column");
             }
             WindowFrameUnits::Groups if order_by.is_empty() => {
-                return plan_err!("GROUPS requires an ORDER BY clause");
+                return refusal_err!("42P20", "GROUPS mode requires an ORDER BY clause");
             }
             _ => {}
         }

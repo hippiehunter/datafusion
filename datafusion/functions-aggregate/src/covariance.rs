@@ -24,8 +24,9 @@ use arrow::{
     datatypes::{DataType, Field},
 };
 use datafusion_common::{
-    Result, ScalarValue, downcast_value, plan_err, unwrap_or_internal_err,
+    Result, ScalarValue, downcast_value, unwrap_or_internal_err,
 };
+use datafusion_common::refusal_err;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Documentation, Signature, Volatility,
     function::{AccumulatorArgs, StateFieldsArgs},
@@ -118,7 +119,7 @@ impl AggregateUDFImpl for CovarianceSample {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("Covariance requires numeric input types");
+            return refusal_err!("42883", "Covariance requires numeric input types");
         }
 
         Ok(DataType::Float64)
@@ -216,7 +217,7 @@ impl AggregateUDFImpl for CovariancePopulation {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("Covariance requires numeric input types");
+            return refusal_err!("42883", "Covariance requires numeric input types");
         }
 
         Ok(DataType::Float64)

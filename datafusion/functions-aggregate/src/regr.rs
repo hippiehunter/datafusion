@@ -26,8 +26,9 @@ use arrow::{
     datatypes::Field,
 };
 use datafusion_common::{
-    HashMap, Result, ScalarValue, downcast_value, plan_err, unwrap_or_internal_err,
+    HashMap, Result, ScalarValue, downcast_value, unwrap_or_internal_err,
 };
+use datafusion_common::refusal_err;
 use datafusion_doc::aggregate_doc_sections::DOC_SECTION_STATISTICAL;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::type_coercion::aggregates::NUMERICS;
@@ -474,7 +475,7 @@ impl AggregateUDFImpl for Regr {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("Covariance requires numeric input types");
+            return refusal_err!("42883", "Covariance requires numeric input types");
         }
 
         if matches!(self.regr_type, RegrType::Count) {

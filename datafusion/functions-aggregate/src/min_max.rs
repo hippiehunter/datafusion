@@ -29,7 +29,8 @@ use arrow::datatypes::{
     Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion_common::stats::Precision;
-use datafusion_common::{ColumnStatistics, Result, exec_err, internal_err};
+use datafusion_common::refusal_err;
+use datafusion_common::{ColumnStatistics, Result, internal_err};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_physical_expr::expressions;
 use std::cmp::Ordering;
@@ -113,7 +114,7 @@ fn min_max_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef>
 fn get_min_max_result_type(input_types: &[DataType]) -> Result<Vec<DataType>> {
     // make sure that the input types only has one element.
     if input_types.len() != 1 {
-        return exec_err!(
+        return refusal_err!("42883",
             "min/max was called with {} arguments. It requires only 1.",
             input_types.len()
         );

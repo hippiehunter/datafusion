@@ -31,6 +31,7 @@ use datafusion_common::types::{
     NativeType, logical_float64, logical_int8, logical_int16, logical_int32,
     logical_int64, logical_uint8, logical_uint16, logical_uint32, logical_uint64,
 };
+use datafusion_common::refusal_err;
 use datafusion_common::{HashMap, Result, ScalarValue, exec_err, not_impl_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
@@ -235,7 +236,7 @@ impl AggregateUDFImpl for Sum {
             }
             DataType::Duration(time_unit) => Ok(DataType::Duration(*time_unit)),
             other => {
-                exec_err!("[return_type] SUM not supported for {}", other)
+                refusal_err!("42883", "[return_type] SUM not supported for {}", other)
             }
         }
     }

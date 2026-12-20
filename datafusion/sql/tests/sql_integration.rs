@@ -1288,7 +1288,7 @@ fn cast_to_invalid_decimal_type_precision_0() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r"Error during planning: Decimal(precision = 0, scale = 0) should satisfy `0 < precision <= 76`, and `scale <= precision`."
+        @r"External error: Decimal(precision = 0, scale = 0) should satisfy `0 < precision <= 76`, and `scale <= precision`."
     );
 }
 
@@ -1314,7 +1314,7 @@ fn cast_to_invalid_decimal_type_precision_gt_76() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r"Error during planning: Decimal(precision = 79, scale = 0) should satisfy `0 < precision <= 76`, and `scale <= precision`."
+        @r"External error: Decimal(precision = 79, scale = 0) should satisfy `0 < precision <= 76`, and `scale <= precision`."
     );
 }
 
@@ -1326,7 +1326,7 @@ fn cast_to_invalid_decimal_type_precision_lt_scale() {
 
     assert_snapshot!(
         err.strip_backtrace(),
-        @r"Error during planning: Decimal(precision = 5, scale = 10) should satisfy `0 < precision <= 76`, and `scale <= precision`."
+        @r"External error: Decimal(precision = 5, scale = 10) should satisfy `0 < precision <= 76`, and `scale <= precision`."
     );
 }
 
@@ -4853,7 +4853,7 @@ fn create_external_table_with_compression_type() {
             assert_snapshot!(
                 err.strip_backtrace(),
                 @r#"
-                Error during planning: File compression type cannot be set for PARQUET, AVRO, or ARROW files.
+                External error: File compression type cannot be set for PARQUET, AVRO, or ARROW files.
                 "#
             );
 
@@ -8543,7 +8543,7 @@ fn test_select_distinct_order_by() {
     assert_snapshot!(
         err,
         @r###"
-        Error during planning: For SELECT DISTINCT, ORDER BY expressions person.id must appear in select list
+        External error: for SELECT DISTINCT, ORDER BY expressions must appear in select list
         "###
     );
 }
@@ -8561,7 +8561,7 @@ fn test_select_qualify_without_window_function() {
     let err = logical_plan(sql).unwrap_err();
     assert_eq!(
         err.strip_backtrace(),
-        "Error during planning: QUALIFY clause requires window functions in the SELECT list or QUALIFY clause"
+        "External error: QUALIFY clause requires window functions in the SELECT list or QUALIFY clause"
     );
 }
 
@@ -8920,13 +8920,11 @@ fn test_error_message_invalid_scalar_function_signature() {
 fn test_error_message_invalid_aggregate_function_signature() {
     error_message_test(
         "select sum()",
-        "Error during planning: Execution error: Function 'sum' user-defined coercion failed with \"Execution error: sum function requires 1 argument, got 0\"",
+        "External error: sum function requires 1 argument, got 0",
     );
-    // We keep two different prefixes because they clarify each other.
-    // It might be incorrect, and we should consider keeping only one.
     error_message_test(
         "select max(9, 3)",
-        "Error during planning: Execution error: Function 'max' user-defined coercion failed",
+        "External error: min/max was called with 2 arguments. It requires only 1.",
     );
 }
 
@@ -8937,7 +8935,7 @@ fn test_error_message_invalid_aggregate_function_signature() {
 fn test_error_message_invalid_window_aggregate_function_signature() {
     error_message_test(
         "select sum() over()",
-        "Error during planning: Execution error: Function 'sum' user-defined coercion failed with \"Execution error: sum function requires 1 argument, got 0\"",
+        "External error: sum function requires 1 argument, got 0",
     );
 }
 

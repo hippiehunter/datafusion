@@ -36,9 +36,10 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, Result, TableReference, internal_err, plan_err,
+    Column, DFSchema, DFSchemaRef, Result, TableReference, internal_err, 
     sqlstate_datafusion_err,
 };
+use datafusion_common::refusal_err;
 
 use crate::expr::ScalarFunction;
 use crate::{
@@ -259,7 +260,7 @@ impl ScalarUDFImpl for RowPatternUdf {
             RowPatternFunction::MatchNumber => Ok(DataType::Int64),
             function => match arg_types.first() {
                 Some(data_type) => Ok(data_type.clone()),
-                None => plan_err!("{}() needs an argument", function.name()),
+                None => refusal_err!("42883", "{}() needs an argument", function.name()),
             },
         }
     }
@@ -280,7 +281,7 @@ impl ScalarUDFImpl for RowPatternUdf {
                     Field::new(name, field.data_type().clone(), true)
                         .with_metadata(field.metadata().clone()),
                 )),
-                None => plan_err!("{}() needs an argument", function.name()),
+                None => refusal_err!("42883", "{}() needs an argument", function.name()),
             },
         }
     }

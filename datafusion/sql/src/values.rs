@@ -20,6 +20,7 @@ use std::sync::Arc;
 use crate::planner::{PlannerContext, SqlToRel, ValuesAssembly, ValuesDefault};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::tree_node::TreeNode;
+use datafusion_common::refusal_err;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, ScalarValue, UnnestOptions, not_impl_err,
     plan_err,
@@ -217,7 +218,8 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<Option<LogicalPlan>> {
         let name = function.name.to_string().to_ascii_lowercase();
-        let is_set_returning = self.context_provider.is_set_returning_function(&name);
+        let name_parts = self.normalized_function_name_parts(&function.name)?;
+        let is_set_returning = self.context_provider.is_set_returning_function(&name_parts);
         if !is_set_returning && self.context_provider.get_function_meta(&name).is_some() {
             return Ok(None);
         }
@@ -252,7 +254,7 @@ impl SqlToRel<'_> {
         if is_set_returning
             && let Some(expansion) = self
                 .context_provider
-                .plan_set_returning_function(&name, &args, variadic, &schema, None, None,
+                .plan_set_returning_function(&name_parts, &args, variadic, &schema, None, None,
             )?
         {
             let columns = match expansion {
@@ -307,7 +309,7 @@ impl SqlToRel<'_> {
                 .build()?;
             return Ok(Some(plan));
         }
-        match self.context_provider.get_table_function_source_with_columns(&name, args,
+        match self.context_provider.get_table_function_source_with_columns(&name_parts, args,
                 variadic,
                 &schema,
                 &[],
@@ -336,10 +338,9 @@ impl SqlToRel<'_> {
             .map(|((field, sources), default)| {
                 let slot = |index: usize| -> Result<Expr> {
                     slots.get(index).cloned().ok_or_else(|| {
-                        datafusion_common::plan_datafusion_err!(
-                            "Inconsistent data length across values list: got {} values in row but expected {}",
-                            slots.len(),
-                            index + 1
+                        datafusion_common::refusal_datafusion_err!(
+                            "42601",
+                            "VALUES lists must all be the same length"
                         )
                     })
                 };
@@ -422,11 +423,7 @@ impl SqlToRel<'_> {
                         .collect::<Result<Vec<_>>>()?;
             }
             if row.exprs.len() != columns.len() {
-                return plan_err!(
-                    "Inconsistent data length across values list: got {} values in row but expected {}",
-                    row.exprs.len(),
-                    columns.len()
-                );
+                return refusal_err!("42601", "VALUES lists must all be the same length");
             }
             let projected = row
                 .exprs
@@ -457,7 +454,7 @@ impl SqlToRel<'_> {
             });
         }
         union.ok_or_else(|| {
-            datafusion_common::plan_datafusion_err!("Values list cannot be empty")
+            datafusion_common::refusal_datafusion_err!("42601", "Values list cannot be empty")
         })
     }
 }

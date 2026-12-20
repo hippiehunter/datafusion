@@ -23,6 +23,7 @@ use arrow::{
     datatypes::{DataType, TimeUnit},
 };
 use datafusion_common::types::LogicalType;
+use datafusion_common::refusal_err;
 use datafusion_common::utils::{
     ListCoercion, base_type, coerced_fixed_size_list_to_list,
 };
@@ -31,7 +32,7 @@ use datafusion_common::error::{
     FunctionCallFailureKind, function_call_err,
 };
 use datafusion_common::{
-    DataFusionError, Result, exec_err, internal_err, plan_err, types::NativeType,
+    DataFusionError, Result, internal_err, types::NativeType,
     utils::list_ndims,
 };
 use datafusion_expr_common::signature::ArrayFunctionArgument;
@@ -389,7 +390,7 @@ fn get_valid_types_with_scalar_udf(
             Ok(coerced_types) => Ok(vec![coerced_types]),
             // The function's own diagnostic reaches the caller as it is.
             Err(e @ DataFusionError::External(_)) => Err(e),
-            Err(e) => exec_err!(
+            Err(e) => refusal_err!("42883",
                 "Function '{}' user-defined coercion failed with {:?}",
                 func.name(),
                 e.strip_backtrace()
@@ -424,7 +425,7 @@ fn get_valid_types_with_aggregate_udf(
             // The function's own diagnostic reaches the caller as it is.
             Err(e @ DataFusionError::External(_)) => return Err(e),
             Err(e) => {
-                return exec_err!(
+                return refusal_err!("42883",
                     "Function '{}' user-defined coercion failed with {:?}",
                     func.name(),
                     e.strip_backtrace()
@@ -455,7 +456,7 @@ fn get_valid_types_with_window_udf(
             // The function's own diagnostic reaches the caller as it is.
             Err(e @ DataFusionError::External(_)) => return Err(e),
             Err(e) => {
-                return exec_err!(
+                return refusal_err!("42883",
                     "Function '{}' user-defined coercion failed with {:?}",
                     func.name(),
                     e.strip_backtrace()
@@ -772,7 +773,7 @@ fn get_valid_types(
         }
         TypeSignature::Uniform(number, valid_types) => {
             if *number == 0 {
-                return plan_err!(
+                return refusal_err!("42883",
                     "The function '{function_name}' expected at least one argument"
                 );
             }
@@ -989,8 +990,17 @@ fn coerced_from<'a>(
         (Interval(_), Utf8 | LargeUtf8) => Some(type_into.clone()),
         // We can go into a Utf8View from a Utf8 or LargeUtf8
         (Utf8View, Utf8 | LargeUtf8 | Null) => Some(type_into.clone()),
-        // Any type can be coerced into strings
-        (Utf8 | LargeUtf8, _) => Some(type_into.clone()),
+        // Any type but a byte string can be coerced into strings. Bytes
+        // are no text: there is no implicit conversion between them, and the
+        // cast would read the bytes as UTF-8 or print them as hex.
+        (Utf8 | LargeUtf8, from)
+            if !matches!(
+                from,
+                Binary | LargeBinary | BinaryView | FixedSizeBinary(_)
+            ) =>
+        {
+            Some(type_into.clone())
+        }
         (Null, _) if can_cast_types(type_from, type_into) => Some(type_into.clone()),
 
         (List(_), FixedSizeList(_, _)) => Some(type_into.clone()),

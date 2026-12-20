@@ -16,9 +16,10 @@
 // under the License.
 
 use datafusion_common::{
-    DFSchemaRef, Result, assert_or_internal_err, plan_err,
+    DFSchemaRef, Result, assert_or_internal_err, 
     tree_node::{TreeNode, TreeNodeRecursion},
 };
+use datafusion_common::refusal_err;
 
 use crate::{
     Aggregate, Expr, Filter, Join, JoinType, LogicalPlan, Window,
@@ -156,11 +157,7 @@ pub fn check_subquery_expr(
     if let Expr::ScalarSubquery(subquery) = expr {
         // Scalar subquery should only return one column
         if subquery.subquery.schema().fields().len() > 1 {
-            return plan_err!(
-                "Scalar subquery should only return one column, but found {}: {}",
-                subquery.subquery.schema().fields().len(),
-                subquery.subquery.schema().field_names().join(", ")
-            );
+            return refusal_err!("42601", "subquery must return only one column");
         }
         // Correlated scalar subquery must be aggregated to return at most one row
         if !subquery.outer_ref_columns.is_empty() {
@@ -185,7 +182,7 @@ pub fn check_subquery_expr(
                     {
                         Ok(())
                     } else {
-                        plan_err!(
+                        refusal_err!("0A000",
                             "Correlated scalar subquery must be aggregated to return at most one row"
                         )
                     }
@@ -200,14 +197,14 @@ pub fn check_subquery_expr(
                 }) => {
                     if group_expr.contains(expr) && !aggr_expr.contains(expr) {
                         // TODO revisit this validation logic
-                        plan_err!(
+                        refusal_err!("0A000",
                             "Correlated scalar subquery in the GROUP BY clause must also be in the aggregate expressions"
                         )
                     } else {
                         Ok(())
                     }
                 }
-                _ => plan_err!(
+                _ => refusal_err!("0A000",
                     "Correlated scalar subquery can only be used in Projection, Filter, Aggregate plan nodes"
                 ),
             }?;
@@ -217,11 +214,7 @@ pub fn check_subquery_expr(
         if let Expr::InSubquery(subquery) = expr {
             // InSubquery should only return one column
             if subquery.subquery.subquery.schema().fields().len() > 1 {
-                return plan_err!(
-                    "InSubquery should only return one column, but found {}: {}",
-                    subquery.subquery.subquery.schema().fields().len(),
-                    subquery.subquery.subquery.schema().field_names().join(", ")
-                );
+                return refusal_err!("42601", "subquery has too many columns");
             }
         }
         match outer_plan {
@@ -231,7 +224,7 @@ pub fn check_subquery_expr(
             | LogicalPlan::Window(_)
             | LogicalPlan::Aggregate(_)
             | LogicalPlan::Join(_) => Ok(()),
-            _ => plan_err!(
+            _ => refusal_err!("0A000",
                 "In/Exist subquery can only be used in \
                 Projection, Filter, TableScan, Window functions, Aggregate and Join plan nodes, \
                 but was used in [{}]",
@@ -328,7 +321,7 @@ fn check_inner_plan(inner_plan: &LogicalPlan) -> Result<()> {
 
 fn check_no_outer_references(inner_plan: &LogicalPlan) -> Result<()> {
     if inner_plan.contains_outer_reference() {
-        plan_err!(
+        refusal_err!("0A000",
             "Accessing outer reference columns is not allowed in the plan: {}",
             inner_plan.display()
         )
@@ -342,7 +335,7 @@ fn check_aggregation_in_scalar_subquery(
     agg: &Aggregate,
 ) -> Result<()> {
     if agg.aggr_expr.is_empty() {
-        return plan_err!(
+        return refusal_err!("0A000",
             "Correlated scalar subquery must be aggregated to return at most one row"
         );
     }
@@ -360,7 +353,7 @@ fn check_aggregation_in_scalar_subquery(
 
         if !group_columns.all(|group| inner_subquery_cols.contains(&group)) {
             // Group BY columns must be a subset of columns in the correlated expressions
-            return plan_err!(
+            return refusal_err!("0A000",
                 "A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns"
             );
         }
@@ -402,7 +395,7 @@ fn check_mixed_out_refer_in_window(window: &Window) -> Result<()> {
         .iter()
         .any(|win_expr| win_expr.contains_outer() && win_expr.any_column_refs());
     if mixed {
-        plan_err!(
+        refusal_err!("0A000",
             "Window expressions should not contain a mixed of outer references and inner columns"
         )
     } else {

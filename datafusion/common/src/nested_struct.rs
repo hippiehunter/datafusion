@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::error::{_plan_err, Result};
+use crate::error::Result;
 use arrow::{
     array::{Array, ArrayRef, StructArray, new_null_array},
     compute::{CastOptions, cast_with_options},
@@ -86,7 +86,7 @@ fn cast_struct_column(
         Ok(Arc::new(struct_array))
     } else {
         // Return error if source is not a struct type
-        _plan_err!(
+        crate::refusal_err!("42846",
             "Cannot cast column of type {} to struct type. Source must be a struct to cast to struct.",
             source_col.data_type()
         )
@@ -215,7 +215,7 @@ pub fn validate_struct_compatibility(
             // source field to a non-nullable target field as this may discard
             // null values.
             if source_field.is_nullable() && !target_field.is_nullable() {
-                return _plan_err!(
+                return crate::refusal_err!("42846",
                     "Cannot cast nullable struct field '{}' to non-nullable field",
                     target_field.name()
                 );
@@ -232,7 +232,7 @@ pub fn validate_struct_compatibility(
                         source_field.data_type(),
                         target_field.data_type(),
                     ) {
-                        return _plan_err!(
+                        return crate::refusal_err!("42846",
                             "Cannot cast struct field '{}' from type {} to type {}",
                             target_field.name(),
                             source_field.data_type(),

@@ -55,8 +55,8 @@ impl ContextProvider for XmlProvider {
         self.inner.get_table_source(name)
     }
 
-    fn is_set_returning_function(&self, name: &str) -> bool {
-        name == "unnest"
+    fn is_set_returning_function(&self, name_parts: &[String]) -> bool {
+        matches!(name_parts, [name] if name == "unnest")
     }
 
     fn plan_xml_table(&self, table: XmlTable, _schema: &DFSchema) -> Result<LogicalPlan> {

@@ -21,6 +21,7 @@ use crate::Expr;
 use datafusion_common::{
     Diagnostic, Result, ScalarValue, Span, plan_err, sqlstate_datafusion_err,
 };
+use datafusion_common::refusal_err;
 use std::collections::HashMap;
 
 /// Resolves function arguments, handling named and positional notation.
@@ -135,7 +136,7 @@ fn reorder_named_arguments(
     let expected_arg_count = param_names.len();
 
     if positional_count > expected_arg_count {
-        return plan_err!(
+        return refusal_err!("42883",
             "Too many positional arguments: expected at most {}, got {}",
             expected_arg_count,
             positional_count
@@ -149,7 +150,7 @@ fn reorder_named_arguments(
             // Named argument - O(1) lookup in HashMap
             let param_index =
                 param_index_map.get(name.as_str()).copied().ok_or_else(|| {
-                    datafusion_common::plan_datafusion_err!(
+                    datafusion_common::refusal_datafusion_err!("42883",
                         "Unknown parameter name '{}'. Valid parameters are: [{}]",
                         name,
                         param_names.join(", ")
@@ -159,7 +160,7 @@ fn reorder_named_arguments(
             if result[param_index].is_some() {
                 // No name is written twice, so a positional argument filled
                 // the slot: no declaration accepts this argument list.
-                return plan_err!(
+                return refusal_err!("42883",
                     "Parameter '{}' is already supplied positionally at position {}",
                     name,
                     param_index + 1
@@ -188,7 +189,7 @@ fn reorder_named_arguments(
             match default {
                 Some(value) => *slot = Some(Expr::Literal(value.clone(), None)),
                 None => {
-                    return plan_err!("Missing required parameter '{}'", param_names[i]);
+                    return refusal_err!("42883", "Missing required parameter '{}'", param_names[i]);
                 }
             }
         }

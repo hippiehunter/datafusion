@@ -27,9 +27,10 @@ use crate::rule_action::WriteUnderWith;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion_common::{
     Column, DFSchema, DataFusionError, Result, TableReference, internal_err,
-    not_impl_err, plan_err, sqlstate_datafusion_err,
+    not_impl_err, sqlstate_datafusion_err,
     tree_node::{TreeNode, TreeNodeRecursion},
 };
+use datafusion_common::refusal_err;
 use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::logical_plan::data_modifying_with::{
     DmlCteProducerNode, StatementCompletionNode,
@@ -245,7 +246,7 @@ impl SqlToRel<'_> {
         // WITH may shadow a name of an enclosing one.
         for (idx, cte_name) in cte_names.iter().enumerate() {
             if cte_names[..idx].contains(cte_name) {
-                return plan_err!(
+                return refusal_err!("42712",
                     "WITH query name {cte_name:?} specified more than once"
                 );
             }
@@ -1062,7 +1063,7 @@ impl SqlToRel<'_> {
             LogicalPlan::Projection(projection) => {
                 let column_count = search_cycle.column_names.len();
                 if projection.expr.len() != column_count {
-                    return plan_err!(
+                    return refusal_err!("42601",
                         "Non-recursive term and recursive term must have the same number of columns ({} != {})",
                         column_count,
                         projection.expr.len()
@@ -1164,7 +1165,7 @@ impl SqlToRel<'_> {
     ) -> Result<SchemaRef> {
         let fields = schema.fields();
         if column_aliases.len() > fields.len() {
-            return plan_err!(
+            return refusal_err!("42P10",
                 "Source table contains {} columns but {} names given as column alias",
                 fields.len(),
                 column_aliases.len()

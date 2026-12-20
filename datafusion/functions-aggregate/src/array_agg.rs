@@ -29,6 +29,7 @@ use arrow::compute::{SortOptions, filter};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 
 use datafusion_common::cast::as_list_array;
+use datafusion_common::refusal_err;
 use datafusion_common::utils::{
     SingleRowListArrayBuilder, compare_rows, get_row_at_idx, take_function_args,
 };
@@ -206,7 +207,7 @@ impl AggregateUDFImpl for ArrayAgg {
                 [single] if single.expr.eq(&acc_args.exprs[0]) => Some(single.options),
                 [] => None,
                 _ => {
-                    return exec_err!(
+                    return refusal_err!("42P10",
                         "In an aggregate with DISTINCT, ORDER BY expressions must appear in argument list"
                     );
                 }

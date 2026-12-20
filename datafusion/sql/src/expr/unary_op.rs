@@ -16,7 +16,8 @@
 // under the License.
 
 use crate::planner::{PlannerContext, PlannerResult, SqlToRel};
-use datafusion_common::{DFSchema, Diagnostic, Result, not_impl_err, plan_err};
+use datafusion_common::{DFSchema, Diagnostic, Result, not_impl_err};
+use datafusion_common::refusal_err;
 use datafusion_expr::{
     Expr, ExprSchemable,
     expr::ScalarFunction,
@@ -113,7 +114,7 @@ impl SqlToRel<'_> {
                     );
                     diagnostic
                         .add_help(format!("perhaps you need to cast {operand}"), None);
-                    plan_err!("Unary operator '+' only supports numeric, interval and timestamp types"; diagnostic=diagnostic)
+                    refusal_err!("42883", "Unary operator '+' only supports numeric, interval and timestamp types"; diagnostic=diagnostic)
                 }
             }
             UnaryOperator::Minus => {
@@ -235,7 +236,7 @@ impl SqlToRel<'_> {
                     UnaryOperator::PGCustomUnaryOperator(names) => names.join("."),
                     other => other.to_string(),
                 };
-                plan_err!("operator {name} does not exist")
+                refusal_err!("42883", "operator {name} does not exist")
             }
         }
     }

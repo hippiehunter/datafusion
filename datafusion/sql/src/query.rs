@@ -26,6 +26,7 @@ use crate::planner::{PlannerContext, RowLimitingBound, RowLimitingTies, SqlToRel
 use crate::expr::PositionClause;
 use crate::stack::StackGuard;
 use datafusion_common::error::sqlstate_datafusion_err_with_detail;
+use datafusion_common::refusal_err;
 use datafusion_common::{
     Constraints, DFSchema, Result, ScalarValue, not_impl_err, plan_err,
     sqlstate_datafusion_err,
@@ -442,7 +443,7 @@ impl SqlToRel<'_> {
 
         if is_percent {
             let Some(percent) = fetch else {
-                return plan_err!("FETCH FIRST ... PERCENT names no percentage");
+                return refusal_err!("42601", "FETCH FIRST ... PERCENT names no percentage");
             };
             return self.analytic_row_limit(
                 input,
@@ -453,7 +454,7 @@ impl SqlToRel<'_> {
         }
         if ranked_ties {
             let Some(count) = fetch else {
-                return plan_err!("FETCH FIRST ... WITH TIES names no row count");
+                return refusal_err!("42601", "FETCH FIRST ... WITH TIES names no row count");
             };
             return self.analytic_row_limit(input, skip, AnalyticBound::Rows(count), true);
         }

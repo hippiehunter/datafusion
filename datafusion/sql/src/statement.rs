@@ -51,6 +51,7 @@ use crate::values::is_default_identifier;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use datafusion_common::error::_plan_err;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::parsers::CompressionTypeVariant;
@@ -137,7 +138,7 @@ fn object_name_value(name: &ObjectName) -> Result<String> {
             part.as_ident()
                 .map(|ident| ident.value.as_str())
                 .ok_or_else(|| {
-                    plan_datafusion_err!("expected an identifier in the name {name}")
+                    refusal_datafusion_err!("42601", "expected an identifier in the name {name}")
                 })
         })
         .collect::<Result<Vec<_>>>()
@@ -952,7 +953,7 @@ pub(crate) fn joined_relation_columns(
 }
 
 fn multiple_assignments_err<T>(column: &str) -> Result<T> {
-    plan_err!("multiple assignments to same column \"{column}\"")
+    refusal_err!("42601", "multiple assignments to same column \"{column}\"")
 }
 
 /// Where a MERGE `INSERT` arm's columns take their defaults from, and which
@@ -1631,13 +1632,13 @@ impl SqlToRel<'_> {
             return self.plan_written_delete(delete, rule, planner_context);
         }
         if !delete.tables.is_empty() {
-            return plan_err!("DELETE <TABLE> not supported");
+            return refusal_err!("0A000", "DELETE <TABLE> not supported");
         }
         if !delete.order_by.is_empty() {
-            return plan_err!("Delete-order-by clause not yet supported");
+            return refusal_err!("0A000", "Delete-order-by clause not yet supported");
         }
         if delete.limit.is_some() {
-            return plan_err!("Delete-limit clause not yet supported");
+            return refusal_err!("0A000", "Delete-limit clause not yet supported");
         }
         let table = self.get_delete_target_ref(&delete.from)?;
         self.delete_to_plan_ref(
@@ -1799,7 +1800,7 @@ impl SqlToRel<'_> {
                     (None, None) => None,
                 };
                 if !column_aliases.is_empty() && query.is_none() {
-                    return plan_err!(
+                    return refusal_err!("42601",
                         "a column name list names the columns of CREATE TABLE ... AS a query"
                     );
                 }
@@ -1846,7 +1847,7 @@ impl SqlToRel<'_> {
                 };
                 if let Some(on_commit) = on_commit {
                     if !temporary {
-                        return plan_err!(
+                        return refusal_err!("42P16",
                             "ON COMMIT can only be used on temporary tables"
                         );
                     }
@@ -1958,9 +1959,11 @@ impl SqlToRel<'_> {
                 let mut declared_columns = HashSet::with_capacity(fields.len());
                 for field in &fields {
                     if !declared_columns.insert(field.name().clone()) {
-                        return Err(self
-                            .context_provider
-                            .create_table_like_duplicate_column_error(field.name()));
+                        return refusal_err!(
+                            "42701",
+                            "column \"{}\" specified more than once",
+                            field.name()
+                        );
                     }
                 }
 
@@ -2051,7 +2054,7 @@ impl SqlToRel<'_> {
 
                         let plan = if has_columns {
                             if schema.fields().len() != input_schema.fields().len() {
-                                return plan_err!(
+                                return refusal_err!("42601",
                                     "Mismatch: {} columns specified, but result has {} columns",
                                     schema.fields().len(),
                                     input_schema.fields().len()
@@ -2192,7 +2195,7 @@ impl SqlToRel<'_> {
                     .into_iter()
                     .map(|view_column_def| {
                         if let Some(options) = view_column_def.options {
-                            plan_err!(
+                            refusal_err!("0A000",
                                 "Options not supported for view columns: {options:?}"
                             )
                         } else {
@@ -2351,14 +2354,14 @@ impl SqlToRel<'_> {
                     parent_name,
                 }) = show_in
                 else {
-                    return plan_err!("SHOW COLUMNS requires a table name");
+                    return refusal_err!("42601", "SHOW COLUMNS requires a table name");
                 };
 
                 if let Some(parent_type) = parent_type {
                     return not_impl_err!("SHOW COLUMNS IN {parent_type} not supported");
                 }
                 let Some(table_name) = parent_name else {
-                    return plan_err!("SHOW COLUMNS requires a table name");
+                    return refusal_err!("42601", "SHOW COLUMNS requires a table name");
                 };
 
                 self.show_columns_to_plan(extended, full, table_name)
@@ -2512,7 +2515,7 @@ impl SqlToRel<'_> {
             assert_eq!(rewrite.len(), 1);
             self.statement_to_plan(rewrite.pop_front().unwrap()) // length of rewrite is 1
         } else {
-            plan_err!("SHOW TABLES is not supported unless information_schema is enabled")
+            refusal_err!("0A000", "SHOW TABLES is not supported unless information_schema is enabled")
         }
     }
 
@@ -2701,7 +2704,7 @@ impl SqlToRel<'_> {
                 for column in sort.expr.column_refs().iter() {
                     if !schema.has_column(column) {
                         // Return an error if any column is not in the schema:
-                        return plan_err!("Column {column} is not in schema");
+                        return refusal_err!("42703", "Column {column} is not in schema");
                     }
                 }
             }
@@ -2748,7 +2751,7 @@ impl SqlToRel<'_> {
                 .map(|c| c != CompressionTypeVariant::UNCOMPRESSED)
                 .unwrap_or(false)
         {
-            plan_err!(
+            refusal_err!("22023",
                 "File compression type cannot be set for PARQUET, AVRO, or ARROW files."
             )?;
         }
@@ -2805,7 +2808,7 @@ impl SqlToRel<'_> {
                 let ident = if let SQLExpr::Identifier(ident) = expr {
                     ident
                 } else {
-                    return Err(plan_datafusion_err!(
+                    return Err(refusal_datafusion_err!("42601",
                         "Column name for {constraint_name} must be an identifier: {expr}"
                     ));
                 };
@@ -2814,8 +2817,9 @@ impl SqlToRel<'_> {
                     .iter()
                     .position(|item| *item == column)
                     .ok_or_else(|| {
-                        plan_datafusion_err!(
-                            "Column for {constraint_name} not found in schema: {column}"
+                        refusal_datafusion_err!(
+                            "42703",
+                            "column \"{column}\" named in key does not exist"
                         )
                     })
             })
@@ -2945,17 +2949,17 @@ impl SqlToRel<'_> {
                         .and_then(|characteristics| characteristics.enforced),
                 }),
                 TableConstraint::Index { .. } => {
-                    _plan_err!("Indexes are not currently supported")
+                    refusal_err!("0A000", "Indexes are not currently supported")
                 }
                 // Filtered out above; kept only for match exhaustiveness.
                 TableConstraint::Exclude { .. } => {
                     _plan_err!("Exclusion constraints are handled out-of-band")
                 }
                 TableConstraint::FulltextOrSpatial { .. } => {
-                    _plan_err!("Indexes are not currently supported")
+                    refusal_err!("0A000", "Indexes are not currently supported")
                 }
                 TableConstraint::Period { .. } => {
-                    _plan_err!("PERIOD constraints are not currently supported")
+                    refusal_err!("0A000", "PERIOD constraints are not currently supported")
                 }
                 // Filtered out above; kept only for match exhaustiveness.
                 TableConstraint::NotNull(not_null) => {
@@ -3047,11 +3051,11 @@ impl SqlToRel<'_> {
         let mut options_map = HashMap::new();
         for (key, value) in options {
             if !allow_duplicates && options_map.contains_key(&key) {
-                return plan_err!("Option {key} is specified multiple times");
+                return refusal_err!("22023", "Option {key} is specified multiple times");
             }
 
             let Some(value_string) = crate::utils::value_to_string(&value) else {
-                return plan_err!("Unsupported Value {}", value);
+                return refusal_err!("0A000", "Unsupported Value {}", value);
             };
 
             if !(&key.contains('.')) {
@@ -3106,7 +3110,10 @@ impl SqlToRel<'_> {
                 }
             };
             if storage_parameters.contains_key(&key) {
-                return plan_err!("Storage parameter {key} is specified multiple times");
+                return refusal_err!(
+                    "22023",
+                    "parameter \"{key}\" specified more than once"
+                );
             }
             storage_parameters.insert(key, value);
         }
@@ -3120,17 +3127,17 @@ impl SqlToRel<'_> {
             SQLExpr::Value(value) => match crate::utils::value_to_string(&value.value) {
                 Some(value_string) => Ok(value_string),
                 None => {
-                    plan_err!("Unsupported storage parameter value {:?}", value.value)
+                    refusal_err!("42601", "Unsupported storage parameter value {:?}", value.value)
                 }
             },
             SQLExpr::UnaryOp { op, expr, .. } => match op {
                 UnaryOperator::Plus => Ok(format!("+{expr}")),
                 UnaryOperator::Minus => Ok(format!("-{expr}")),
                 _ => {
-                    plan_err!("Unsupported unary op {:?} in storage parameter value", op)
+                    refusal_err!("42601", "Unsupported unary op {:?} in storage parameter value", op)
                 }
             },
-            _ => plan_err!("Unsupported storage parameter value {:?}", value),
+            _ => refusal_err!("42601", "Unsupported storage parameter value {:?}", value),
         }
     }
 
@@ -3155,7 +3162,7 @@ impl SqlToRel<'_> {
             statement => self.statement_to_plan(statement)?,
         };
         if matches!(plan, LogicalPlan::Explain(_)) {
-            return plan_err!("Nested EXPLAINs are not supported");
+            return refusal_err!("42601", "Nested EXPLAINs are not supported");
         }
 
         let plan = Arc::new(plan);
@@ -3163,12 +3170,12 @@ impl SqlToRel<'_> {
         let schema = schema.to_dfschema_ref()?;
 
         if verbose && format.is_some() {
-            return plan_err!("EXPLAIN VERBOSE with FORMAT is not supported");
+            return refusal_err!("0A000", "EXPLAIN VERBOSE with FORMAT is not supported");
         }
 
         if analyze {
             if format.is_some() {
-                return plan_err!("EXPLAIN ANALYZE with FORMAT is not supported");
+                return refusal_err!("0A000", "EXPLAIN ANALYZE with FORMAT is not supported");
             }
             Ok(LogicalPlan::Analyze(Analyze {
                 verbose,
@@ -3203,7 +3210,7 @@ impl SqlToRel<'_> {
 
     fn show_variable_to_plan(&self, variable: &[Ident]) -> Result<LogicalPlan> {
         if !self.has_table("information_schema", "df_settings") {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "SHOW [VARIABLE] is not supported unless information_schema is enabled"
             );
         }
@@ -3243,8 +3250,9 @@ impl SqlToRel<'_> {
             let is_runtime_variable = variable.starts_with("datafusion.runtime.");
 
             if !is_valid_variable && !is_runtime_variable {
-                return plan_err!(
-                    "'{variable}' is not a variable which can be viewed with 'SHOW'"
+                return refusal_err!(
+                    "42704",
+                    "unrecognized configuration parameter \"{variable}\""
                 );
             }
 
@@ -3325,7 +3333,7 @@ impl SqlToRel<'_> {
         // Extract table name from the TableWithJoins
         let (table_name, table_alias) = match &table.relation {
             TableFactor::Table { name, alias, .. } => (name.clone(), alias.clone()),
-            _ => plan_err!("Cannot delete from non-table relation!")?,
+            _ => refusal_err!("42601", "Cannot delete from non-table relation!")?,
         };
 
         // Do a table lookup to verify the table exists
@@ -3785,6 +3793,7 @@ impl SqlToRel<'_> {
     /// over the whole target row.
     fn merge_insert_row_in_table_order(
         &self,
+        target: &TableReference,
         target_schema: &Schema,
         named_columns: &[String],
         values: &[Option<Expr>],
@@ -3820,13 +3829,16 @@ impl SqlToRel<'_> {
             let mut positions = HashMap::with_capacity(named_columns.len());
             for (index, column) in named_columns.iter().enumerate() {
                 if target_schema.index_of(column).is_err() {
-                    return plan_err!(
-                        "MERGE INSERT column \"{column}\" does not exist in the target table"
+                    return refusal_err!(
+                        "42703",
+                        "column \"{column}\" of relation \"{}\" does not exist",
+                        target.table()
                     );
                 }
                 if positions.insert(column.as_str(), index).is_some() {
-                    return plan_err!(
-                        "MERGE INSERT column \"{column}\" is specified more than once"
+                    return refusal_err!(
+                        "42701",
+                        "column \"{column}\" specified more than once"
                     );
                 }
             }
@@ -3996,7 +4008,7 @@ impl SqlToRel<'_> {
                     .cloned()
                     .map(|ident| self.ident_normalizer.normalize(ident))
                     .ok_or_else(|| {
-                        plan_datafusion_err!(
+                        refusal_datafusion_err!("42601",
                             "MERGE assignment target contains a dynamic name part: {part}"
                         )
                     })
@@ -4157,7 +4169,7 @@ impl SqlToRel<'_> {
                 }
                 (name, alias)
             }
-            _ => plan_err!("MERGE target must be a table")?,
+            _ => refusal_err!("42601", "MERGE target must be a table")?,
         };
 
         let table_ref = self.object_name_to_table_reference(table_name)?;
@@ -4366,6 +4378,7 @@ impl SqlToRel<'_> {
                         ast::MergeInsertKind::DefaultValues => {
                             MergeInsertKind::Values(vec![
                                 self.merge_insert_row_in_table_order(
+                                    &table_ref,
                                     &written_row,
                                     &named_columns,
                                     &[],
@@ -4389,6 +4402,7 @@ impl SqlToRel<'_> {
                                     });
                                 }
                                 rows.push(self.merge_insert_row_in_table_order(
+                                    &table_ref,
                                     &written_row,
                                     &named_columns,
                                     &expr_row,
@@ -4613,7 +4627,7 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
     ) -> Result<Vec<Cow<'a, SQLExpr>>> {
         let ast::FunctionArguments::List(list) = &function.args else {
-            return plan_err!("ROW() in a tuple assignment takes a value list");
+            return refusal_err!("42601", "ROW() in a tuple assignment takes a value list");
         };
         let mut values = Vec::with_capacity(list.args.len());
         for arg in &list.args {
@@ -4635,7 +4649,11 @@ impl SqlToRel<'_> {
                         }
                     }
                     if expanded == 0 {
-                        return plan_err!("Invalid qualifier {relation}");
+                        return refusal_err!(
+                            "42P01",
+                            "missing FROM-clause entry for table \"{}\"",
+                            relation.table()
+                        );
                     }
                 }
                 ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard) => {
@@ -4644,7 +4662,7 @@ impl SqlToRel<'_> {
                     }
                 }
                 other => {
-                    return plan_err!(
+                    return refusal_err!("0A000",
                         "Unsupported ROW() argument in a tuple assignment: {other}"
                     );
                 }
@@ -4812,7 +4830,7 @@ impl SqlToRel<'_> {
         )?;
         let (table_name, table_alias) = match &table.relation {
             TableFactor::Table { name, alias, .. } => (name.clone(), alias.clone()),
-            _ => plan_err!("Cannot update non-table relation!")?,
+            _ => refusal_err!("42601", "Cannot update non-table relation!")?,
         };
         let preserve_view_old = self
             .context_provider
@@ -4868,7 +4886,7 @@ impl SqlToRel<'_> {
                     .iter()
                     .map(|part| {
                         part.as_ident().cloned().ok_or_else(|| {
-                            plan_datafusion_err!(
+                            refusal_datafusion_err!("42601",
                                 "Assignment target must be a column name"
                             )
                         })
@@ -5022,17 +5040,17 @@ impl SqlToRel<'_> {
                             {
                                 &select.projection
                             } else {
-                                return plan_err!(
-                                    "Tuple assignment with subquery requires a SELECT statement"
+                                return refusal_err!(
+                                    "0A000",
+                                    "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
                                 );
                             };
 
                             // Validate that the subquery returns the expected number of columns
                             if projection.len() != columns.len() {
-                                return plan_err!(
-                                    "Tuple assignment mismatch: {} columns but subquery returns {} columns",
-                                    columns.len(),
-                                    projection.len()
+                                return refusal_err!(
+                                    "42601",
+                                    "number of columns does not match number of values"
                                 );
                             }
 
@@ -5058,20 +5076,19 @@ impl SqlToRel<'_> {
                                 })
                                 .collect()
                         }
-                        other => {
-                            return plan_err!(
-                                "Expected tuple value for tuple assignment, got: {:?}",
-                                other
+                        _ => {
+                            return refusal_err!(
+                                "0A000",
+                                "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
                             );
                         }
                     };
 
                     // Validate counts match
                     if columns.len() != values.len() {
-                        return plan_err!(
-                            "Tuple assignment mismatch: {} columns but {} values",
-                            columns.len(),
-                            values.len()
+                        return refusal_err!(
+                            "42601",
+                            "number of columns does not match number of values"
                         );
                     }
 
@@ -5590,18 +5607,18 @@ impl SqlToRel<'_> {
             }
         };
         if insert.partitioned.is_some() {
-            return plan_err!("Partitioned inserts not yet supported");
+            return refusal_err!("0A000", "Partitioned inserts not yet supported");
         }
         if !insert.after_columns.is_empty() {
-            return plan_err!("After-columns clause not supported");
+            return refusal_err!("0A000", "After-columns clause not supported");
         }
         let on_conflict = match &insert.on {
             Some(OnInsert::OnConflict(conflict)) => Some(conflict),
             Some(OnInsert::DuplicateKeyUpdate(_)) => {
-                return plan_err!("ON DUPLICATE KEY UPDATE not supported");
+                return refusal_err!("0A000", "ON DUPLICATE KEY UPDATE not supported");
             }
             Some(other) => {
-                return plan_err!("Unsupported INSERT ON clause: {other:?}");
+                return refusal_err!("0A000", "Unsupported INSERT ON clause: {other:?}");
             }
             None => None,
         };
@@ -5615,24 +5632,24 @@ impl SqlToRel<'_> {
             (None, Some(indexes)) => Some(InsertConflict::IgnoreOnIndex(indexes)),
             (None, None) => None,
             (Some(_), Some(_)) => {
-                return plan_err!(
+                return refusal_err!("42601",
                     "an INSERT takes IGNORE_ROW_ON_DUPKEY_INDEX or ON CONFLICT, not both"
                 );
             }
         };
         if insert.ignore {
-            return plan_err!("Insert-ignore clause not supported");
+            return refusal_err!("0A000", "Insert-ignore clause not supported");
         }
         if let Some(priority) = &insert.priority {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "Inserts with a `PRIORITY` clause not supported: {priority:?}"
             );
         }
         if insert.insert_alias.is_some() {
-            return plan_err!("Inserts with an alias not supported");
+            return refusal_err!("0A000", "Inserts with an alias not supported");
         }
         if !insert.assignments.is_empty() {
-            return plan_err!("Inserts with assignments not supported");
+            return refusal_err!("0A000", "Inserts with assignments not supported");
         }
 
         let is_overriding_system =
@@ -6220,9 +6237,9 @@ impl SqlToRel<'_> {
                             plan_datafusion_err!("Can't parse placeholder: {name}")
                         })?;
                     let field = fields.get(idx).ok_or_else(|| {
-                        plan_datafusion_err!(
-                            "Placeholder ${} refers to a non existent column",
-                            idx + 1
+                        refusal_datafusion_err!(
+                            "42601",
+                            "INSERT has more expressions than target columns"
                         )
                     })?;
                     while param_fields.len() <= ordinal {
@@ -6554,10 +6571,10 @@ impl SqlToRel<'_> {
                 InsertOp::WithConflictClause(planned_conflict)
             }
             (true, _, Some(_)) => {
-                plan_err!("ON CONFLICT clause cannot be used with INSERT OVERWRITE")?
+                refusal_err!("0A000", "ON CONFLICT clause cannot be used with INSERT OVERWRITE")?
             }
             (_, true, Some(_)) => {
-                plan_err!("ON CONFLICT clause cannot be used with REPLACE INTO")?
+                refusal_err!("0A000", "ON CONFLICT clause cannot be used with REPLACE INTO")?
             }
             (true, true, None) => plan_err!(
                 "Conflicting insert operations: `overwrite` and `replace_into` cannot both be true"
@@ -6802,7 +6819,7 @@ impl SqlToRel<'_> {
                             .iter()
                             .map(|part| {
                                 part.as_ident().cloned().ok_or_else(|| {
-                                    plan_datafusion_err!(
+                                    refusal_datafusion_err!("42601",
                                         "ON CONFLICT assignment target is not a column: {name}"
                                     )
                                 })
@@ -6864,17 +6881,17 @@ impl SqlToRel<'_> {
                                 SQLExpr::Subquery(query, _) => {
                                     tuple_subquery_column_values(query, targets.len())?
                                 }
-                                other => {
-                                    return plan_err!(
-                                        "Expected tuple value for tuple assignment, got: {other}"
+                                _ => {
+                                    return refusal_err!(
+                                        "0A000",
+                                        "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
                                     );
                                 }
                             };
                             if targets.len() != values.len() {
-                                return plan_err!(
-                                    "Tuple assignment mismatch: {} columns but {} values",
-                                    targets.len(),
-                                    values.len()
+                                return refusal_err!(
+                                    "42601",
+                                    "number of columns does not match number of values"
                                 );
                             }
                             targets
@@ -6889,8 +6906,10 @@ impl SqlToRel<'_> {
                     for ((column, path), value) in targets {
                         let field = table_schema.field_with_unqualified_name(&column).map_err(
                             |_| {
-                                plan_datafusion_err!(
-                                    "ON CONFLICT assignment targets unknown column {column}"
+                                refusal_datafusion_err!(
+                                    "42703",
+                                    "column \"{column}\" of relation \"{}\" does not exist",
+                                    table_name.table()
                                 )
                             },
                         )?;
@@ -7277,7 +7296,7 @@ impl SqlToRel<'_> {
                     match arbiter {
                         Some(arbiter) => Some(ConflictTarget::Index(arbiter)),
                         None => {
-                            return plan_err!(
+                            return refusal_err!("42P10",
                                 "there is no unique or exclusion constraint matching the ON CONFLICT specification"
                             );
                         }
@@ -7400,7 +7419,7 @@ impl SqlToRel<'_> {
         )?;
 
         if !self.has_table("information_schema", "columns") {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "SHOW COLUMNS is not supported unless information_schema is enabled"
             );
         }
@@ -7444,7 +7463,7 @@ impl SqlToRel<'_> {
                 ShowStatementFilter::Like(like) => {
                     format!("WHERE p.function_name like '{like}'")
                 }
-                _ => return plan_err!("Unsupported SHOW FUNCTIONS filter"),
+                _ => return refusal_err!("0A000", "Unsupported SHOW FUNCTIONS filter"),
             }
         } else {
             "".to_string()
@@ -7514,7 +7533,7 @@ ON p.function_name = r.routine_name
         sql_table_name: ObjectName,
     ) -> Result<LogicalPlan> {
         if !self.has_table("information_schema", "tables") {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "SHOW CREATE TABLE is not supported unless information_schema is enabled"
             );
         }
@@ -7727,13 +7746,15 @@ fn tuple_subquery_column_values(
     column_count: usize,
 ) -> Result<Vec<Cow<'static, SQLExpr>>> {
     let SetExpr::Select(select) = query.body.as_ref() else {
-        return plan_err!("Tuple assignment with subquery requires a SELECT statement");
+        return refusal_err!(
+            "0A000",
+            "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
+        );
     };
     if select.projection.len() != column_count {
-        return plan_err!(
-            "Tuple assignment mismatch: {} columns but subquery returns {} columns",
-            column_count,
-            select.projection.len()
+        return refusal_err!(
+            "42601",
+            "number of columns does not match number of values"
         );
     }
     Ok((0..column_count)

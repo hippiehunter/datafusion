@@ -34,6 +34,7 @@ use arrow::datatypes::DataType;
 use datafusion_common::error::{
     DataFusionErrorBuilder, sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
 };
+use datafusion_common::refusal_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
@@ -41,7 +42,7 @@ use datafusion_common::tree_node::{
 use datafusion_common::{Column, RecursionUnnestOption, UnnestOptions};
 use datafusion_common::{
     DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue, Span,
-    internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
 };
 use datafusion_expr::expr::{
     self, Alias, AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource, WildcardOptions, WildcardRename, WildcardReplace, WindowReference,
@@ -1116,7 +1117,7 @@ impl SqlToRel<'_> {
         let plan = if let Some(qualify_expr) = qualify_expr_post_aggr {
             // Validate that QUALIFY is used with window functions
             if window_func_exprs.is_empty() {
-                return plan_err!(
+                return refusal_err!("42601",
                     "QUALIFY clause requires window functions in the SELECT list or QUALIFY clause"
                 );
             }
@@ -2216,7 +2217,7 @@ impl SqlToRel<'_> {
                 return Ok(fields);
             }
         }
-        plan_err!("Qualified wildcard with expression not supported: {row_expr}")
+        refusal_err!("0A000", "Qualified wildcard with expression not supported: {row_expr}")
     }
 
     fn sql_select_to_rex_ref(
@@ -2276,7 +2277,7 @@ impl SqlToRel<'_> {
             SelectItem::Wildcard(options) => {
                 Self::check_wildcard_options(options)?;
                 if empty_from {
-                    return plan_err!("SELECT * with no tables specified is not valid");
+                    return refusal_err!("42601", "SELECT * with no tables specified is not valid");
                 }
                 let planned_options =
                     self.plan_wildcard_options(plan, planner_context, options)?;

@@ -41,6 +41,7 @@ use crate::planner::{PlannerContext, SetReturningColumns, SqlToRel};
 
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::refusal_err;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, Spans, TableReference, UnnestOptions,
     not_impl_err, plan_err, sqlstate_datafusion_err,
@@ -96,9 +97,8 @@ impl SetReturningCall {
     /// item reads as `ROWS FROM` of one-argument `unnest` calls, one per
     /// argument: an unqualified `unnest` of more than one argument with no
     /// column definition list.
-    fn expands_as_rows_from(&self, reference: &TableReference) -> bool {
-        reference.schema().is_none()
-            && reference.table() == "unnest"
+    fn expands_as_rows_from(&self, name_parts: &[String]) -> bool {
+        matches!(name_parts, [name] if name == "unnest")
             && self.args.len() > 1
             && self.column_defs.is_empty()
     }
@@ -226,9 +226,9 @@ impl SqlToRel<'_> {
     ) -> Result<(LogicalPlan, Option<TableAlias>)> {
         // A multi-argument `unnest` is several functions, however it is written.
         let single_call = match calls.as_slice() {
-            [call] => !call.expands_as_rows_from(
-                &self.object_name_to_table_reference(call.name.clone())?,
-            ),
+            [call] => {
+                !call.expands_as_rows_from(&self.normalized_function_name_parts(&call.name)?)
+            }
             _ => false,
         };
         // `AS t(a int, b text)` types the alias columns: that is the column
@@ -268,18 +268,16 @@ impl SqlToRel<'_> {
         // type checks and output planning.
         let local_argument_schema = DFSchema::empty();
         for call in calls {
-            let reference = self.object_name_to_table_reference(call.name.clone())?;
-            let expands = call.expands_as_rows_from(&reference);
-            let name = reference.table();
-            // A schema-qualified call such as `m_fn.series(3)` must resolve
-            // against that schema. Resolving the bare name alone only succeeds
-            // when the schema happens to sit on the search path. The relation
-            // itself is still named for the function's bare name, the way
-            // PostgreSQL names it.
-            let resolved_name = match reference.schema() {
-                Some(schema) => format!("{schema}.{name}"),
-                None => name.to_string(),
+            let name_parts = self.normalized_function_name_parts(&call.name)?;
+            let expands = call.expands_as_rows_from(&name_parts);
+            let Some(name) = name_parts.last().map(String::as_str) else {
+                return plan_err!("a function in FROM needs a name");
             };
+            // A qualified call such as `m_fn.series(3)` must resolve against
+            // the qualifier. The provider reads the written parts itself: a
+            // part may hold a `.`, and a name of several parts may reach a
+            // package member. The relation is named for the function's last
+            // part, the way PostgreSQL names it.
             relation_name.get_or_insert_with(|| name.to_string());
             let variadic = crate::utils::writes_variadic(&call.args)?;
             let args = self.plan_table_function_args(
@@ -305,7 +303,7 @@ impl SqlToRel<'_> {
                 .collect::<Result<Vec<FieldRef>>>()?;
             let mut definition = self.context_provider.plans_definitions_as_written().then(|| {
                 FunctionRelationCall {
-                    name: resolved_name.clone(),
+                    name: name_parts.join("."),
                     function: None,
                     routine: None,
                     args: args.clone(),
@@ -322,7 +320,7 @@ impl SqlToRel<'_> {
             };
             for args in functions {
                 match self.context_provider.plan_set_returning_function(
-                    &resolved_name,
+                    &name_parts,
                     &args,
                     variadic,
                     argument_schema,
@@ -364,7 +362,7 @@ impl SqlToRel<'_> {
                     }
                     None if single_call => {
                         let source = self.context_provider.get_table_function_source_with_columns(
-                            &resolved_name,
+                            &name_parts,
                             args,
                                 variadic,
                             argument_schema,
@@ -390,7 +388,7 @@ impl SqlToRel<'_> {
             definition_calls.extend(definition);
         }
         let Some(relation_name) = relation_name else {
-            return plan_err!("ROWS FROM needs at least one function");
+            return refusal_err!("42601", "ROWS FROM needs at least one function");
         };
         let definition_calls = self
             .context_provider
@@ -691,7 +689,7 @@ impl SqlToRel<'_> {
     ) -> Result<LogicalPlan> {
         let fields = plan.schema().fields().len();
         if column_definitions.len() != fields {
-            return plan_err!(
+            return refusal_err!("42804",
                 "the column definition list names {} columns but {name} returns {fields}",
                 column_definitions.len()
             );

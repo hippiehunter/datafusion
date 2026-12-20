@@ -37,10 +37,11 @@ use crate::planner::{
 
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
     Column, DFSchema, Diagnostic, Result, Spans, TableReference, UnnestOptions,
-    internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
+    internal_err, not_impl_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::{
@@ -216,7 +217,7 @@ impl SqlToRel<'_> {
                     ..
                 } => self.sql_expr_to_logical_expr(expr, schema, planner_context)?,
                 other => {
-                    return plan_err!("Unsupported function argument: {other:?}");
+                    return refusal_err!("0A000", "Unsupported function argument: {other:?}");
                 }
             };
             if positional && self.context_provider.call_discards_argument(&expr) {
@@ -246,7 +247,7 @@ impl SqlToRel<'_> {
                 arg_names,
             ),
             None => {
-                plan_err!("Function '{function_name}' does not support named arguments")
+                refusal_err!("42883", "Function '{function_name}' does not support named arguments")
             }
         }
     }
@@ -480,7 +481,7 @@ impl SqlToRel<'_> {
                 with_offset: false,
                 with_offset_alias: None,
                 with_ordinality,
-            } if self.context_provider.is_set_returning_function("unnest") => self
+            } if self.context_provider.is_set_returning_function(&["unnest".to_owned()]) => self
                 .plan_function_relations(
                     vec![SetReturningCall::unnest(array_exprs)],
                     *with_ordinality,
@@ -509,7 +510,7 @@ impl SqlToRel<'_> {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 if unnest_exprs.is_empty() {
-                    return plan_err!("UNNEST must have at least one argument");
+                    return refusal_err!("42883", "function unnest() does not exist");
                 }
                 let options = if *with_ordinality {
                     Some(
@@ -648,8 +649,13 @@ impl SqlToRel<'_> {
             Some(sqlparser::ast::TableSampleMethod::System) => {
                 LogicalTableSampleMethod::System
             }
-            Some(method) => return plan_err!("unsupported TABLESAMPLE method {method}"),
-            None => return plan_err!("TABLESAMPLE method is required"),
+            Some(method) => {
+                return refusal_err!(
+                    "42704",
+                    "tablesample method {method} does not exist"
+                );
+            }
+            None => return refusal_err!("42601", "TABLESAMPLE method is required"),
         };
         let quantity = sample.quantity.as_ref().ok_or_else(|| {
             sqlstate_datafusion_err(
@@ -890,7 +896,7 @@ impl SqlToRel<'_> {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 if unnest_exprs.is_empty() {
-                    return plan_err!("UNNEST must have at least one argument");
+                    return refusal_err!("42883", "function unnest() does not exist");
                 }
 
                 // Create options with ordinality if requested
@@ -1062,7 +1068,7 @@ impl SqlToRel<'_> {
                 with_offset: false,
                 with_offset_alias: None,
                 ..
-            } => provider.is_set_returning_function("unnest"),
+            } => provider.is_set_returning_function(&["unnest".to_owned()]),
             _ => false,
         }
     }
@@ -1234,7 +1240,7 @@ impl SqlToRel<'_> {
                     sqlparser::ast::Value::SingleQuotedString(s)
                     | sqlparser::ast::Value::DoubleQuotedString(s) => s,
                     _ => {
-                        return plan_err!("JSON_TABLE path must be a string literal");
+                        return refusal_err!("42601", "JSON_TABLE path must be a string literal");
                     }
                 };
 
@@ -1272,7 +1278,7 @@ impl SqlToRel<'_> {
                     sqlparser::ast::Value::SingleQuotedString(s)
                     | sqlparser::ast::Value::DoubleQuotedString(s) => s,
                     _ => {
-                        return plan_err!(
+                        return refusal_err!("42601",
                             "JSON_TABLE nested path must be a string literal"
                         );
                     }
@@ -1336,7 +1342,7 @@ impl SqlToRel<'_> {
         let json_path = match path {
             SQLExpr::Value(value) => Self::json_table_path_string(value.value)?,
             other => {
-                return plan_err!(
+                return refusal_err!("42601",
                     "JSON_TABLE path must be a string literal, got {other}"
                 );
             }
@@ -1370,7 +1376,7 @@ impl SqlToRel<'_> {
         match value {
             sqlparser::ast::Value::SingleQuotedString(s)
             | sqlparser::ast::Value::DoubleQuotedString(s) => Ok(s),
-            other => plan_err!("JSON_TABLE path must be a string literal, got {other}"),
+            other => refusal_err!("42601", "JSON_TABLE path must be a string literal, got {other}"),
         }
     }
 

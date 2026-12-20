@@ -68,6 +68,11 @@ pub struct DataFusionSqlStateError {
     pub detail: Option<String>,
     /// The suggestion a client shows beside the message (PostgreSQL's HINT).
     pub hint: Option<String>,
+    /// The function of PostgreSQL's server that raises this condition
+    /// (PostgreSQL's ROUTINE), where an embedder tells apart conditions that
+    /// share a SQLSTATE: an Oracle dialect reports some of them under numbers
+    /// of their own.
+    pub routine: Option<&'static str>,
     /// The reference this error refuses when it is PostgreSQL's
     /// `errorMissingRTE`: a qualifier that no FROM item visible at the
     /// reference answers to. Embedders name the condition by it (an Oracle
@@ -82,6 +87,19 @@ pub struct DataFusionSqlStateError {
 }
 
 impl DataFusionSqlStateError {
+    /// The refusal `message` under `sqlstate`, with no other field.
+    pub fn new(sqlstate: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            sqlstate: sqlstate.into(),
+            message: message.into(),
+            detail: None,
+            hint: None,
+            routine: None,
+            missing_from_entry: None,
+            function_call: None,
+        }
+    }
+
     /// The refusal of the call `failure` describes, worded `message` under
     /// `sqlstate` by whoever words it for the client.
     pub fn function_call(
@@ -90,12 +108,8 @@ impl DataFusionSqlStateError {
         failure: FunctionCallFailure,
     ) -> Self {
         Self {
-            sqlstate: sqlstate.into(),
-            message: message.into(),
-            detail: None,
-            hint: None,
-            missing_from_entry: None,
             function_call: Some(Box::new(failure)),
+            ..Self::new(sqlstate, message)
         }
     }
 
@@ -104,7 +118,22 @@ impl DataFusionSqlStateError {
         self.hint = Some(hint.into());
         self
     }
+
+    /// This error raised by PostgreSQL's function `routine`.
+    pub fn with_routine(mut self, routine: &'static str) -> Self {
+        self.routine = Some(routine);
+        self
+    }
+
+    /// This error as a [`DataFusionError`].
+    pub fn into_datafusion(self) -> DataFusionError {
+        DataFusionError::External(Box::new(self))
+    }
 }
+
+/// PostgreSQL's ROUTINE for the refusal of an ORDER BY expression that a
+/// SELECT DISTINCT does not select (42P10).
+pub const DISTINCT_ORDER_BY_ROUTINE: &str = "transformDistinctClause";
 
 /// PostgreSQL's SQLSTATE for a call no function takes (`undefined_function`).
 pub const UNDEFINED_FUNCTION_SQLSTATE: &str = "42883";
@@ -274,14 +303,7 @@ pub fn sqlstate_datafusion_err(
     sqlstate: impl Into<String>,
     message: impl Into<String>,
 ) -> DataFusionError {
-    DataFusionError::External(Box::new(DataFusionSqlStateError {
-        sqlstate: sqlstate.into(),
-        message: message.into(),
-        detail: None,
-        hint: None,
-        missing_from_entry: None,
-        function_call: None,
-    }))
+    DataFusionSqlStateError::new(sqlstate, message).into_datafusion()
 }
 
 /// [`sqlstate_datafusion_err`] with a HINT for the client.
@@ -290,14 +312,9 @@ pub fn sqlstate_datafusion_err_with_hint(
     message: impl Into<String>,
     hint: impl Into<String>,
 ) -> DataFusionError {
-    DataFusionError::External(Box::new(DataFusionSqlStateError {
-        sqlstate: sqlstate.into(),
-        message: message.into(),
-        detail: None,
-        hint: Some(hint.into()),
-        missing_from_entry: None,
-        function_call: None,
-    }))
+    DataFusionSqlStateError::new(sqlstate, message)
+        .with_hint(hint)
+        .into_datafusion()
 }
 
 /// [`sqlstate_datafusion_err`] with a DETAIL for the client.
@@ -306,14 +323,41 @@ pub fn sqlstate_datafusion_err_with_detail(
     message: impl Into<String>,
     detail: impl Into<String>,
 ) -> DataFusionError {
-    DataFusionError::External(Box::new(DataFusionSqlStateError {
-        sqlstate: sqlstate.into(),
-        message: message.into(),
+    DataFusionSqlStateError {
         detail: Some(detail.into()),
-        hint: None,
-        missing_from_entry: None,
-        function_call: None,
-    }))
+        ..DataFusionSqlStateError::new(sqlstate, message)
+    }
+    .into_datafusion()
+}
+
+/// The refusal [`sqlstate_datafusion_err`] makes: the SQLSTATE first, then
+/// the message as `format!` takes it, and, as `plan_err!` takes it,
+/// `; diagnostic = d` for the diagnostic that locates it in the statement.
+///
+/// A condition the statement's author caused is raised with its SQLSTATE
+/// this way; `plan_err!` and `exec_err!` are left to failures of the planner
+/// itself, which an embedder reports as its own fault.
+#[macro_export]
+macro_rules! refusal_datafusion_err {
+    ($sqlstate:expr, $($args:expr),+ $(; diagnostic = $DIAG:expr)?) => {{
+        let err = $crate::error::sqlstate_datafusion_err(
+            $sqlstate,
+            ::std::format!($($args),+),
+        );
+        $(
+            let err = err.with_diagnostic($DIAG);
+        )?
+        err
+    }};
+}
+
+/// `Err` of [`refusal_datafusion_err!`].
+#[macro_export]
+macro_rules! refusal_err {
+    ($sqlstate:expr, $($args:expr),+ $(; diagnostic = $DIAG:expr)?) => {{
+        let err = $crate::refusal_datafusion_err!($sqlstate, $($args),+ $(; diagnostic = $DIAG)?);
+        Err(err)
+    }};
 }
 
 /// Error type for generic operations that could result in DataFusionError::External

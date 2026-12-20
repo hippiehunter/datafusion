@@ -161,7 +161,7 @@ pub fn ensure_timestamp_in_bounds(
 
     if value.checked_mul(multiplier).is_none() {
         let target = format_timestamp_type_for_error(target_type);
-        _exec_err!(
+        crate::refusal_err!("22008",
             "Cannot cast {} value {} to {}: converted value exceeds the representable i64 range",
             source_type,
             value,

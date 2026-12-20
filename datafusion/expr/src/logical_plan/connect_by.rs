@@ -72,9 +72,9 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::refusal_err;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, TableReference, internal_err,
-    plan_err,
 };
 
 use crate::logical_plan::row_counter::RowCounter;
@@ -401,7 +401,7 @@ impl ConnectBy {
         }
         for field in &added {
             if input_schema.has_column_with_unqualified_name(field.name()) {
-                return plan_err!(
+                return refusal_err!("42701",
                     "a column named {} of a hierarchical query's rows hides a column of the hierarchy",
                     field.name()
                 );

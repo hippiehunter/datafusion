@@ -31,9 +31,10 @@ use std::sync::LazyLock;
 
 use arrow::datatypes::{Field, Schema};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::refusal_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    DFSchema, Result, ScalarValue, ToDFSchema, exec_err, not_impl_err, plan_err,
+    DFSchema, Result, ScalarValue, ToDFSchema, not_impl_err, plan_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{
@@ -237,7 +238,7 @@ pub fn create_physical_expr(
         }) => {
             // `\` is the implicit escape, see https://github.com/apache/datafusion/issues/13291
             if escape_char.unwrap_or('\\') != '\\' {
-                return exec_err!(
+                return refusal_err!("0A000",
                     "LIKE does not support escape_char other than the backslash (\\)"
                 );
             }
@@ -261,7 +262,7 @@ pub fn create_physical_expr(
             case_insensitive,
         }) => {
             if escape_char.is_some() {
-                return exec_err!("SIMILAR TO does not support escape_char yet");
+                return refusal_err!("0A000", "SIMILAR TO does not support escape_char yet");
             }
             let physical_expr =
                 create_physical_expr(expr, input_dfschema, execution_props)?;
@@ -406,7 +407,7 @@ pub fn create_physical_expr(
         // (`Placeholder::bound`): a physical expression built from that value
         // would be valid for that one execution only.
         Expr::Placeholder(Placeholder { id, .. }) => {
-            exec_err!("Placeholder '{id}' was not provided a value for execution.")
+            refusal_err!("08P01", "Placeholder '{id}' was not provided a value for execution.")
         }
         Expr::AnyExpr(AnyExpr {
             expr,

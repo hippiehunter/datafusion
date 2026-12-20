@@ -32,6 +32,7 @@ use arrow::datatypes::{
     DurationSecondType, Field, FieldRef, Float64Type, TimeUnit, UInt64Type, i256,
 };
 use datafusion_common::types::{NativeType, logical_float64};
+use datafusion_common::refusal_err;
 use datafusion_common::{Result, ScalarValue, exec_err, not_impl_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
@@ -222,7 +223,7 @@ impl AggregateUDFImpl for Avg {
                     *target_scale,
                 ))),
 
-                (dt, return_type) => exec_err!(
+                (dt, return_type) => refusal_err!("0A000",
                     "AVG(DISTINCT) for ({} --> {}) not supported",
                     dt,
                     return_type

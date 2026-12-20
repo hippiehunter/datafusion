@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use hashbrown::HashMap;
 
-use crate::{DataFusionError, ScalarValue, error::_plan_err};
+use crate::{DataFusionError, ScalarValue};
 
 /// A [`ScalarValue`] with optional [`FieldMetadata`]
 #[derive(Debug, Clone)]
@@ -96,7 +96,7 @@ pub fn check_metadata_with_storage_equal(
     context: &str,
 ) -> Result<(), DataFusionError> {
     if actual.0 != expected.0 {
-        return _plan_err!(
+        return crate::refusal_err!("42804",
             "Expected {what} of type {}, got {}{context}",
             format_type_and_metadata(expected.0, expected.1),
             format_type_and_metadata(actual.0, actual.1)
@@ -113,7 +113,7 @@ pub fn check_metadata_with_storage_equal(
     };
 
     if !metadata_equal {
-        return _plan_err!(
+        return crate::refusal_err!("42804",
             "Expected {what} of type {}, got {}{context}",
             format_type_and_metadata(expected.0, expected.1),
             format_type_and_metadata(actual.0, actual.1)

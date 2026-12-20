@@ -18,7 +18,8 @@
 use crate::signature::TypeSignature;
 use arrow::datatypes::{DataType, FieldRef};
 
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_common::{Result, internal_err};
+use datafusion_common::refusal_err;
 
 // TODO: remove usage of these (INTEGERS and NUMERICS) in favour of signatures
 //       see https://github.com/apache/datafusion/issues/18092
@@ -59,7 +60,7 @@ pub fn check_arg_count(
     match signature {
         TypeSignature::Uniform(agg_count, _) | TypeSignature::Any(agg_count) => {
             if input_fields.len() != *agg_count {
-                return plan_err!(
+                return refusal_err!("42883",
                     "The function {func_name} expects {:?} arguments, but {:?} were provided",
                     agg_count,
                     input_fields.len()
@@ -68,7 +69,7 @@ pub fn check_arg_count(
         }
         TypeSignature::Exact(types) => {
             if types.len() != input_fields.len() {
-                return plan_err!(
+                return refusal_err!("42883",
                     "The function {func_name} expects {:?} arguments, but {:?} were provided",
                     types.len(),
                     input_fields.len()
@@ -80,7 +81,7 @@ pub fn check_arg_count(
                 .iter()
                 .any(|v| check_arg_count(func_name, input_fields, v).is_ok());
             if !ok {
-                return plan_err!(
+                return refusal_err!("42883",
                     "The function {func_name} does not accept {:?} function arguments.",
                     input_fields.len()
                 );
@@ -88,7 +89,7 @@ pub fn check_arg_count(
         }
         TypeSignature::VariadicAny => {
             if input_fields.is_empty() {
-                return plan_err!(
+                return refusal_err!("42883",
                     "The function {func_name} expects at least one argument"
                 );
             }

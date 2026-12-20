@@ -19,7 +19,8 @@
 
 use crate::expr_rewriter::FunctionRewrite;
 use crate::{AggregateUDF, ScalarUDF, UserDefinedLogicalNode, WindowUDF};
-use datafusion_common::{HashMap, Result, not_impl_err, plan_datafusion_err};
+use datafusion_common::{HashMap, Result, not_impl_err};
+use datafusion_common::refusal_datafusion_err;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -161,21 +162,21 @@ impl FunctionRegistry for MemoryFunctionRegistry {
         self.udfs
             .get(name)
             .cloned()
-            .ok_or_else(|| plan_datafusion_err!("Function {name} not found"))
+            .ok_or_else(|| refusal_datafusion_err!("42883", "function {name} does not exist"))
     }
 
     fn udaf(&self, name: &str) -> Result<Arc<AggregateUDF>> {
         self.udafs
             .get(name)
             .cloned()
-            .ok_or_else(|| plan_datafusion_err!("Aggregate Function {name} not found"))
+            .ok_or_else(|| refusal_datafusion_err!("42883", "function {name} does not exist"))
     }
 
     fn udwf(&self, name: &str) -> Result<Arc<WindowUDF>> {
         self.udwfs
             .get(name)
             .cloned()
-            .ok_or_else(|| plan_datafusion_err!("Window Function {name} not found"))
+            .ok_or_else(|| refusal_datafusion_err!("42883", "function {name} does not exist"))
     }
 
     fn register_udf(&mut self, udf: Arc<ScalarUDF>) -> Result<Option<Arc<ScalarUDF>>> {

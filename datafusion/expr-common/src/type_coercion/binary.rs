@@ -31,9 +31,9 @@ use arrow::datatypes::{
     TimeUnit,
 };
 use datafusion_common::types::NativeType;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::{
-    Diagnostic, Result, Span, Spans, exec_err, internal_err, not_impl_err,
-    plan_datafusion_err, plan_err,
+    Diagnostic, Result, Span, Spans, internal_err, not_impl_err,
 };
 use itertools::Itertools;
 
@@ -145,7 +145,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             // In those cases, signature_inner is designed to work with the coerced type, even if it originated from a NULL.
             if self.op.is_numerical_operators() && !coerced.is_temporal() {
                 let ret = self.get_result(&coerced, &coerced).map_err(|e| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                         "Cannot get result type for arithmetic operation {coerced} {} {coerced}: {e}",
                         self.op
                     )
@@ -230,7 +230,7 @@ impl<'a> BinaryTypeCoercer<'a> {
                 return Ok(signature);
             }
             comparison_coercion(lhs, rhs).map(Signature::comparison).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot infer common argument type for comparison operation {} {} {}",
                     self.lhs,
                     self.op,
@@ -243,20 +243,20 @@ impl<'a> BinaryTypeCoercer<'a> {
             // boolean or null arguments.
             Ok(Signature::uniform(Boolean))
         } else {
-            plan_err!(
+            refusal_err!("42883",
                 "Cannot infer common argument type for logical boolean operation {} {} {}", self.lhs, self.op, self.rhs
             )
         }
         RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch => {
             regex_coercion(lhs, rhs).map(Signature::comparison).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot infer common argument type for regex operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             })
         }
         LikeMatch | ILikeMatch | NotLikeMatch | NotILikeMatch => {
             regex_coercion(lhs, rhs).map(Signature::comparison).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot infer common argument type for regex operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             })
@@ -276,14 +276,14 @@ impl<'a> BinaryTypeCoercer<'a> {
         }
         BitwiseAnd | BitwiseOr | BitwiseXor | BitwiseShiftRight | BitwiseShiftLeft => {
             bitwise_coercion(lhs, rhs).map(Signature::uniform).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot infer common type for bitwise operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             })
         }
         StringConcat => {
             string_concat_coercion(lhs, rhs).map(Signature::uniform).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot infer common string type for string concat operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             })
@@ -295,7 +295,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             // ArrayOverlap checks if two arrays have any elements in common
             array_coercion(lhs, rhs)
                 .or_else(|| like_coercion(lhs, rhs)).map(Signature::comparison).ok_or_else(|| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                         "Cannot infer common argument type for operation {} {} {}", self.lhs, self.op, self.rhs
                     )
                 })
@@ -324,7 +324,7 @@ impl<'a> BinaryTypeCoercer<'a> {
                 Ok(Signature::comparison(t))
             }
             else {
-                plan_err!(
+                refusal_err!("42883",
                     "Cannot infer common argument type for operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             }
@@ -343,7 +343,7 @@ impl<'a> BinaryTypeCoercer<'a> {
                 Ok(Signature::comparison(t))
             }
             else {
-                plan_err!(
+                refusal_err!("42883",
                     "Cannot infer common argument type for AtAt operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             }
@@ -360,7 +360,7 @@ impl<'a> BinaryTypeCoercer<'a> {
                 // Temporal arithmetic by first coercing to a common time representation
                 // e.g. Date32 - Timestamp
                 let ret = self.get_result(&coerced, &coerced).map_err(|e| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                         "Cannot get result type for temporal operation {coerced} {} {coerced}: {e}", self.op
                     )
                 })?;
@@ -372,7 +372,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             } else if let Some((lhs, rhs)) = math_decimal_coercion(lhs, rhs) {
                 // Decimal arithmetic, e.g. Decimal(10, 2) + Decimal(10, 0)
                 let ret = self.get_result(&lhs, &rhs).map_err(|e| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                         "Cannot get result type for decimal operation {} {} {}: {e}", self.lhs, self.op, self.rhs
                     )
                 })?;
@@ -404,7 +404,7 @@ impl<'a> BinaryTypeCoercer<'a> {
                     // Implicit string-to-numeric coercion, e.g. Int32 + Utf8 → Int32
                     Ok(Signature::uniform(numeric))
                 } else {
-                    plan_err!(
+                    refusal_err!("42883",
                         "Cannot coerce arithmetic expression {} {} {} to valid types", self.lhs, self.op, self.rhs
                     )
                 }
@@ -415,7 +415,7 @@ impl<'a> BinaryTypeCoercer<'a> {
                 // Implicit string-to-numeric coercion, e.g. Int32 + Utf8 → Int32
                 Ok(Signature::uniform(numeric))
             } else {
-                plan_err!(
+                refusal_err!("42883",
                     "Cannot coerce arithmetic expression {} {} {} to valid types", self.lhs, self.op, self.rhs
                 )
             }
@@ -427,7 +427,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             // JSON/JSONB field extraction: json -> 'key' or json -> 0
             // Returns same type as LHS (JSON text -> JSON text, JSONB binary -> JSONB binary)
             json_access_coercion(lhs, rhs, false).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply -> to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -436,7 +436,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             // JSON/JSONB field extraction as text: json ->> 'key' or json ->> 0
             // Always returns text
             json_access_coercion(lhs, rhs, true).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply ->> to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -445,7 +445,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             // JSON/JSONB path extraction: json #> '{key1,key2}'
             // RHS is a text path, returns same type as LHS
             json_path_coercion(lhs, rhs, false).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply #> to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -454,7 +454,7 @@ impl<'a> BinaryTypeCoercer<'a> {
             // JSON/JSONB path extraction as text: json #>> '{key1,key2}'
             // RHS is a text path, always returns text
             json_path_coercion(lhs, rhs, true).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply #>> to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -462,7 +462,7 @@ impl<'a> BinaryTypeCoercer<'a> {
         Question => {
             // JSONB key existence: jsonb ? 'key'
             json_predicate_coercion(lhs, rhs).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply ? to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -470,7 +470,7 @@ impl<'a> BinaryTypeCoercer<'a> {
         QuestionAnd => {
             // JSONB all-keys existence: jsonb ?& array['key1', 'key2']
             json_predicate_coercion(lhs, rhs).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply ?& to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -478,7 +478,7 @@ impl<'a> BinaryTypeCoercer<'a> {
         QuestionPipe => {
             // JSONB any-key existence: jsonb ?| array['key1', 'key2']
             json_predicate_coercion(lhs, rhs).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply ?| to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -486,7 +486,7 @@ impl<'a> BinaryTypeCoercer<'a> {
         HashMinus => {
             // JSONB key/path deletion: jsonb #- '{key}' or jsonb #- 'key' or jsonb #- 0
             json_delete_coercion(lhs, rhs).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply #- to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -494,7 +494,7 @@ impl<'a> BinaryTypeCoercer<'a> {
         AtQuestion => {
             // JSONB jsonpath exists: jsonb @? '$.key'
             json_path_predicate_coercion(lhs, rhs, false).ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42883",
                     "Cannot apply @? to types {} and {}", self.lhs, self.rhs
                 )
             })
@@ -938,7 +938,7 @@ pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType
     if let Some(new_type) = type_union_resolution(data_types) {
         Ok(vec![new_type; data_types.len()])
     } else {
-        exec_err!("Fail to find the coerced type, errors: {:?}", err)
+        refusal_err!("42804", "Fail to find the coerced type, errors: {:?}", err)
     }
 }
 
@@ -953,7 +953,7 @@ pub fn try_type_union_resolution_with_struct(
             let keys = fields.iter().map(|f| f.name().to_owned()).join(",");
             if let Some(ref k) = keys_string {
                 if *k != keys {
-                    return exec_err!(
+                    return refusal_err!("42804",
                         "Expect same keys for struct type but got mismatched pair {} and {}",
                         *k,
                         keys
@@ -963,7 +963,7 @@ pub fn try_type_union_resolution_with_struct(
                 keys_string = Some(keys);
             }
         } else {
-            return exec_err!("Expect to get struct but got {data_type}");
+            return refusal_err!("42804", "Expect to get struct but got {data_type}");
         }
     }
 
@@ -989,7 +989,7 @@ pub fn try_type_union_resolution_with_struct(
                 {
                     *lhs_type = coerced_type;
                 } else {
-                    return exec_err!(
+                    return refusal_err!("42804",
                         "Fail to find the coerced type for {} and {}",
                         lhs_type,
                         rhs_type
@@ -997,7 +997,7 @@ pub fn try_type_union_resolution_with_struct(
                 }
             }
         } else {
-            return exec_err!("Expect to get struct but got {data_type}");
+            return refusal_err!("42804", "Expect to get struct but got {data_type}");
         }
     }
 
@@ -1779,12 +1779,20 @@ fn array_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> 
     }
 }
 
-/// If `from_type` can be casted to `to_type`, return `to_type`, otherwise
-/// return `None`.
+/// The string type `to_type` a concatenation's operand of `from_type`
+/// converts to. A byte string converts to no string: its bytes are no text,
+/// and the cast would read them as UTF-8 or print them as hex.
 fn string_concat_internal_coercion(
     from_type: &DataType,
     to_type: &DataType,
 ) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+    if matches!(
+        from_type,
+        Binary | LargeBinary | BinaryView | FixedSizeBinary(_)
+    ) {
+        return None;
+    }
     if can_cast_types(from_type, to_type) {
         Some(to_type.to_owned())
     } else {

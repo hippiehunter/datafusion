@@ -646,7 +646,7 @@ impl DFSchema {
             .zip(arrow_schema.fields().iter())
             .try_for_each(|(l_field, r_field)| {
                 if !can_cast_types(r_field.data_type(), l_field.data_type()) {
-                    _plan_err!("Column {} (type: {}) is not compatible with column {} (type: {})",
+                    crate::refusal_err!("42804", "Column {} (type: {}) is not compatible with column {} (type: {})",
                                 r_field.name(),
                                 r_field.data_type(),
                                 l_field.name(),
@@ -1341,7 +1341,7 @@ impl SchemaExt for Schema {
     fn logically_equivalent_names_and_types(&self, other: &Self) -> Result<()> {
         // case 1 : schema length mismatch
         if self.fields().len() != other.fields().len() {
-            _plan_err!(
+            crate::refusal_err!("42601",
                 "Inserting query must have the same schema length as the table. \
             Expected table schema length: {}, got: {}",
                 self.fields().len(),
@@ -1355,7 +1355,7 @@ impl SchemaExt for Schema {
                 .zip(other.fields().iter())
                 .try_for_each(|(f1, f2)| {
                     if f1.name() != f2.name() || (!DFSchema::datatype_is_logically_equal(f1.data_type(), f2.data_type()) && !can_cast_types(f2.data_type(), f1.data_type())) {
-                        _plan_err!(
+                        crate::refusal_err!("42804",
                             "Inserting query schema mismatch: Expected table field '{}' with type {}, \
                             but got '{}' with type {}.",
                             f1.name(),

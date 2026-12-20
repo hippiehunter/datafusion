@@ -35,36 +35,44 @@ use crate::{
     Volatility,
 };
 
-/// A graph-only function of a GRAPH_TABLE.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A graph-only function of a GRAPH_TABLE. Neither takes a value: `MATCHNUM`
+/// takes no argument, and the argument written to `ELEMENT_NUMBER` is the
+/// name of an element variable, which the function holds. Both are `bigint`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GraphFunction {
     /// `MATCHNUM()`
     MatchNumber,
-    /// `ELEMENT_NUMBER(v)`
-    ElementNumber,
+    /// `ELEMENT_NUMBER(v)`, holding the name of the element variable `v`
+    /// as the statement's identifier rules normalize it.
+    ElementNumber(String),
 }
 
 impl GraphFunction {
-    /// The graph function a call name denotes inside a GRAPH_TABLE.
-    pub fn from_name(name: &str) -> Option<Self> {
+    /// The graph function the call `name(...)` denotes inside a GRAPH_TABLE;
+    /// `element` reads the argument of an `ELEMENT_NUMBER` call as the
+    /// element variable it names. `None` for any other name.
+    pub fn from_call(
+        name: &str,
+        element: impl FnOnce() -> Result<String>,
+    ) -> Result<Option<Self>> {
         if name.eq_ignore_ascii_case("matchnum") {
-            Some(Self::MatchNumber)
+            Ok(Some(Self::MatchNumber))
         } else if name.eq_ignore_ascii_case("element_number") {
-            Some(Self::ElementNumber)
+            element().map(|variable| Some(Self::ElementNumber(variable)))
         } else {
-            None
+            Ok(None)
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::MatchNumber => "matchnum",
-            Self::ElementNumber => "element_number",
+            Self::ElementNumber(_) => "element_number",
         }
     }
 
     /// The graph function an expression calls, if it calls one.
-    pub fn of_expr(expr: &Expr) -> Option<Self> {
+    pub fn of_expr(expr: &Expr) -> Option<&Self> {
         let Expr::ScalarFunction(call) = expr else {
             return None;
         };
@@ -72,18 +80,15 @@ impl GraphFunction {
             .inner()
             .as_any()
             .downcast_ref::<GraphFunctionUdf>()
-            .map(|udf| udf.function)
+            .map(|udf| &udf.function)
     }
 
-    /// The function as a scalar UDF the SQL planner can place in a plan.
+    /// The function as a scalar UDF the SQL planner can place in a plan,
+    /// called with no arguments.
     pub fn udf(self) -> Arc<ScalarUDF> {
-        let signature = match self {
-            Self::MatchNumber => Signature::nullary(Volatility::Volatile),
-            Self::ElementNumber => Signature::any(1, Volatility::Volatile),
-        };
         Arc::new(ScalarUDF::new_from_impl(GraphFunctionUdf {
             function: self,
-            signature,
+            signature: Signature::nullary(Volatility::Volatile),
         }))
     }
 }
@@ -109,6 +114,16 @@ impl ScalarUDFImpl for GraphFunctionUdf {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Int64)
+    }
+
+    /// `element_number(v)` names its column by the variable it numbers.
+    fn schema_name(&self, _args: &[Expr]) -> Result<String> {
+        Ok(match &self.function {
+            GraphFunction::MatchNumber => "matchnum()".to_string(),
+            GraphFunction::ElementNumber(variable) => {
+                format!("element_number({variable})")
+            }
+        })
     }
 
     fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {

@@ -27,6 +27,9 @@ use arrow::{
     datatypes::{DataType, TimeUnit},
     util::pretty::pretty_format_columns,
 };
+use datafusion_common::error::{
+    sqlstate_datafusion_err, sqlstate_datafusion_err_with_detail,
+};
 use datafusion_common::internal_datafusion_err;
 use datafusion_common::{
     DataFusionError, Result, ScalarValue,
@@ -296,10 +299,10 @@ impl ColumnarValue {
         match self {
             ColumnarValue::Array(array) => {
                 if is_disallowed_date_to_integer_cast(array.data_type(), cast_type) {
-                    return Err(DataFusionError::Execution(format!(
-                        "Cannot cast {} to {cast_type}",
-                        array.data_type()
-                    )));
+                    return Err(sqlstate_datafusion_err(
+                        "42846",
+                        format!("Cannot cast {} to {cast_type}", array.data_type()),
+                    ));
                 }
                 ensure_date_array_timestamp_bounds(array, cast_type)?;
                 if let Some(casted_array) = cast_string_array_to_decimal_with_pg_nan(
@@ -338,10 +341,10 @@ impl ColumnarValue {
             }
             ColumnarValue::Scalar(scalar) => {
                 if is_disallowed_date_to_integer_cast(&scalar.data_type(), cast_type) {
-                    return Err(DataFusionError::Execution(format!(
-                        "Cannot cast {} to {cast_type}",
-                        scalar.data_type()
-                    )));
+                    return Err(sqlstate_datafusion_err(
+                        "42846",
+                        format!("Cannot cast {} to {cast_type}", scalar.data_type()),
+                    ));
                 }
                 if let Some(casted_scalar) =
                     cast_string_scalar_to_temporal_with_pg_infinity(scalar, cast_type)
@@ -619,9 +622,8 @@ fn cast_string_array_to_jsonb_binaryview(
                     None => builder.append_null(),
                     Some(text) => {
                         let parsed =
-                            jsonb::parse_owned_jsonb(text.as_bytes()).map_err(|e| {
-                                DataFusionError::Execution(format!("invalid JSON: {e}"))
-                            })?;
+                            jsonb::parse_owned_jsonb(text.as_bytes())
+                                .map_err(|e| invalid_json_input(&e))?;
                         builder.append_value(parsed.as_ref());
                     }
                 }
@@ -673,6 +675,16 @@ fn cast_string_array_to_jsonb_binaryview(
     Ok(Some(Arc::new(builder.finish())))
 }
 
+/// PostgreSQL's refusal of text that is no JSON value (22P02), with the
+/// parser's reason as the DETAIL.
+fn invalid_json_input(error: &jsonb::Error) -> DataFusionError {
+    sqlstate_datafusion_err_with_detail(
+        "22P02",
+        "invalid input syntax for type json",
+        error.to_string(),
+    )
+}
+
 fn cast_string_scalar_to_jsonb_binaryview(
     scalar: &ScalarValue,
     cast_type: &DataType,
@@ -696,8 +708,8 @@ fn cast_string_scalar_to_jsonb_binaryview(
         return Ok(None);
     };
 
-    let parsed = jsonb::parse_owned_jsonb(value.as_bytes())
-        .map_err(|e| DataFusionError::Execution(format!("invalid JSON: {e}")))?;
+    let parsed =
+        jsonb::parse_owned_jsonb(value.as_bytes()).map_err(|e| invalid_json_input(&e))?;
     Ok(Some(ScalarValue::BinaryView(Some(
         parsed.as_ref().to_vec(),
     ))))

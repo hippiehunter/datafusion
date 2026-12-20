@@ -21,6 +21,7 @@ use crate::planner::{
     RoutineCallKind, SqlToRel,
 };
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::graph_functions::GraphFunction;
 use datafusion_expr::row_pattern::RowPatternFunction;
@@ -28,9 +29,9 @@ use datafusion_expr::{Distinct, DistinctOn, LogicalPlan, Projection};
 
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{
-    Column, DFSchema, DataFusionError, Dependency, Diagnostic, Result, ScalarValue,
-    Spans, internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
-    plan_err, sqlstate_datafusion_err,
+    Column, DFSchema, DataFusionError, DataFusionSqlStateError, Dependency, Diagnostic,
+    MissingFromEntryReference, Result, ScalarValue, Spans, internal_datafusion_err,
+    internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::{
     AggregateUDF, Expr, ExprSchemable, LogicalPlanBuilder, Operator, ScalarUDF, SortExpr,
@@ -47,10 +48,12 @@ use datafusion_expr::utils::{
 use sqlparser::ast::{
     AstBox as SQLBox, DuplicateTreatment, Expr as SQLExpr,
     Function as SQLFunction, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause,
-    FunctionArgumentList, FunctionArguments, ListAggOnOverflow, ObjectName, OracleVectorKeyword,
-    OrderByExpr, Spanned, Value, VectorUnconstrainedPosition, WindowSpec, WindowType,
+    FunctionArgumentList, FunctionArguments, ListAggOnOverflow, ObjectName,
+    OracleDecodeArgumentsError, OracleVectorKeyword, OrderByExpr, Spanned, Value,
+    VectorUnconstrainedPosition, WindowSpec, WindowType,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The argument an Oracle vector function's keyword is: the keyword as a
 /// `Utf8` literal marked with the position it fills
@@ -174,8 +177,9 @@ impl<'a> FunctionArgs<'a> {
                 FunctionArgumentClause::OrderBy(oby) => {
                     if order_by.is_some() {
                         if !within_group.is_empty() {
-                            return plan_err!(
-                                "ORDER BY clause is only permitted in WITHIN GROUP clause when a WITHIN GROUP is used"
+                            return refusal_err!(
+                                "42601",
+                                "cannot use multiple ORDER BY clauses with WITHIN GROUP"
                             );
                         }
                         return not_impl_err!(
@@ -191,7 +195,7 @@ impl<'a> FunctionArgs<'a> {
                 }
                 FunctionArgumentClause::OnOverflow(overflow) => {
                     if on_overflow.replace(overflow).is_some() {
-                        return plan_err!("Calling {name}: Duplicated ON OVERFLOW clause");
+                        return refusal_err!("42601", "Calling {name}: Duplicated ON OVERFLOW clause");
                     }
                 }
                 FunctionArgumentClause::Having(having) => {
@@ -356,17 +360,17 @@ fn expose_scalar_subquery_ordering(
     match plan {
         LogicalPlan::Sort(mut sort) => {
             let (input, ordering) = materialize_scalar_subquery_ordering(
-                std::sync::Arc::unwrap_or_clone(sort.input),
+                Arc::unwrap_or_clone(sort.input),
                 &sort.expr,
                 used_names,
             )?;
-            sort.input = std::sync::Arc::new(input);
+            sort.input = Arc::new(input);
             sort.expr = ordering.clone();
             Ok((LogicalPlan::Sort(sort), ordering))
         }
         LogicalPlan::Projection(projection) => {
             let (input, ordering) = expose_scalar_subquery_ordering(
-                std::sync::Arc::unwrap_or_clone(projection.input),
+                Arc::unwrap_or_clone(projection.input),
                 used_names,
             )?;
             let mut expressions = projection.expr;
@@ -379,7 +383,7 @@ fn expose_scalar_subquery_ordering(
                 .all(|expr| matches!(expr.clone().unalias(), Expr::Column(_)));
             let projected = match input {
                 LogicalPlan::Sort(mut sort) if columns_only => {
-                    sort.input = std::sync::Arc::new(LogicalPlan::Projection(
+                    sort.input = Arc::new(LogicalPlan::Projection(
                         Projection::try_new(expressions, sort.input)?,
                     ));
                     LogicalPlan::Sort(sort)
@@ -392,10 +396,10 @@ fn expose_scalar_subquery_ordering(
         }
         LogicalPlan::Limit(mut limit) => {
             let (input, ordering) = expose_scalar_subquery_ordering(
-                std::sync::Arc::unwrap_or_clone(limit.input),
+                Arc::unwrap_or_clone(limit.input),
                 used_names,
             )?;
-            limit.input = std::sync::Arc::new(input);
+            limit.input = Arc::new(input);
             Ok((LogicalPlan::Limit(limit), ordering))
         }
         LogicalPlan::Distinct(Distinct::On(distinct)) => {
@@ -422,7 +426,7 @@ fn expose_scalar_subquery_ordering(
             }
             let input = match input {
                 LogicalPlan::Projection(projection) => LogicalPlanBuilder::from(
-                    std::sync::Arc::unwrap_or_clone(projection.input),
+                    Arc::unwrap_or_clone(projection.input),
                 )
                 .project(expressions)?
                 .build()?,
@@ -434,7 +438,7 @@ fn expose_scalar_subquery_ordering(
                 on_expr,
                 select_expr,
                 Some(exposed_ordering.clone()),
-                std::sync::Arc::new(input),
+                Arc::new(input),
             )?;
             Ok((
                 LogicalPlan::Distinct(Distinct::On(distinct)),
@@ -458,12 +462,12 @@ impl SqlToRel<'_> {
 
     /// Each part of a function's name as the configured folding reads it: a
     /// quoted part as written, so a part may itself contain a `.`.
-    fn normalized_function_name_parts(&self, name: &ObjectName) -> Result<Vec<String>> {
+    pub(crate) fn normalized_function_name_parts(&self, name: &ObjectName) -> Result<Vec<String>> {
         name.0
             .iter()
             .map(|part| {
                 let Some(ident) = part.as_ident() else {
-                    return plan_err!(
+                    return refusal_err!("42601",
                         "Expected an identifier in function name, but found {part:?}"
                     );
                 };
@@ -588,7 +592,12 @@ impl SqlToRel<'_> {
 
         if let Some(arguments) = function
             .oracle_decode_arguments()
-            .map_err(|error| plan_datafusion_err!("{error}"))?
+            .map_err(|error| match error {
+                OracleDecodeArgumentsError::InvalidArity(_) => {
+                    refusal_datafusion_err!("42883", "{error}")
+                }
+                _ => refusal_datafusion_err!("42601", "{error}"),
+            })?
         {
             let expression = self.sql_expr_to_logical_expr(
                 arguments.expression,
@@ -662,8 +671,9 @@ impl SqlToRel<'_> {
             .transpose()?;
 
         if !order_by.is_empty() && !within_group.is_empty() {
-            return plan_err!(
-                "ORDER BY and WITHIN GROUP clauses cannot be used together in the same aggregate function"
+            return refusal_err!(
+                "42601",
+                "cannot use multiple ORDER BY clauses with WITHIN GROUP"
             );
         }
 
@@ -702,7 +712,7 @@ impl SqlToRel<'_> {
                 .get_aggregate_meta(&name)
                 .is_some_and(|aggregate| aggregate_orders_its_values(&aggregate));
         if on_overflow.is_some() && !orders_its_values {
-            return plan_err!(
+            return refusal_err!("42809",
                 "ON OVERFLOW is a clause of an aggregate whose WITHIN GROUP orders its values, which {name} is not"
             );
         }
@@ -723,13 +733,13 @@ impl SqlToRel<'_> {
                 self.check_call_form(&call, schema)?;
             }
             if over.is_some() && !orders_its_values {
-                return plan_err!(
-                    "OVER and WITHIN GROUP clause cannot be used together. \
-                    OVER is for window functions, whereas WITHIN GROUP is for ordered set aggregate functions"
+                return refusal_err!(
+                    "0A000",
+                    "OVER is not supported for ordered-set aggregate {name}"
                 );
             }
             if !matches!(bound, None | Some(BoundCall::Aggregate(_))) {
-                return plan_err!(
+                return refusal_err!("42809",
                     "WITHIN GROUP is only supported for ordered-set aggregate functions"
                 );
             }
@@ -758,7 +768,7 @@ impl SqlToRel<'_> {
 
                 // map function with variadic syntax requires non-empty list of arguments
                 if !is_two_array_syntax && args.is_empty() {
-                    return plan_err!(
+                    return refusal_err!("42883",
                         "Function 'map' expected at least one argument but received 0"
                     );
                 }
@@ -780,30 +790,30 @@ impl SqlToRel<'_> {
             }
         }
 
+        // MATCHNUM takes no argument, and ELEMENT_NUMBER names an element
+        // variable, not a value: the call holds the variable's name, which
+        // the graph's compiler resolves among the pattern's variables and no
+        // column of the scope can capture.
         if planner_context.in_graph_table()
-            && let Some(function) = GraphFunction::from_name(&name)
+            && let Some(function) = GraphFunction::from_call(&name, || match args {
+                [
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(SQLExpr::Identifier(
+                        ident,
+                    ))),
+                ] => Ok(self.ident_normalizer.normalize(ident.clone())),
+                [other] => refusal_err!(
+                    "42804",
+                    "ELEMENT_NUMBER takes an element variable, not {other}"
+                ),
+                _ => refusal_err!("42601", "ELEMENT_NUMBER takes one element variable"),
+            })?
         {
-            // ELEMENT_NUMBER names an element variable, not a value: its
-            // argument stays the bare name the compiler resolves.
-            let args = if function == GraphFunction::ElementNumber {
-                args.iter()
-                    .map(|arg| match arg {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(
-                            SQLExpr::Identifier(ident),
-                        )) => Ok(Expr::Column(Column::from_name(
-                            self.ident_normalizer.normalize(ident.clone()),
-                        ))),
-                        other => plan_err!(
-                            "ELEMENT_NUMBER takes an element variable, not {other}"
-                        ),
-                    })
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                self.function_args_to_expr(args, schema, planner_context)?
-            };
+            if function == GraphFunction::MatchNumber && !args.is_empty() {
+                return refusal_err!("42601", "MATCHNUM takes no arguments");
+            }
             return Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
                 function.udf(),
-                args,
+                Vec::new(),
             )));
         }
 
@@ -848,8 +858,9 @@ impl SqlToRel<'_> {
                 function,
                 args,
                 written,
+                result,
             }) => {
-                return self.plan_scalar_call(
+                let call = self.plan_scalar_call(
                     ScalarCall {
                         function,
                         args,
@@ -859,7 +870,8 @@ impl SqlToRel<'_> {
                         span: call_span,
                     },
                     schema,
-                );
+                )?;
+                return Ok(converted_result(call, result));
             }
             Some(BoundCall::Cast { value, target }) => {
                 return self.plan_written_cast(value, &target, schema);
@@ -878,7 +890,7 @@ impl SqlToRel<'_> {
             let (returns_set, routine) = match &bound {
                 Some(BoundCall::SetReturning(routine)) => (true, Some(*routine)),
                 Some(_) => (false, None),
-                None => (self.context_provider.is_set_returning_function(&name), None),
+                None => (self.context_provider.is_set_returning_function(&name_parts), None),
             };
             if over.is_some() || !returns_set {
                 break 'set_returning;
@@ -890,7 +902,7 @@ impl SqlToRel<'_> {
             if bound.is_none()
                 && !self
                 .context_provider
-                .set_returning_function_takes(&name, &srf_args, schema)?
+                .set_returning_function_takes(&name_parts, &srf_args, schema)?
             {
                 planned_args = Some((srf_args, arg_names));
                 break 'set_returning;
@@ -914,7 +926,7 @@ impl SqlToRel<'_> {
                 .then(|| srf_args.clone());
             let expanded = match self
                 .context_provider
-                .plan_set_returning_function(&name, &srf_args, variadic, schema, None, None,
+                .plan_set_returning_function(&name_parts, &srf_args, variadic, schema, None, None,
             )?
             {
                 Some(crate::planner::SetReturningColumns::Lists(columns)) => {
@@ -924,7 +936,7 @@ impl SqlToRel<'_> {
                     Expr::Unnest(Unnest::new(rows))
                 }
                 None => {
-                    self.set_returning_source_expr(&name, srf_args, variadic, schema)?
+                    self.set_returning_source_expr(&name_parts, srf_args, variadic, schema)?
                 }
             };
             return match written_args {
@@ -982,7 +994,7 @@ impl SqlToRel<'_> {
         };
         if let Some(fm) = scalar_udf {
             if !within_group.is_empty() {
-                return plan_err!(
+                return refusal_err!("42809",
                     "WITHIN GROUP is only supported for ordered-set aggregate functions"
                 );
             }
@@ -1069,7 +1081,7 @@ impl SqlToRel<'_> {
                         return Err(at_call_span(error, call_span)
                         );
                     }
-                    return plan_err!(
+                    return refusal_err!("42883",
                         "Function '{}' does not support named arguments",
                         fm.name()
                     );
@@ -1095,7 +1107,7 @@ impl SqlToRel<'_> {
         if name.eq("unnest") {
             let (mut exprs, _) = self.call_args(planned_args.take(), args, schema, planner_context)?;
             if exprs.len() != 1 {
-                return plan_err!("unnest() requires exactly one argument");
+                return refusal_err!("42883", "unnest() requires exactly one argument");
             }
             let expr = exprs.swap_remove(0);
             Self::check_unnest_arg(&expr, schema)?;
@@ -1143,11 +1155,11 @@ impl SqlToRel<'_> {
             let window_function = match &bound {
                 Some(BoundCall::Aggregate(aggregate)) => {
                     Ok(WindowFunctionDefinition::AggregateUDF(
-                        std::sync::Arc::clone(aggregate),
+                        Arc::clone(aggregate),
                     ))
                 }
                 Some(BoundCall::Window(window)) => Ok(
-                    WindowFunctionDefinition::WindowUDF(std::sync::Arc::clone(window)),
+                    WindowFunctionDefinition::WindowUDF(Arc::clone(window)),
                 ),
                 _ => self.find_window_func(&name),
             };
@@ -1170,7 +1182,7 @@ impl SqlToRel<'_> {
                             arg_names,
                         )?
                     } else {
-                        return plan_err!(
+                        return refusal_err!("42883",
                             "Window function '{}' does not support named arguments",
                             name
                         );
@@ -1220,14 +1232,14 @@ impl SqlToRel<'_> {
             // User defined aggregate functions (UDAF) have precedence in case it has the same name as a scalar built-in function
             let aggregate = match &bound {
                 Some(BoundCall::Aggregate(aggregate)) => {
-                    Some(std::sync::Arc::clone(aggregate))
+                    Some(Arc::clone(aggregate))
                 }
                 Some(_) => None,
                 None => self.context_provider.get_aggregate_meta(&name),
             };
             if let Some(fm) = aggregate {
                 if null_treatment.is_some() && !fm.supports_null_handling_clause() {
-                    return plan_err!(
+                    return refusal_err!("42601",
                         "[IGNORE | RESPECT] NULLS are not permitted for {}",
                         fm.name()
                     );
@@ -1259,7 +1271,7 @@ impl SqlToRel<'_> {
                 };
 
                 if !within_group.is_empty() && !supports_within_group {
-                    return plan_err!(
+                    return refusal_err!("42809",
                         "WITHIN GROUP is only supported for ordered-set aggregate functions"
                     );
                 }
@@ -1341,7 +1353,7 @@ impl SqlToRel<'_> {
                             arg_names,
                         )?
                     } else {
-                        return plan_err!(
+                        return refusal_err!("42883",
                             "Aggregate function '{}' does not support named arguments",
                             fm.name()
                         );
@@ -1542,7 +1554,7 @@ impl SqlToRel<'_> {
             window_udf
                 .map(WindowFunctionDefinition::WindowUDF)
                 .ok_or_else(|| {
-                    plan_datafusion_err!("There is no window function named {name}")
+                    refusal_datafusion_err!("42883", "There is no window function named {name}")
                 })
         }
     }
@@ -1625,7 +1637,20 @@ impl SqlToRel<'_> {
                 // Sanity check on qualifier with schema
                 let qualified_indices = schema.fields_indices_with_qualified(&qualifier);
                 if qualified_indices.is_empty() {
-                    return plan_err!("Invalid qualifier {qualifier}");
+                    return Err(DataFusionSqlStateError {
+                        missing_from_entry: Some(Box::new(MissingFromEntryReference {
+                            qualifier: qualifier.clone(),
+                            column: None,
+                        })),
+                        ..DataFusionSqlStateError::new(
+                            "42P01",
+                            format!(
+                                "missing FROM-clause entry for table \"{}\"",
+                                qualifier.table()
+                            ),
+                        )
+                    }
+                    .into_datafusion());
                 }
 
                 #[expect(deprecated)]
@@ -1832,7 +1857,7 @@ impl SqlToRel<'_> {
     /// plan the call whole makes of it.
     pub(super) fn plan_bound_arguments(
         &self,
-        function: &std::sync::Arc<ScalarUDF>,
+        function: &Arc<ScalarUDF>,
         object_name: &ObjectName,
         span: Option<datafusion_common::Span>,
         mut args: Vec<Expr>, schema: &DFSchema,
@@ -2194,8 +2219,8 @@ impl SqlToRel<'_> {
             );
         };
         // One empty list, its item typed exactly as the aggregate's.
-        let empty = ScalarValue::List(std::sync::Arc::new(arrow::array::ListArray::new(
-            std::sync::Arc::clone(item),
+        let empty = ScalarValue::List(Arc::new(arrow::array::ListArray::new(
+            Arc::clone(item),
             arrow::buffer::OffsetBuffer::from_lengths([0]),
             arrow::array::new_empty_array(item.data_type()),
             None,
@@ -2224,7 +2249,7 @@ impl SqlToRel<'_> {
             .project(vec![constructed])?
             .build()?;
         Ok(Expr::ScalarSubquery(Subquery {
-            subquery: std::sync::Arc::new(plan),
+            subquery: Arc::new(plan),
             outer_ref_columns: subquery.outer_ref_columns,
             spans: subquery.spans,
         }))
@@ -2245,9 +2270,9 @@ impl SqlToRel<'_> {
     pub(super) fn plan_scalar_subquery_aggregate(
         &self,
         query: &sqlparser::ast::Query,
-        aggregate: std::sync::Arc<AggregateUDF>,
+        aggregate: Arc<AggregateUDF>,
         extra_args: Vec<Expr>,
-        value_wrapper: Option<std::sync::Arc<ScalarUDF>>,
+        value_wrapper: Option<Arc<ScalarUDF>>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, FieldRef)> {
@@ -2265,10 +2290,7 @@ impl SqlToRel<'_> {
         let sub_plan = sub_plan?;
 
         if sub_plan.schema().fields().len() != 1 {
-            return plan_err!(
-                "aggregated subquery must return exactly one column, but got {}",
-                sub_plan.schema().fields().len()
-            );
+            return refusal_err!("42601", "subquery must return only one column");
         }
 
         // SELECT has already resolved ORDER BY against its input, output
@@ -2289,7 +2311,7 @@ impl SqlToRel<'_> {
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
         let (qualifier, field) = sub_plan.schema().qualified_field(0);
         let agg_arg = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        let input_field = std::sync::Arc::clone(&sub_plan.schema().fields()[0]);
+        let input_field = Arc::clone(&sub_plan.schema().fields()[0]);
 
         let agg_arg = match value_wrapper {
             Some(func) => {
@@ -2317,7 +2339,7 @@ impl SqlToRel<'_> {
         // Return as a scalar subquery
         Ok((
             Expr::ScalarSubquery(Subquery {
-                subquery: std::sync::Arc::new(aggregate_plan),
+                subquery: Arc::new(aggregate_plan),
                 outer_ref_columns,
                 spans: Spans::new(),
             }),
@@ -2356,16 +2378,16 @@ impl SqlToRel<'_> {
             self.context_provider
                 .get_function_meta(name)
                 .ok_or_else(|| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                         "Function '{name}' does not support named arguments"
                     )
                 })?;
         let Some(parameter_names) = function.signature().parameter_names.as_deref()
         else {
-            return plan_err!("Function '{name}' does not support named arguments");
+            return refusal_err!("42883", "Function '{name}' does not support named arguments");
         };
         written_argument_positions(parameter_names, arg_names).ok_or_else(|| {
-            plan_datafusion_err!(
+            refusal_datafusion_err!("42883",
                 "a named argument of {name} names no parameter of the function"
             )
         })
@@ -2395,7 +2417,7 @@ impl SqlToRel<'_> {
                     arg_names,
                 )
             }
-            None => plan_err!("Function '{name}' does not support named arguments"),
+            None => refusal_err!("42883", "Function '{name}' does not support named arguments"),
         }
     }
 
@@ -2430,18 +2452,20 @@ impl SqlToRel<'_> {
     /// one-row input is the enclosing query.
     fn set_returning_source_expr(
         &self,
-        name: &str,
+        name_parts: &[String],
         args: Vec<Expr>,
         variadic: bool,
         schema: &DFSchema,
     ) -> Result<Expr> {
+        let name = name_parts.join(".");
+        let name = name.as_str();
         let args = args
             .into_iter()
             .map(|arg| crate::relation::outer_references_of(arg, schema))
             .collect::<Result<Vec<_>>>()?;
         let source = self
             .context_provider
-            .get_table_function_source_with_columns(name, args,
+            .get_table_function_source_with_columns(name_parts, args,
                 variadic,
                 &DFSchema::empty(),
                 &[],
@@ -2481,7 +2505,7 @@ impl SqlToRel<'_> {
             .aggregate(Vec::<Expr>::new(), vec![gathered])?
             .build()?;
         Ok(Expr::Unnest(Unnest::new(Expr::ScalarSubquery(Subquery {
-            subquery: std::sync::Arc::new(rows),
+            subquery: Arc::new(rows),
             outer_ref_columns,
             spans: Spans::new(),
         }))))
@@ -2527,7 +2551,7 @@ impl SqlToRel<'_> {
             | DataType::Struct(_)
             | DataType::Null => Ok(()),
             _ => {
-                plan_err!("unnest() can only be applied to array, struct and null")
+                refusal_err!("42883", "unnest() can only be applied to array, struct and null")
             }
         }
     }
@@ -2539,7 +2563,7 @@ type PlannedArgs = (Vec<Expr>, Vec<Option<String>>);
 /// A scalar function call whose function is chosen and whose arguments are in
 /// its parameters' order.
 struct ScalarCall<'a> {
-    function: std::sync::Arc<ScalarUDF>,
+    function: Arc<ScalarUDF>,
     args: Vec<Expr>,
     /// For a call that names arguments, the parameter position and written
     /// name of each, in written order.
@@ -2564,10 +2588,25 @@ fn carry_routine(planned: Expr, function: &ScalarUDF, arity: usize) -> Expr {
         Expr::ScalarFunction(mut call)
             if call.args.len() == arity && call.func.routine().is_none() =>
         {
-            call.func = std::sync::Arc::new(call.func.as_routine(routine));
+            call.func = Arc::new(call.func.as_routine(routine));
             Expr::ScalarFunction(call)
         }
         planned => planned,
+    }
+}
+
+/// `call`, the planned call of a bound function, through the conversion
+/// `result` of its value, beneath the name the call was given.
+pub(super) fn converted_result(call: Expr, result: Option<Arc<ScalarUDF>>) -> Expr {
+    let Some(result) = result else {
+        return call;
+    };
+    match call {
+        Expr::Alias(mut alias) => {
+            alias.expr = Box::new(converted_result(*alias.expr, Some(result)));
+            Expr::Alias(alias)
+        }
+        call => Expr::ScalarFunction(ScalarFunction::new_udf(result, vec![call])),
     }
 }
 
@@ -3091,7 +3130,9 @@ mod scalar_subquery_aggregate_tests {
         )
         .unwrap_err();
         assert!(
-            error.to_string().contains("OVER and WITHIN GROUP"),
+            error
+                .to_string()
+                .contains("OVER is not supported for ordered-set aggregate array_agg"),
             "{error}"
         );
         let calls = recorder.calls.lock().unwrap();

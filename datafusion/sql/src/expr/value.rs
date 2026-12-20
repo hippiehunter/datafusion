@@ -25,11 +25,12 @@ use arrow::datatypes::{
 use bigdecimal::num_bigint::BigInt;
 use bigdecimal::{BigDecimal, Signed, ToPrimitive};
 use datafusion_common::config::Dialect;
+use datafusion_common::refusal_err;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     DFSchema, DataFusionError, Result, ScalarValue, internal_datafusion_err,
-    not_impl_err, plan_err,
+    not_impl_err,
 };
 use datafusion_expr::expr::{BinaryExpr, Placeholder};
 use datafusion_expr::{Expr, Operator, lit};
@@ -83,9 +84,7 @@ impl SqlToRel<'_> {
             // PostgreSQL `B'0101'` is a bit string.
             Value::SingleQuotedByteStringLiteral(s) => {
                 if let Some(bad) = s.chars().find(|c| !matches!(c, '0' | '1')) {
-                    return plan_err!(
-                        "invalid input syntax for type bit: \"{s}\": \"{bad}\" is not a valid binary digit"
-                    );
+                    return refusal_err!("22P02", "\"{bad}\" is not a valid binary digit");
                 }
                 Ok(bit_string_literal(s))
             }
@@ -115,10 +114,13 @@ impl SqlToRel<'_> {
                 Ok(bit_string_literal(bits))
             }
             Value::HexStringLiteral(s) => {
-                if let Some(v) = try_decode_hex_literal(&s) {
-                    Ok(lit(v))
-                } else {
-                    plan_err!("Invalid HexStringLiteral '{s}'")
+                match s.chars().find(|c| !c.is_ascii_hexdigit()) {
+                    Some(bad) => {
+                        refusal_err!("22P02", "\"{bad}\" is not a valid hexadecimal digit")
+                    }
+                    None => try_decode_hex_literal(&s).map(lit).ok_or_else(|| {
+                        internal_datafusion_err!("hex digits {s} did not decode")
+                    }),
                 }
             }
             Value::DollarQuotedString(s) => Ok(lit(s.value)),
@@ -139,7 +141,7 @@ impl SqlToRel<'_> {
                     "invalid BINARY_DOUBLE literal {text}"
                 ))),
             },
-            _ => plan_err!("Unsupported Value '{value:?}'"),
+            _ => refusal_err!("0A000", "Unsupported Value '{value:?}'"),
         }
     }
 
@@ -242,7 +244,7 @@ impl SqlToRel<'_> {
                             format!("${}", pos + 1),
                             param_data_types.get(pos).cloned(),
                         ))),
-                        None => plan_err!("Unknown placeholder: {param}"),
+                        None => refusal_err!("42P02", "there is no parameter {param}"),
                     }
                 };
             }
@@ -608,8 +610,8 @@ fn parse_compound_interval(
             // Format: "Y-M" e.g., "1-6" -> "1 years 6 months"
             let parts: Vec<&str> = value.split('-').collect();
             if parts.len() != 2 {
-                return plan_err!(
-                    "Invalid YEAR TO MONTH interval format: '{}'. Expected 'Y-M'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
@@ -621,8 +623,8 @@ fn parse_compound_interval(
             // Format: "D H" e.g., "1 12" -> "1 days 12 hours"
             let parts: Vec<&str> = value.split_whitespace().collect();
             if parts.len() != 2 {
-                return plan_err!(
-                    "Invalid DAY TO HOUR interval format: '{}'. Expected 'D H'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
@@ -634,16 +636,16 @@ fn parse_compound_interval(
             // Format: "D H:M" e.g., "1 12:30" -> "1 days 12 hours 30 minutes"
             let space_parts: Vec<&str> = value.splitn(2, ' ').collect();
             if space_parts.len() != 2 {
-                return plan_err!(
-                    "Invalid DAY TO MINUTE interval format: '{}'. Expected 'D H:M'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
             let days = space_parts[0].trim();
             let time_parts: Vec<&str> = space_parts[1].split(':').collect();
             if time_parts.len() != 2 {
-                return plan_err!(
-                    "Invalid DAY TO MINUTE interval format: '{}'. Expected 'D H:M'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
@@ -655,16 +657,16 @@ fn parse_compound_interval(
             // Format: "D H:M:S" or "D H:M:S.f" e.g., "1 12:30:45" -> "1 days 12 hours 30 minutes 45 seconds"
             let space_parts: Vec<&str> = value.splitn(2, ' ').collect();
             if space_parts.len() != 2 {
-                return plan_err!(
-                    "Invalid DAY TO SECOND interval format: '{}'. Expected 'D H:M:S'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
             let days = space_parts[0].trim();
             let time_parts: Vec<&str> = space_parts[1].split(':').collect();
             if time_parts.len() != 3 {
-                return plan_err!(
-                    "Invalid DAY TO SECOND interval format: '{}'. Expected 'D H:M:S'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
@@ -679,8 +681,8 @@ fn parse_compound_interval(
             // Format: "H:M" e.g., "2:30" -> "2 hours 30 minutes"
             let parts: Vec<&str> = value.split(':').collect();
             if parts.len() != 2 {
-                return plan_err!(
-                    "Invalid HOUR TO MINUTE interval format: '{}'. Expected 'H:M'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
@@ -692,8 +694,8 @@ fn parse_compound_interval(
             // Format: "H:M:S" or "H:M:S.f" e.g., "2:30:45" -> "2 hours 30 minutes 45 seconds"
             let parts: Vec<&str> = value.split(':').collect();
             if parts.len() != 3 {
-                return plan_err!(
-                    "Invalid HOUR TO SECOND interval format: '{}'. Expected 'H:M:S'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }
@@ -706,8 +708,8 @@ fn parse_compound_interval(
             // Format: "M:S" or "M:S.f" e.g., "30:45" -> "30 minutes 45 seconds"
             let parts: Vec<&str> = value.split(':').collect();
             if parts.len() != 2 {
-                return plan_err!(
-                    "Invalid MINUTE TO SECOND interval format: '{}'. Expected 'M:S'",
+                return refusal_err!("22007",
+                    "invalid input syntax for type interval: \"{}\"",
                     value
                 );
             }

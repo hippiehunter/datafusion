@@ -18,15 +18,18 @@
 //! [`StringAgg`] accumulator for the `string_agg` function
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem::size_of_val;
+use std::sync::Arc;
 
 use crate::array_agg::ArrayAgg;
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::cast::{
-    as_generic_string_array, as_string_array, as_string_view_array,
+    as_binary_array, as_binary_view_array, as_generic_string_array,
+    as_large_binary_array, as_string_array, as_string_view_array,
 };
 use datafusion_common::{
     Result, ScalarValue, internal_datafusion_err, internal_err, not_impl_err,
@@ -111,6 +114,11 @@ impl StringAgg {
                     TypeSignature::Exact(vec![DataType::Utf8View, DataType::LargeUtf8]),
                     TypeSignature::Exact(vec![DataType::Utf8View, DataType::Null]),
                     TypeSignature::Exact(vec![DataType::Utf8View, DataType::Utf8]),
+                    TypeSignature::Exact(vec![DataType::Binary, DataType::Binary]),
+                    TypeSignature::Exact(vec![DataType::Binary, DataType::Null]),
+                    TypeSignature::Exact(vec![DataType::BinaryView, DataType::BinaryView]),
+                    TypeSignature::Exact(vec![DataType::BinaryView, DataType::Binary]),
+                    TypeSignature::Exact(vec![DataType::BinaryView, DataType::Null]),
                 ],
                 Volatility::Immutable,
             ),
@@ -123,6 +131,18 @@ impl Default for StringAgg {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The field metadata key through which a PostgreSQL host names the
+/// encoding of a character value whose carrier holds the database's own
+/// bytes, a byte string, as a SQL_ASCII database keeps its text.
+const PG_ENCODING_METADATA_KEY: &str = "pg_encoding";
+
+/// Whether `string_agg` over values of `data_type` concatenates byte
+/// strings: `bytea` values, or the text of a database that keeps its text
+/// as raw bytes. Their result is a byte string too.
+fn is_byte_string(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Binary | DataType::BinaryView)
 }
 
 /// If there is no `distinct` and `order by` required by the `string_agg` call, a
@@ -140,8 +160,31 @@ impl AggregateUDFImpl for StringAgg {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::LargeUtf8)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(match arg_types.first() {
+            Some(value) if is_byte_string(value) => DataType::Binary,
+            _ => DataType::LargeUtf8,
+        })
+    }
+
+    /// `string_agg(text, text)` is `text` and `string_agg(bytea, bytea)` is
+    /// `bytea`. Text kept as raw bytes is still `text`, in its encoding;
+    /// neither result is of a domain or carries a type modifier.
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let Some(value) = arg_fields.first() else {
+            return internal_err!("string_agg takes a value and a delimiter");
+        };
+        let data_type = self.return_type(&[value.data_type().clone()])?;
+        let metadata = match value.metadata().get(PG_ENCODING_METADATA_KEY) {
+            Some(encoding) if is_byte_string(&data_type) => HashMap::from([
+                ("pg_type".to_string(), "text".to_string()),
+                (PG_ENCODING_METADATA_KEY.to_string(), encoding.clone()),
+            ]),
+            _ => HashMap::new(),
+        };
+        Ok(Arc::new(
+            Field::new(self.name(), data_type, true).with_metadata(metadata),
+        ))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -153,7 +196,7 @@ impl AggregateUDFImpl for StringAgg {
             Ok(vec![
                 Field::new(
                     format_state_name(args.name, "string_agg"),
-                    DataType::LargeUtf8,
+                    args.return_field.data_type().clone(),
                     true,
                 )
                 .into(),
@@ -171,17 +214,29 @@ impl AggregateUDFImpl for StringAgg {
             );
         };
 
-        let delimiter = if lit.value().is_null() {
-            // If the second argument (the delimiter that joins strings) is NULL, join
-            // on an empty string. (e.g. [a, b, c] => "abc").
-            ""
-        } else if let Some(lit_string) = lit.value().try_as_str() {
-            lit_string.unwrap_or("")
-        } else {
-            return not_impl_err!(
-                "StringAgg not supported for delimiter \"{}\"",
-                lit.value()
-            );
+        let bytes = is_byte_string(acc_args.return_field.data_type());
+        // If the second argument (the delimiter that joins strings) is NULL, join
+        // on an empty string. (e.g. [a, b, c] => "abc").
+        let delimiter = match lit.value() {
+            value if value.is_null() && bytes => Delimiter::Bytes(Vec::new()),
+            value if value.is_null() => Delimiter::Text(String::new()),
+            ScalarValue::Binary(Some(delimiter))
+            | ScalarValue::BinaryView(Some(delimiter))
+                if bytes =>
+            {
+                Delimiter::Bytes(delimiter.clone())
+            }
+            value => match value.try_as_str() {
+                Some(delimiter) if !bytes => {
+                    Delimiter::Text(delimiter.unwrap_or("").to_string())
+                }
+                _ => {
+                    return not_impl_err!(
+                        "StringAgg not supported for delimiter \"{}\"",
+                        lit.value()
+                    );
+                }
+            },
         };
 
         // See comments in `impl AggregateUDFImpl ...` for more detail
@@ -190,7 +245,15 @@ impl AggregateUDFImpl for StringAgg {
 
         if no_order_no_distinct {
             // simple case (more efficient)
-            Ok(Box::new(SimpleStringAggAccumulator::new(delimiter)))
+            Ok(match delimiter {
+                Delimiter::Text(delimiter) => {
+                    Box::new(SimpleStringAggAccumulator::new(&delimiter))
+                        as Box<dyn Accumulator>
+                }
+                Delimiter::Bytes(delimiter) => {
+                    Box::new(SimpleBytesAggAccumulator::new(delimiter))
+                }
+            })
         } else {
             // general case
             let array_agg_acc = self.array_agg.accumulator(AccumulatorArgs {
@@ -229,18 +292,35 @@ impl AggregateUDFImpl for StringAgg {
     }
 }
 
+/// What `string_agg` places between the values it concatenates: text
+/// between text, bytes between byte strings.
+#[derive(Debug)]
+enum Delimiter {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Delimiter {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Text(text) => text.capacity(),
+            Self::Bytes(bytes) => bytes.capacity(),
+        }
+    }
+}
+
 /// StringAgg accumulator for the general case (with order or distinct specified)
 #[derive(Debug)]
 pub(crate) struct StringAggAccumulator {
     array_agg_acc: Box<dyn Accumulator>,
-    delimiter: String,
+    delimiter: Delimiter,
 }
 
 impl StringAggAccumulator {
-    pub fn new(array_agg_acc: Box<dyn Accumulator>, delimiter: &str) -> Self {
+    fn new(array_agg_acc: Box<dyn Accumulator>, delimiter: Delimiter) -> Self {
         Self {
             array_agg_acc,
-            delimiter: delimiter.to_string(),
+            delimiter,
         }
     }
 }
@@ -258,6 +338,35 @@ impl Accumulator for StringAggAccumulator {
                 "Expected a DataType::List while evaluating underlying ArrayAggAccumulator, but got {}",
                 scalar.data_type()
             );
+        };
+
+        if let Delimiter::Bytes(delimiter) = &self.delimiter {
+            let values: Vec<&[u8]> = match list.value_type() {
+                DataType::Binary => {
+                    as_binary_array(list.values())?.iter().flatten().collect()
+                }
+                DataType::LargeBinary => as_large_binary_array(list.values())?
+                    .iter()
+                    .flatten()
+                    .collect(),
+                DataType::BinaryView => as_binary_view_array(list.values())?
+                    .iter()
+                    .flatten()
+                    .collect(),
+                _ => {
+                    return internal_err!(
+                        "Expected elements of a binary type, but got {}",
+                        list.value_type()
+                    );
+                }
+            };
+            if values.is_empty() {
+                return Ok(ScalarValue::Binary(None));
+            }
+            return Ok(ScalarValue::Binary(Some(values.join(delimiter.as_slice()))));
+        }
+        let Delimiter::Text(delimiter) = &self.delimiter else {
+            return internal_err!("string_agg over text has a text delimiter");
         };
 
         let string_arr: Vec<_> = match list.value_type() {
@@ -285,9 +394,7 @@ impl Accumulator for StringAggAccumulator {
             return Ok(ScalarValue::LargeUtf8(None));
         }
 
-        Ok(ScalarValue::LargeUtf8(Some(
-            string_arr.join(&self.delimiter),
-        )))
+        Ok(ScalarValue::LargeUtf8(Some(string_arr.join(delimiter))))
     }
 
     fn size(&self) -> usize {
@@ -407,6 +514,78 @@ impl Accumulator for SimpleStringAggAccumulator {
         self.has_value = false;
 
         Ok(vec![result])
+    }
+
+    fn merge_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.update_batch(values)
+    }
+}
+
+/// [`SimpleStringAggAccumulator`] over byte strings.
+#[derive(Debug)]
+pub(crate) struct SimpleBytesAggAccumulator {
+    delimiter: Vec<u8>,
+    accumulated: Vec<u8>,
+    has_value: bool,
+}
+
+impl SimpleBytesAggAccumulator {
+    fn new(delimiter: Vec<u8>) -> Self {
+        Self {
+            delimiter,
+            accumulated: Vec::new(),
+            has_value: false,
+        }
+    }
+
+    fn append<'a>(&mut self, values: impl Iterator<Item = Option<&'a [u8]>>) {
+        for value in values.flatten() {
+            if self.has_value {
+                self.accumulated.extend_from_slice(&self.delimiter);
+            }
+            self.accumulated.extend_from_slice(value);
+            self.has_value = true;
+        }
+    }
+
+    fn take(&mut self) -> ScalarValue {
+        let result = ScalarValue::Binary(
+            self.has_value
+                .then(|| std::mem::take(&mut self.accumulated)),
+        );
+        self.has_value = false;
+        result
+    }
+}
+
+impl Accumulator for SimpleBytesAggAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let Some(values) = values.first() else {
+            return internal_err!("string_agg takes a value and a delimiter");
+        };
+        match values.data_type() {
+            DataType::Binary => self.append(as_binary_array(values)?.iter()),
+            DataType::LargeBinary => self.append(as_large_binary_array(values)?.iter()),
+            DataType::BinaryView => self.append(as_binary_view_array(values)?.iter()),
+            other => {
+                return internal_err!(
+                    "string_agg over byte strings found a value of {other}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(self.take())
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.delimiter.capacity() + self.accumulated.capacity()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.take()])
     }
 
     fn merge_batch(&mut self, values: &[ArrayRef]) -> Result<()> {

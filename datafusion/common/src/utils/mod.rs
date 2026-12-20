@@ -942,7 +942,7 @@ pub fn get_available_parallelism() -> usize {
 /// let err = my_function(&args).unwrap_err();
 /// assert_eq!(
 ///     err.strip_backtrace(),
-///     "Execution error: my_function function requires 2 arguments, got 1"
+///     "External error: my_function function requires 2 arguments, got 1"
 /// );
 /// // Calling the function with 2 arguments works great
 /// let args = vec![ScalarValue::Int32(Some(10)), ScalarValue::Int32(Some(20))];
@@ -954,7 +954,8 @@ pub fn take_function_args<const N: usize, T>(
 ) -> Result<[T; N]> {
     let args = args.into_iter().collect::<Vec<_>>();
     args.try_into().map_err(|v: Vec<T>| {
-        _exec_datafusion_err!(
+        crate::refusal_datafusion_err!(
+            "42883",
             "{} function requires {} {}, got {}",
             function_name,
             N,

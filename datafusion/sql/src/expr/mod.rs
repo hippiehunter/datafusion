@@ -33,6 +33,7 @@ use datafusion_common::{
     DFSchema, Result, ScalarValue, Span, internal_datafusion_err, internal_err,
     not_impl_err, plan_datafusion_err, plan_err, sqlstate_datafusion_err,
 };
+use datafusion_common::refusal_err;
 
 use datafusion_common::Diagnostic;
 
@@ -177,8 +178,10 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        let (left_start_sql, left_end_sql) = Self::extract_pg_overlaps_period(left)?;
-        let (right_start_sql, right_end_sql) = Self::extract_pg_overlaps_period(right)?;
+        let (left_start_sql, left_end_sql) =
+            Self::extract_pg_overlaps_period(left, "left")?;
+        let (right_start_sql, right_end_sql) =
+            Self::extract_pg_overlaps_period(right, "right")?;
 
         let left_end_is_interval = matches!(left_end_sql, SQLExpr::Interval(_));
         let right_end_is_interval = matches!(right_end_sql, SQLExpr::Interval(_));
@@ -293,13 +296,21 @@ impl SqlToRel<'_> {
         Ok(group)
     }
 
-    fn extract_pg_overlaps_period(expr: &SQLExpr) -> Result<(&SQLExpr, &SQLExpr)> {
+    /// The start and end of the period on the `side` ("left" or "right") of
+    /// an OVERLAPS expression.
+    fn extract_pg_overlaps_period<'a>(
+        expr: &'a SQLExpr,
+        side: &str,
+    ) -> Result<(&'a SQLExpr, &'a SQLExpr)> {
         match expr {
-            SQLExpr::Nested(inner, _) => Self::extract_pg_overlaps_period(inner.as_ref()),
+            SQLExpr::Nested(inner, _) => {
+                Self::extract_pg_overlaps_period(inner.as_ref(), side)
+            }
             SQLExpr::Tuple(values, _) => {
                 if values.len() != 2 {
-                    return plan_err!(
-                        "OVERLAPS requires tuple arguments with exactly two elements"
+                    return refusal_err!(
+                        "42601",
+                        "wrong number of parameters on {side} side of OVERLAPS expression"
                     );
                 }
                 Ok((&values[0], &values[1]))
@@ -480,7 +491,7 @@ impl SqlToRel<'_> {
             BinaryOperator::Gt => Operator::Gt,
             BinaryOperator::GtEq => Operator::GtEq,
             other => {
-                return plan_err!(
+                return refusal_err!("42809",
                     "the operator {other} does not compare with ANY, SOME or ALL"
                 );
             }
@@ -501,7 +512,7 @@ impl SqlToRel<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         if elements.is_empty() {
-            return plan_err!("a quantified comparison list has no element");
+            return refusal_err!("42601", "a quantified comparison list has no element");
         }
         // An array as the list's one element, beside an operand that is not
         // an array, is quantified over by its elements, as `op ANY (array)`
@@ -1589,19 +1600,19 @@ impl SqlToRel<'_> {
                         PlannerResult::Original(original) => (timestamp, zone) = original,
                     }
                 }
-                // `x AT TIME ZONE z` is `timezone(z, x)` when the catalog
-                // provides that function; otherwise a cast to a zoned
-                // timestamp type.
-                if let Some(timezone) =
-                    self.context_provider.get_function_meta("timezone")
-                {
-                    return self.sql_syntax_call(
-                        SqlSyntaxCall::AtTimeZone,
-                        Expr::ScalarFunction(ScalarFunction::new_udf(
-                            timezone,
-                            vec![zone, timestamp],
-                        )),
-                    );
+                // `x AT TIME ZONE z` is PostgreSQL's grammar call
+                // `pg_catalog.timezone(z, x)` when the catalog provides that
+                // function, bound like any call, so an untyped zone takes the
+                // type of the declaration it selects; otherwise a cast to a
+                // zoned timestamp type.
+                if self.context_provider.get_function_meta("timezone").is_some() {
+                    let call = self.grammar_call(
+                        "timezone",
+                        vec![zone, timestamp],
+                        None,
+                        schema,
+                    )?;
+                    return self.sql_syntax_call(SqlSyntaxCall::AtTimeZone, call);
                 }
                 Ok(Expr::Cast(Cast::new(
                     Box::new(timestamp),
@@ -1929,7 +1940,7 @@ impl SqlToRel<'_> {
 
         // Validate: either all are assignments or none are
         if assignment_count > 0 && assignment_count != values.len() {
-            return plan_err!(
+            return refusal_err!("42601",
                 "Cannot mix named and unnamed fields in STRUCT. Found {} named fields and {} unnamed fields",
                 assignment_count,
                 values.len() - assignment_count
@@ -1954,7 +1965,7 @@ impl SqlToRel<'_> {
                         let field_name = match left.as_ref() {
                             SQLExpr::Identifier(id) => id.value.clone(),
                             _ => {
-                                return plan_err!(
+                                return refusal_err!("42601",
                                     "Expected identifier on left side of := in STRUCT"
                                 );
                             }
@@ -1962,7 +1973,7 @@ impl SqlToRel<'_> {
 
                         // Check for duplicate field names
                         if !field_names.insert(field_name.clone()) {
-                            return plan_err!(
+                            return refusal_err!("42701",
                                 "Duplicate field name '{}' in STRUCT",
                                 field_name
                             );
@@ -1979,7 +1990,7 @@ impl SqlToRel<'_> {
                         )?);
                     } else {
                         // This should never happen due to our validation above
-                        return plan_err!(
+                        return refusal_err!("42601",
                             "Expected assignment operator := in named STRUCT syntax"
                         );
                     }
@@ -2075,14 +2086,19 @@ impl SqlToRel<'_> {
             over: false,
             resolved: None,
         };
-        let (function, args) = match self.bind_routine_call(
+        let (function, args, result) = match self.bind_routine_call(
             &name_parts,
             &mut call,
             &argument_names,
             schema,
         )? {
             None => return Ok(PlannerResult::Original(call.args)),
-            Some(BoundCall::Function { function, args, .. }) => (function, args),
+            Some(BoundCall::Function {
+                function,
+                args,
+                result,
+                ..
+            }) => (function, args, result),
             Some(_) => {
                 return internal_err!("{} is not a scalar function", call.name);
             }
@@ -2100,7 +2116,7 @@ impl SqlToRel<'_> {
                 Expr::ScalarFunction(ScalarFunction::new_udf(function, args))
             }
         };
-        Ok(PlannerResult::Planned(call))
+        Ok(PlannerResult::Planned(function::converted_result(call, result)))
     }
 
     /// [`Self::bind_grammar_call`], or, where the provider binds no such
@@ -2351,11 +2367,11 @@ impl SqlToRel<'_> {
                         self.sql_expr_to_logical_expr(first, schema, planner_context)?;
                     Ok(vec![arg, to_trim])
                 } else {
-                    plan_err!("TRIM CHARACTERS cannot be empty")
+                    refusal_err!("42601", "TRIM CHARACTERS cannot be empty")
                 }
             }
             (Some(_), Some(_)) => {
-                plan_err!("Both TRIM and TRIM CHARACTERS cannot be specified")
+                refusal_err!("42601", "Both TRIM and TRIM CHARACTERS cannot be specified")
             }
             (None, None) => Ok(vec![arg]),
         }?;
@@ -2694,7 +2710,7 @@ impl SqlToRel<'_> {
 
         let mut cast = Expr::ScalarFunction(ScalarFunction::new_udf(fun, vec![arg]));
         for planner in self.context_provider.get_expr_planners() {
-            cast = planner.mark_planned_cast(cast);
+            cast = planner.mark_planned_cast(cast)?;
         }
         Ok(cast)
     }
@@ -2921,7 +2937,7 @@ impl SqlToRel<'_> {
                             | Expr::Literal(ScalarValue::UInt32(Some(0)), _)
                             | Expr::Literal(ScalarValue::UInt64(Some(0)), _)
                     ) {
-                        return plan_err!("Array slice stride cannot be zero");
+                        return refusal_err!("2202E", "Array slice stride cannot be zero");
                     }
                     accesses.push(ChainAccess::Field(GetFieldAccess::ListRange {
                         start: Box::new(start),

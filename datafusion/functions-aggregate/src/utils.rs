@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::Schema;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err, plan_err};
+use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
@@ -46,16 +47,17 @@ pub(crate) fn validate_percentile_expr(
     fn_name: &str,
 ) -> Result<f64> {
     let scalar_value = get_scalar_value(expr).map_err(|_e| {
-        DataFusionError::Plan(format!(
+        refusal_datafusion_err!(
+            "0A000",
             "Percentile value for '{fn_name}' must be a literal"
-        ))
+        )
     })?;
 
     let percentile = match scalar_value {
         ScalarValue::Float32(Some(value)) => value as f64,
         ScalarValue::Float64(Some(value)) => value,
         sv => {
-            return plan_err!(
+            return refusal_err!("42804",
                 "Percentile value for '{fn_name}' must be Float32 or Float64 literal (got data type {})",
                 sv.data_type()
             );
@@ -64,8 +66,9 @@ pub(crate) fn validate_percentile_expr(
 
     // Ensure the percentile is between 0 and 1.
     if !(0.0..=1.0).contains(&percentile) {
-        return plan_err!(
-            "Percentile value must be between 0.0 and 1.0 inclusive, {percentile} is invalid"
+        return refusal_err!(
+            "22003",
+            "percentile value {percentile} is not between 0 and 1"
         );
     }
     Ok(percentile)

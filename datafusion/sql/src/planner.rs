@@ -31,6 +31,7 @@ use crate::relation::model::ModelScope;
 use crate::utils::make_decimal_type;
 use arrow::datatypes::*;
 use datafusion_common::TableReference;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::config::SqlParserOptions;
 use datafusion_common::datatype::{DataTypeExt, FieldExt};
 use datafusion_common::error::{add_possible_columns_to_diag, sqlstate_datafusion_err};
@@ -39,8 +40,7 @@ use datafusion_common::{
 };
 use datafusion_common::{
     DFSchemaRef, Diagnostic, SchemaError, field_not_found, internal_err,
-    plan_datafusion_err,
-};
+    };
 use datafusion_expr::Expr;
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 use datafusion_expr::utils::find_column_exprs;
@@ -1212,9 +1212,9 @@ impl<'a> SqlToRel<'a> {
             DataFusionError::SchemaError(ref err, _)
                 if matches!(**err, SchemaError::FieldNotFound { .. }) =>
             {
-                plan_datafusion_err!(
-                    "Column reference is not allowed in the DEFAULT expression : {}",
-                    e
+                refusal_datafusion_err!(
+                    "0A000",
+                    "cannot use column reference in DEFAULT expression"
                 )
             }
             _ => e,
@@ -1532,7 +1532,7 @@ impl<'a> SqlToRel<'a> {
                 let inner_field = self.convert_data_type_to_field(inner_sql_type)?;
                 if let Some(array_size) = maybe_array_size {
                     let array_size: i32 = (*array_size).try_into().map_err(|_| {
-                        plan_datafusion_err!(
+                        refusal_datafusion_err!("42601",
                             "Array size must be a positive 32 bit integer, got {array_size}"
                         )
                     })?;
@@ -1602,7 +1602,7 @@ impl<'a> SqlToRel<'a> {
             | SQLDataType::Varchar2(length)
             | SQLDataType::Nvarchar2(length) => {
                 match (length, self.options.support_varchar_with_length) {
-                    (Some(_), false) => plan_err!(
+                    (Some(_), false) => refusal_err!("0A000",
                         "does not support Varchar with length, \
                     please set `support_varchar_with_length` to be true"
                     ),
@@ -1770,7 +1770,7 @@ impl<'a> SqlToRel<'a> {
                             "VARCHAR" | "STRING" | "TEXT" => DataType::Utf8,
                             "BOOLEAN" | "BOOL" => DataType::Boolean,
                             "DATE" => DataType::Date32,
-                            _ => return plan_err!("Unknown or unsupported type '{}' in ROW type definition", field_type_str)
+                            _ => return refusal_err!("42704", "type \"{}\" does not exist", field_type_str)
                         };
                         fields.push(Field::new(field_name, data_type, true));
                     } else {
@@ -1920,7 +1920,7 @@ pub fn object_name_to_table_reference(
         .into_iter()
         .map(|object_name_part| {
             object_name_part.as_ident().cloned().ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42601",
                     "Expected identifier, but found: {:?}",
                     object_name_part
                 )
@@ -1995,10 +1995,10 @@ pub(crate) fn idents_to_table_reference(
             let catalog = taker.take();
             Ok(TableReference::full(catalog, schema, table))
         }
-        _ => plan_err!(
-            "Unsupported compound identifier '{}'. Expected 1, 2 or 3 parts, got {}",
-            taker,
-            taker.len()
+        _ => refusal_err!(
+            "42601",
+            "improper qualified name (too many dotted names): {}",
+            taker
         ),
     }
 }
@@ -2027,7 +2027,7 @@ pub fn object_name_to_qualifier(
                     )
                 })
                 .ok_or_else(|| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42601",
                         "Expected identifier, but found: {:?}",
                         object_name_part
                     )
@@ -2167,14 +2167,14 @@ fn expr_to_i64(expr: &sqlparser::ast::Expr) -> Result<i64> {
             ..
         }) => n
             .parse::<i64>()
-            .map_err(|e| plan_datafusion_err!("Invalid identity value: {e}")),
-        sqlparser::ast::Expr::Value(_) => plan_err!("Expected numeric identity value"),
+            .map_err(|e| refusal_datafusion_err!("22003", "Invalid identity value: {e}")),
+        sqlparser::ast::Expr::Value(_) => refusal_err!("42601", "Expected numeric identity value"),
         sqlparser::ast::Expr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus,
             expr,
             ..
         } => Ok(-expr_to_i64(expr)?),
-        _ => plan_err!("Expected numeric identity value"),
+        _ => refusal_err!("42601", "Expected numeric identity value"),
     }
 }
 

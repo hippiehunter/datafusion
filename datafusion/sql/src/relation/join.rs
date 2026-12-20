@@ -18,9 +18,9 @@
 use crate::planner::{PlannerContext, SqlToRel};
 use arrow::datatypes::DataType;
 use datafusion_common::error::sqlstate_datafusion_err_with_detail;
+use datafusion_common::refusal_datafusion_err;
 use datafusion_common::{
-    Column, Result, TableReference, not_impl_err, plan_datafusion_err,
-    sqlstate_datafusion_err,
+    Column, Result, TableReference, not_impl_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::type_coercion::binary::comparison_coercion;
@@ -209,7 +209,7 @@ impl SqlToRel<'_> {
                 }
                 parts[0]
                     .as_ident()
-                    .ok_or_else(|| plan_datafusion_err!("Expected identifier in USING clause"))
+                    .ok_or_else(|| refusal_datafusion_err!("42601", "Expected identifier in USING clause"))
                     .map(|ident| self.ident_normalizer.normalize(ident.clone()))
             })
             .collect()
@@ -269,7 +269,7 @@ impl SqlToRel<'_> {
                 left_type.clone()
             } else {
                 comparison_coercion(&left_type, &right_type).ok_or_else(|| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42804",
                         "JOIN/USING types {left_type} and {right_type} cannot be matched"
                     )
                 })?

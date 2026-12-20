@@ -58,6 +58,7 @@ use crate::{
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion_common::cse::{NormalizeEq, Normalizeable};
+use datafusion_common::refusal_err;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::format::ExplainFormat;
 use datafusion_common::metadata::{FieldMetadata, check_metadata_with_storage_equal};
@@ -3081,10 +3082,9 @@ impl RecursiveQuery {
         let rows = static_term.schema();
         let stepped = recursive_term.schema();
         if rows.fields().len() != stepped.fields().len() {
-            return plan_err!(
-                "Non-recursive term and recursive term must have the same number of columns ({} != {})",
-                rows.fields().len(),
-                stepped.fields().len()
+            return refusal_err!(
+                "42601",
+                "each UNION query must have the same number of columns"
             );
         }
         let fields = rows
@@ -3604,7 +3604,7 @@ impl Filter {
         if let Ok(predicate_type) = predicate.get_type(input.schema())
             && !Filter::is_allowed_filter_type(&predicate_type)
         {
-            return plan_err!(
+            return refusal_err!("42804",
                 "Cannot create filter with non-boolean predicate '{predicate}' returning {predicate_type}"
             );
         }
@@ -3775,7 +3775,7 @@ impl Window {
                         && wf.params.filter.is_some()
             )
         }) {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "FILTER clause can only be used with aggregate window functions. Found in '{e}'"
             );
         }
@@ -4172,7 +4172,7 @@ impl Union {
                     cols.iter_mut().find(|(name, _)| name == field.name())
                 {
                     if !loose_types && *data_type != field.data_type() {
-                        return plan_err!(
+                        return refusal_err!("42804",
                             "Found different types for field {}",
                             field.name()
                         );
@@ -4238,11 +4238,9 @@ impl Union {
         let fields_count = first_schema.fields().len();
         for input in inputs.iter().skip(1) {
             if fields_count != input.schema().fields().len() {
-                return plan_err!(
-                    "UNION queries have different number of columns: \
-                    left has {} columns whereas right has {} columns",
-                    fields_count,
-                    input.schema().fields().len()
+                return refusal_err!(
+                    "42601",
+                    "each UNION query must have the same number of columns"
                 );
             }
         }
@@ -4267,9 +4265,9 @@ impl Union {
                         first_field.data_type(),
                         |acc, field| {
                             if acc != field.data_type() {
-                                return plan_err!(
-                                    "UNION field {i} have different type in inputs: \
-                                    left has {} whereas right has {}",
+                                return refusal_err!(
+                                    "42804",
+                                    "UNION types {} and {} cannot be matched",
                                     first_field.data_type(),
                                     field.data_type()
                                 );
@@ -4637,7 +4635,7 @@ impl DistinctOn {
         input: Arc<LogicalPlan>,
     ) -> Result<Self> {
         if on_expr.is_empty() {
-            return plan_err!("No `ON` expressions provided");
+            return refusal_err!("42601", "No `ON` expressions provided");
         }
 
         let normalized = normalize_cols(on_expr, input.as_ref())?;

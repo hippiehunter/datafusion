@@ -25,7 +25,8 @@ use arrow::{
     compute::kernels::cast,
     datatypes::{DataType, Field},
 };
-use datafusion_common::{Result, ScalarValue, downcast_value, not_impl_err, plan_err};
+use datafusion_common::{Result, ScalarValue, downcast_value, not_impl_err};
+use datafusion_common::refusal_err;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Documentation, GroupsAccumulator, Signature,
     Volatility,
@@ -207,7 +208,7 @@ impl AggregateUDFImpl for VariancePopulation {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("Variance requires numeric input types");
+            return refusal_err!("42883", "Variance requires numeric input types");
         }
 
         Ok(DataType::Float64)

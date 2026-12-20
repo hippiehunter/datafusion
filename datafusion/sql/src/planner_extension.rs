@@ -25,7 +25,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::error::{
     FunctionCallFailure, FunctionCallFailureKind, function_call_err,
-    sqlstate_datafusion_err,
+    sqlstate_datafusion_err, sqlstate_datafusion_err_with_detail,
 };
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
@@ -72,6 +72,10 @@ pub enum BoundCall {
         /// For a call that names arguments, the parameter position and
         /// written name of each argument, in written order.
         written: Option<Vec<(usize, Option<String>)>>,
+        /// A function of one argument the call's value goes through: the
+        /// conversion of the function's result to the carrier the database
+        /// gives the result's type.
+        result: Option<Arc<ScalarUDF>>,
     },
     /// A call of a set-returning function, which
     /// [`ContextProvider::plan_set_returning_function`] expands, with the
@@ -623,13 +627,6 @@ pub trait ContextProvider {
         not_impl_err!("CREATE TABLE ... AS EXECUTE is not supported")
     }
 
-    /// Provider-specific error identity for a duplicate column introduced by
-    /// `CREATE TABLE ... LIKE`. The default remains a normal planning error;
-    /// database embeddings can preserve their wire-level error classification.
-    fn create_table_like_duplicate_column_error(&self, name: &str) -> DataFusionError {
-        DataFusionError::Plan(format!("column \"{name}\" specified more than once"))
-    }
-
     /// The type of a column declared without one, which its generation
     /// expression determines (Oracle's virtual column `c [GENERATED ALWAYS]
     /// AS (expr)`): `expression` is that expression bound over the table's
@@ -724,9 +721,12 @@ pub trait ContextProvider {
     /// Error identity for attaching `TABLESAMPLE` to a CTE or another
     /// non-physical relation.
     fn table_sample_source_error(&self, name: &TableReference) -> DataFusionError {
-        DataFusionError::Plan(format!(
-            "TABLESAMPLE clause can only be applied to physical tables, not \"{name}\""
-        ))
+        sqlstate_datafusion_err(
+            "42809",
+            format!(
+                "TABLESAMPLE clause can only be applied to tables and materialized views, not \"{name}\""
+            ),
+        )
     }
 
     /// Resolve an unquoted SQL column identifier against a provider-owned
@@ -800,12 +800,14 @@ pub trait ContextProvider {
     /// Getter for a table function whose anonymous record shape is supplied
     /// by the call site's `AS (name type, ...)` column definition list.
     /// `variadic` says the call writes its last argument `VARIADIC`.
+    /// `name_parts` are the parts of the written name, each as the dialect
+    /// folds it, a quoted part whole: a part may itself contain a `.`.
     /// In a stored definition, record the selected SQL name, overload and
     /// coerced arguments in `definition`. The name of the FROM item itself
     /// remains the written function name.
     fn get_table_function_source_with_columns(
         &self,
-        _name: &str,
+        _name_parts: &[String],
         _args: Vec<Expr>,
         _variadic: bool,
         _argument_schema: &DFSchema,
@@ -815,20 +817,22 @@ pub trait ContextProvider {
         not_impl_err!("Table Functions are not supported")
     }
 
-    /// Whether `name` is a set-returning function: a call that produces rows
-    /// rather than one value, wherever it is written. The planner asks by
-    /// name alone, before any argument is planned.
-    fn is_set_returning_function(&self, _name: &str) -> bool {
+    /// Whether the function written `name_parts` is a set-returning function:
+    /// a call that produces rows rather than one value, wherever it is
+    /// written. The planner asks by name alone, before any argument is
+    /// planned.
+    fn is_set_returning_function(&self, _name_parts: &[String]) -> bool {
         false
     }
 
-    /// Whether the call of `name` with `args`, planned against `schema`, is
-    /// a call of the set-returning function [`Self::is_set_returning_function`]
-    /// answered for. A name can also be a function the arguments select in
-    /// its place, which the call then plans as.
+    /// Whether the call of the function written `name_parts` with `args`,
+    /// planned against `schema`, is a call of the set-returning function
+    /// [`Self::is_set_returning_function`] answered for. A name can also be a
+    /// function the arguments select in its place, which the call then plans
+    /// as.
     fn set_returning_function_takes(
         &self,
-        _name: &str,
+        _name_parts: &[String],
         _args: &[Expr],
         _schema: &DFSchema,
     ) -> Result<bool> {
@@ -844,9 +848,11 @@ pub trait ContextProvider {
     /// call to [`Self::get_table_function_source_with_columns`].
     /// For a FROM call retained in a definition, record the SQL binding
     /// in `definition` before expanding it into execution expressions.
+    /// `name_parts` are the parts of the written name, as for
+    /// [`Self::get_table_function_source_with_columns`].
     fn plan_set_returning_function(
         &self,
-        _name: &str,
+        _name_parts: &[String],
         _args: &[Expr],
         _variadic: bool,
         _schema: &DFSchema,
@@ -1286,10 +1292,13 @@ pub trait ContextProvider {
         table_name: &str,
         column: &str,
     ) -> DataFusionError {
-        DataFusionError::Plan(format!(
-            "cannot insert a non-DEFAULT value into column \"{column}\" of relation \
-             \"{table_name}\""
-        ))
+        sqlstate_datafusion_err_with_detail(
+            "428C9",
+            format!("cannot insert a non-DEFAULT value into column \"{column}\""),
+            format!(
+                "Column \"{column}\" of relation \"{table_name}\" is a generated column."
+            ),
+        )
     }
 
     /// Gantry: construct the host's error for a statement that writes a
@@ -1302,11 +1311,15 @@ pub trait ContextProvider {
         column: &str,
         insert: bool,
     ) -> DataFusionError {
-        DataFusionError::Plan(if insert {
-            format!("cannot insert a non-DEFAULT value into column \"{column}\"")
-        } else {
-            format!("column \"{column}\" can only be updated to DEFAULT")
-        })
+        sqlstate_datafusion_err_with_detail(
+            "428C9",
+            if insert {
+                format!("cannot insert a non-DEFAULT value into column \"{column}\"")
+            } else {
+                format!("column \"{column}\" can only be updated to DEFAULT")
+            },
+            format!("Column \"{column}\" is an identity column defined as GENERATED ALWAYS."),
+        )
     }
 
     /// Gantry: the attribute names of the object type of `value`, in order,
@@ -1331,9 +1344,10 @@ pub trait ContextProvider {
                 verb,
                 view_name,
                 column,
-            } => DataFusionError::Plan(format!(
-                "cannot {verb} column \"{column}\" of view \"{view_name}\""
-            )),
+            } => sqlstate_datafusion_err(
+                "0A000",
+                format!("cannot {verb} column \"{column}\" of view \"{view_name}\""),
+            ),
         }
     }
 
@@ -1870,8 +1884,10 @@ pub trait ExprPlanner: Debug + Send + Sync {
 
     /// Preserve the provenance of a written cast already lowered by the
     /// SQL planner itself, rather than claimed through [`Self::plan_cast`].
-    fn mark_planned_cast(&self, planned: Expr) -> Expr {
-        planned
+    /// A planner that reads the cast's operand while the statement is
+    /// planned refuses the cast here with the operand's error.
+    fn mark_planned_cast(&self, planned: Expr) -> Result<Expr> {
+        Ok(planned)
     }
 
     /// Plan an `INTERVAL` literal or expression, such as

@@ -29,7 +29,8 @@ use arrow::{
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_common::{Result, internal_err};
+use datafusion_common::refusal_err;
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::ExprProperties;
 use datafusion_expr::statistics::Distribution::{
@@ -198,7 +199,7 @@ pub fn negative(
         && !is_interval(&data_type)
         && !is_timestamp(&data_type)
     {
-        plan_err!("Negation only supports numeric, interval and timestamp types")
+        refusal_err!("42883", "Negation only supports numeric, interval and timestamp types")
     } else {
         Ok(Arc::new(NegativeExpr::new(arg)))
     }
@@ -392,7 +393,13 @@ mod tests {
     fn test_negation_invalid_types() -> Result<()> {
         let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
         let expr = negative(col("a", &schema)?, &schema).unwrap_err();
-        matches!(expr, DataFusionError::Plan(_));
+        let DataFusionError::External(refusal) = expr else {
+            panic!("negating text is a typed refusal");
+        };
+        let refusal = refusal
+            .downcast_ref::<datafusion_common::DataFusionSqlStateError>()
+            .expect("a SQLSTATE refusal");
+        assert_eq!(refusal.sqlstate, "42883");
         Ok(())
     }
 

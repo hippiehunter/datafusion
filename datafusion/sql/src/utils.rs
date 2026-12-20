@@ -23,12 +23,12 @@ use arrow::datatypes::{
     DataType, DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DECIMAL_DEFAULT_SCALE,
 };
 use datafusion_common::error::sqlstate_datafusion_err;
+use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use datafusion_common::{
-    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, plan_err,
-    Column, DFSchema, DFSchemaRef, Diagnostic, HashMap, HashSet, Location, Result, Span,
+    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, Column, DFSchema, DFSchemaRef, Diagnostic, HashMap, HashSet, Location, Result, Span,
 };
 use datafusion_expr::arguments::check_argument_notation;
 use datafusion_expr::builder::get_struct_unnested_columns;
@@ -330,7 +330,7 @@ pub(crate) fn make_decimal_type(
     let (written_precision, written_scale) = match (precision, scale) {
         (Some(p), s) => (p, s.unwrap_or(0)),
         (None, Some(_)) => {
-            return plan_err!("Cannot specify only scale for decimal data type");
+            return refusal_err!("42601", "Cannot specify only scale for decimal data type");
         }
         (None, None) => (
             u64::from(DECIMAL128_MAX_PRECISION),
@@ -346,7 +346,7 @@ pub(crate) fn make_decimal_type(
                 && scale.unsigned_abs() <= *precision
         });
     let Some((precision, scale)) = declared else {
-        return plan_err!(
+        return refusal_err!("22023",
             "Decimal(precision = {written_precision}, scale = {written_scale}) should satisfy `0 < precision <= 76`, and `scale <= precision`."
         );
     };

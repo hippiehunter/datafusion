@@ -27,7 +27,8 @@ use arrow::array::Float64Array;
 use arrow::datatypes::FieldRef;
 use arrow::{array::ArrayRef, datatypes::DataType, datatypes::Field};
 use datafusion_common::{Result, internal_err, not_impl_err};
-use datafusion_common::{ScalarValue, plan_err};
+use datafusion_common::refusal_err;
+use datafusion_common::ScalarValue;
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
@@ -259,7 +260,7 @@ impl AggregateUDFImpl for StddevPop {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("StddevPop requires numeric input types");
+            return refusal_err!("42883", "StddevPop requires numeric input types");
         }
 
         Ok(DataType::Float64)

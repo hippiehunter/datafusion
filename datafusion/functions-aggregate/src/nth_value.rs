@@ -27,6 +27,7 @@ use arrow::array::{ArrayRef, AsArray, StructArray, new_empty_array};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields};
 
 use datafusion_common::utils::{SingleRowListArrayBuilder, get_row_at_idx};
+use datafusion_common::refusal_err;
 use datafusion_common::{
     Result, ScalarValue, assert_or_internal_err, exec_err, not_impl_err,
 };
@@ -134,7 +135,7 @@ impl AggregateUDFImpl for NthValueAgg {
     /// nullable.
     fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
         let [input, _] = arg_fields else {
-            return exec_err!(
+            return refusal_err!("42883",
                 "{} takes two arguments, got {}",
                 self.name(),
                 arg_fields.len()

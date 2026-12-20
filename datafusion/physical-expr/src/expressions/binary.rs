@@ -835,7 +835,7 @@ impl BinaryExpr {
                 let r = ScalarValue::try_from_array(right.as_ref(), i)?;
                 let value = match (extract_date32_scalar(&l), extract_date32_scalar(&r)) {
                     (Some(l), Some(r)) => l.checked_sub(r).ok_or_else(|| {
-                        ArrowError::ComputeError("Date subtraction overflow".to_string())
+                        ArrowError::ArithmeticOverflow("Date subtraction overflow".to_string())
                     })?,
                     _ => return Ok(None),
                 };

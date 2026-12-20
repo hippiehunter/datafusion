@@ -315,16 +315,16 @@ impl ContextProvider for MockContextProvider {
         }))
     }
 
-    fn is_set_returning_function(&self, name: &str) -> bool {
+    fn is_set_returning_function(&self, name_parts: &[String]) -> bool {
         self.state
             .row_stream_function
             .as_ref()
-            .is_some_and(|udf| udf.name() == name)
+            .is_some_and(|udf| name_parts == [udf.name()])
     }
 
     fn plan_set_returning_function(
         &self,
-        name: &str,
+        name_parts: &[String],
         args: &[Expr],
         _variadic: bool,
         _schema: &datafusion_common::DFSchema,
@@ -335,7 +335,7 @@ impl ContextProvider for MockContextProvider {
             .state
             .row_stream_function
             .as_ref()
-            .filter(|udf| udf.name() == name)
+            .filter(|udf| name_parts == [udf.name()])
             .map(|udf| {
                 datafusion_sql::planner::SetReturningColumns::Rows(
                     udf.call(args.to_vec()),

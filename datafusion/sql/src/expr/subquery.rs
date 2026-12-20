@@ -17,11 +17,11 @@
 
 use crate::planner::{PlannerContext, PlannerResult, SqlToRel};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, Diagnostic, Result, ScalarValue, Span, Spans, not_impl_err,
-    plan_err,
-};
+    };
 use datafusion_expr::expr::{
     Case, Exists, InSubquery, QuantifiedSource, ROW_IN_SUBLINK, SUBLINK_METADATA_KEY,
 };
@@ -154,6 +154,7 @@ impl SqlToRel<'_> {
         self.validate_single_column(
             &sub_plan,
             &spans,
+            "subquery has too many columns",
             "Too many columns! The subquery should only return one column",
             "Select only one column in the subquery",
         )?;
@@ -238,6 +239,7 @@ impl SqlToRel<'_> {
         self.validate_single_column(
             &sub_plan,
             &spans,
+            "subquery must return only one column",
             "Too many columns! The subquery should only return one column",
             "Select only one column in the subquery",
         )?;
@@ -296,6 +298,7 @@ impl SqlToRel<'_> {
         self.validate_single_column(
             &sub_plan,
             &spans,
+            "subquery has too many columns",
             "Too many columns! The subquery should only return one column",
             "Select only one column in the subquery",
         )?;
@@ -362,6 +365,7 @@ impl SqlToRel<'_> {
         self.validate_single_column(
             &sub_plan,
             &spans,
+            "subquery has too many columns",
             "Too many columns! The subquery should only return one column",
             "Select only one column in the subquery",
         )?;
@@ -401,10 +405,14 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         let sub_schema = Arc::clone(sub_plan.schema());
         if row.len() != sub_schema.fields().len() {
-            return plan_err!(
-                "subquery has {} columns but the row being compared has {}",
-                sub_schema.fields().len(),
-                row.len()
+            return refusal_err!(
+                "42601",
+                "subquery has too {} columns",
+                if row.len() > sub_schema.fields().len() {
+                    "few"
+                } else {
+                    "many"
+                }
             );
         }
         // The row's elements are outer expressions: plan them against the
@@ -494,19 +502,21 @@ impl SqlToRel<'_> {
         not_impl_err!("Row constructor not supported by ExprPlanner: {args:?}")
     }
 
+    /// Refuse a subquery that returns more than one column where one is
+    /// compared or read, with PostgreSQL's `refusal` and a diagnostic that
+    /// points at the extra columns.
     fn validate_single_column(
         &self,
         sub_plan: &LogicalPlan,
         spans: &Spans,
+        refusal: &str,
         error_message: &str,
         help_message: &str,
     ) -> Result<()> {
         if sub_plan.schema().fields().len() > 1 {
-            let sub_schema = sub_plan.schema();
-            let field_names = sub_schema.field_names();
             let diagnostic =
                 self.build_multi_column_diagnostic(spans, error_message, help_message);
-            plan_err!("{}: {}", error_message, field_names.join(", "); diagnostic=diagnostic)
+            refusal_err!("42601", "{refusal}"; diagnostic = diagnostic)
         } else {
             Ok(())
         }

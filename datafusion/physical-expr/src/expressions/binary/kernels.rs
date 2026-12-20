@@ -29,7 +29,8 @@ use arrow::compute::kernels::comparison::{regexp_is_match, regexp_is_match_scala
 use arrow::datatypes::{DataType, Int8Type, Int16Type, Int32Type, Int64Type};
 use arrow::error::ArrowError;
 use datafusion_common::{Result, ScalarValue};
-use datafusion_common::{internal_err, plan_err};
+use datafusion_common::refusal_err;
+use datafusion_common::internal_err;
 
 use std::sync::Arc;
 
@@ -73,7 +74,7 @@ macro_rules! create_left_integral_dyn_kernel {
                 DataType::UInt64 => {
                     call_kernel!(left, right, $KERNEL, UInt64Array)
                 }
-                other => plan_err!(
+                other => refusal_err!("42883",
                     "Data type {} not supported for binary operation '{}' on dyn arrays",
                     other,
                     stringify!($KERNEL)
@@ -208,7 +209,7 @@ macro_rules! create_left_integral_dyn_scalar_kernel {
                 DataType::UInt64 => {
                     call_scalar_kernel!(array, scalar, $KERNEL, UInt64Array, u64)
                 }
-                other => plan_err!(
+                other => refusal_err!("42883",
                     "Data type {} not supported for binary operation '{}' on dyn arrays",
                     other,
                     stringify!($KERNEL)

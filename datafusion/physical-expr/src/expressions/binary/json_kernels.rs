@@ -36,6 +36,7 @@ use std::sync::Arc;
 use arrow::array::*;
 use arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue, exec_err, not_impl_err};
+use datafusion_common::refusal_err;
 use datafusion_expr::{ColumnarValue, Operator};
 use jsonb::keypath::KeyPath;
 use jsonb::{OwnedJsonb, RawJsonb};
@@ -624,9 +625,7 @@ fn json_delete(
 fn json_path_exists(raw: &RawJsonb, path_str: &str) -> Result<bool> {
     let json_path =
         jsonb::jsonpath::parse_json_path(path_str.as_bytes()).map_err(|e| {
-            datafusion_common::DataFusionError::Execution(format!(
-                "Invalid JSON path: {e}"
-            ))
+            datafusion_common::refusal_datafusion_err!("42601", "Invalid JSON path: {e}")
         })?;
     raw.path_exists(&json_path).map_err(|e| jsonb_err(&e))
 }
@@ -635,9 +634,7 @@ fn json_path_exists(raw: &RawJsonb, path_str: &str) -> Result<bool> {
 fn json_path_match(raw: &RawJsonb, path_str: &str) -> Result<Option<bool>> {
     let json_path =
         jsonb::jsonpath::parse_json_path(path_str.as_bytes()).map_err(|e| {
-            datafusion_common::DataFusionError::Execution(format!(
-                "Invalid JSON path: {e}"
-            ))
+            datafusion_common::refusal_datafusion_err!("42601", "Invalid JSON path: {e}")
         })?;
     raw.path_match(&json_path).map_err(|e| jsonb_err(&e))
 }
@@ -668,7 +665,7 @@ fn scalar_to_jsonb(scalar: &ScalarValue) -> Result<Vec<u8>> {
         ScalarValue::Binary(Some(b))
         | ScalarValue::BinaryView(Some(b))
         | ScalarValue::LargeBinary(Some(b)) => Ok(b.clone()),
-        _ => exec_err!("Cannot convert {:?} to JSONB", scalar.data_type()),
+        _ => refusal_err!("42804", "Cannot convert {:?} to JSONB", scalar.data_type()),
     }
 }
 

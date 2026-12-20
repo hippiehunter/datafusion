@@ -32,9 +32,11 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion_common::refusal_err;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashMap, Result, ScalarValue, TableReference,
-    internal_err, plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionSqlStateError, HashMap,
+    MissingFromEntryReference, Result, ScalarValue, TableReference, internal_err,
+    plan_err,
 };
 
 use indexmap::IndexSet;
@@ -50,7 +52,7 @@ pub use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 pub fn grouping_set_expr_count(group_expr: &[Expr]) -> Result<usize> {
     if let Some(Expr::GroupingSet(grouping_set)) = group_expr.first() {
         if group_expr.len() > 1 {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "Invalid group by expressions, GroupingSet must be the only expression"
             );
         }
@@ -97,7 +99,7 @@ fn powerset_indices(len: usize) -> impl Iterator<Item = Vec<usize>> {
 /// [power set]: https://en.wikipedia.org/wiki/Power_set
 pub fn powerset<T>(slice: &[T]) -> Result<Vec<Vec<&T>>> {
     if slice.len() >= 64 {
-        return plan_err!("The size of the set must be less than 64");
+        return refusal_err!("54000", "The size of the set must be less than 64");
     }
 
     Ok(powerset_indices(slice.len())
@@ -109,7 +111,7 @@ pub fn powerset<T>(slice: &[T]) -> Result<Vec<Vec<&T>>> {
 fn check_grouping_set_size_limit(size: usize) -> Result<()> {
     let max_grouping_set_size = 65535;
     if size > max_grouping_set_size {
-        return plan_err!(
+        return refusal_err!("54000",
             "The number of group_expression in grouping_set exceeds the maximum limit {max_grouping_set_size}, found {size}"
         );
     }
@@ -121,7 +123,7 @@ fn check_grouping_set_size_limit(size: usize) -> Result<()> {
 fn check_grouping_sets_size_limit(size: usize) -> Result<()> {
     let max_grouping_sets_size = 4096;
     if size > max_grouping_sets_size {
-        return plan_err!(
+        return refusal_err!("54000",
             "The number of grouping_set in grouping_sets exceeds the maximum limit {max_grouping_sets_size}, found {size}"
         );
     }
@@ -252,7 +254,7 @@ pub fn enumerate_grouping_sets(group_expr: Vec<Expr>) -> Result<Vec<Expr>> {
 pub fn grouping_set_to_exprlist(group_expr: &[Expr]) -> Result<Vec<&Expr>> {
     if let Some(Expr::GroupingSet(grouping_set)) = group_expr.first() {
         if group_expr.len() > 1 {
-            return plan_err!(
+            return refusal_err!("0A000",
                 "Invalid group by expressions, GroupingSet must be the only expression"
             );
         }
@@ -333,7 +335,7 @@ fn get_excluded_columns(
     // If HashSet size, and vector length are different, this means that some of the excluded columns
     // are not unique. In this case return error.
     if n_elem != unique_names.len() {
-        return plan_err!("EXCLUDE or EXCEPT contains duplicate column names");
+        return refusal_err!("42701", "EXCLUDE or EXCEPT contains duplicate column names");
     }
 
     let mut result = vec![];
@@ -446,7 +448,20 @@ pub fn expand_qualified_wildcard(
 ) -> Result<Vec<Expr>> {
     let qualified_indices = schema.fields_indices_with_qualified(qualifier);
     if qualified_indices.is_empty() {
-        return plan_err!("Invalid qualifier {qualifier}");
+        return Err(DataFusionSqlStateError {
+            missing_from_entry: Some(Box::new(MissingFromEntryReference {
+                qualifier: qualifier.clone(),
+                column: None,
+            })),
+            ..DataFusionSqlStateError::new(
+                "42P01",
+                format!(
+                    "missing FROM-clause entry for table \"{}\"",
+                    qualifier.table()
+                ),
+            )
+        }
+        .into_datafusion());
     }
     let columns_to_skip: HashSet<Column> = wildcard_options
         .map(|options| get_excluded_columns(&options.except, schema, Some(qualifier)))

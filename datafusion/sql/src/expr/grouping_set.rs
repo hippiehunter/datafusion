@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::planner::{PlannerContext, SqlToRel};
-use datafusion_common::plan_err;
+use datafusion_common::refusal_err;
 use datafusion_common::{DFSchema, Result};
 use datafusion_expr::{Expr, GroupingSet};
 use sqlparser::ast::Expr as SQLExpr;
@@ -55,7 +55,7 @@ impl SqlToRel<'_> {
             .iter()
             .map(|v| {
                 if v.len() != 1 {
-                    plan_err!(
+                    refusal_err!("0A000",
                         "Tuple expressions are not supported for Rollup expressions"
                     )
                 } else {
@@ -76,7 +76,7 @@ impl SqlToRel<'_> {
             .iter()
             .map(|v| {
                 if v.len() != 1 {
-                    plan_err!("Tuple expressions not are supported for Cube expressions")
+                    refusal_err!("0A000", "Tuple expressions not are supported for Cube expressions")
                 } else {
                     self.plan_grouping_element(&v[0], schema, planner_context)
                 }

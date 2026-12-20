@@ -53,11 +53,14 @@ use super::dml::{InsertOp, TargetSelectRights};
 use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion_common::display::ToStringifiedPlan;
+use datafusion_common::refusal_err;
 use datafusion_common::file_options::file_type::FileType;
+use datafusion_common::error::DISTINCT_ORDER_BY_ROUTINE;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Column, Constraints, DFSchema, DFSchemaRef, NullEquality, Result, ScalarValue,
-    TableReference, ToDFSchema, UnnestOptions, exec_err,
+    Column, Constraints, DFSchema, DFSchemaRef, DataFusionSqlStateError, NullEquality,
+    Result, ScalarValue,
+    TableReference, ToDFSchema, UnnestOptions, 
     get_target_functional_dependencies, internal_datafusion_err, is_junk_column_metadata,
     plan_datafusion_err, plan_err, sqlstate_datafusion_err_with_hint,
 };
@@ -302,10 +305,9 @@ impl LogicalPlanBuilder {
         let static_fields_len = self.plan.schema().fields().len();
         let recursive_fields_len = recursive_term.schema().fields().len();
         if static_fields_len != recursive_fields_len {
-            return plan_err!(
-                "Non-recursive term and recursive term must have the same number of columns ({} != {})",
-                static_fields_len,
-                recursive_fields_len
+            return refusal_err!(
+                "42601",
+                "each UNION query must have the same number of columns"
             );
         }
         for (index, (static_field, recursive_field)) in self
@@ -355,17 +357,12 @@ impl LogicalPlanBuilder {
     /// If the values include params/binders such as $1, $2, $3, etc, then the `param_data_types` should be provided.
     pub fn values(values: Vec<Vec<Expr>>) -> Result<Self> {
         if values.is_empty() {
-            return plan_err!("Values list cannot be empty");
+            return refusal_err!("42601", "Values list cannot be empty");
         }
         let n_cols = values[0].len();
         for (i, row) in values.iter().enumerate() {
             if row.len() != n_cols {
-                return plan_err!(
-                    "Inconsistent data length across values list: got {} values in row {} but expected {}",
-                    row.len(),
-                    i,
-                    n_cols
-                );
+                return refusal_err!("42601", "VALUES lists must all be the same length");
             }
         }
 
@@ -387,17 +384,12 @@ impl LogicalPlanBuilder {
         schema: &DFSchemaRef,
     ) -> Result<Self> {
         if values.is_empty() {
-            return plan_err!("Values list cannot be empty");
+            return refusal_err!("42601", "Values list cannot be empty");
         }
         let n_cols = schema.fields().len();
         for (i, row) in values.iter().enumerate() {
             if row.len() != n_cols {
-                return plan_err!(
-                    "Inconsistent data length across values list: got {} values in row {} but expected {}",
-                    row.len(),
-                    i,
-                    n_cols
-                );
+                return refusal_err!("42601", "VALUES lists must all be the same length");
             }
         }
 
@@ -446,7 +438,7 @@ impl LogicalPlanBuilder {
                     && !can_cast_types(data_type, field_type)
                     && !value_reads_into(data_type, field_type)
                 {
-                    return exec_err!(
+                    return refusal_err!("42804",
                         "type mismatch and can't cast to got {} and {}",
                         data_type,
                         field_type
@@ -564,13 +556,13 @@ impl LogicalPlanBuilder {
             if is_utf8_or_utf8view_or_large_utf8(&prev_type)
                 != is_utf8_or_utf8view_or_large_utf8(&data_type)
             {
-                return plan_err!(
+                return refusal_err!("42804",
                     "VALUES types {prev_type} and {data_type} cannot be matched"
                 );
             }
             let data_types = vec![prev_type.clone(), data_type.clone()];
             let Some(new_type) = type_union_resolution(&data_types) else {
-                return plan_err!(
+                return refusal_err!("42804",
                     "Inconsistent data type across values list at row {i} column {j}. Was {prev_type} but found {data_type}"
                 );
             };
@@ -966,7 +958,7 @@ impl LogicalPlanBuilder {
                 // projected alias.
                 missing_exprs.retain(|e| !expr.contains(e));
                 if is_distinct {
-                    Self::ambiguous_distinct_check(&missing_exprs, missing_cols, &expr)?;
+                    Self::ambiguous_distinct_check(&missing_exprs, &expr)?;
                 }
                 expr.extend(missing_exprs);
                 project(Arc::unwrap_or_clone(input), expr)
@@ -1008,7 +1000,6 @@ impl LogicalPlanBuilder {
 
     fn ambiguous_distinct_check(
         missing_exprs: &[Expr],
-        missing_cols: &IndexSet<Column>,
         projection_exprs: &[Expr],
     ) -> Result<()> {
         if missing_exprs.is_empty() {
@@ -1035,14 +1026,12 @@ impl LogicalPlanBuilder {
             return Ok(());
         }
 
-        let missing_col_names = missing_cols
-            .iter()
-            .map(|col| col.flat_name())
-            .collect::<String>();
-
-        plan_err!(
-            "For SELECT DISTINCT, ORDER BY expressions {missing_col_names} must appear in select list"
+        Err(DataFusionSqlStateError::new(
+            "42P10",
+            "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
         )
+        .with_routine(DISTINCT_ORDER_BY_ROUTINE)
+        .into_datafusion())
     }
 
     /// Apply a sort by provided expressions with default direction
@@ -1631,8 +1620,14 @@ impl LogicalPlanBuilder {
         let right_len = right_plan.schema().fields().len();
 
         if left_len != right_len {
-            return plan_err!(
-                "INTERSECT/EXCEPT query must have the same number of columns. Left is {left_len} and right is {right_len}."
+            return refusal_err!(
+                "42601",
+                "each {} query must have the same number of columns",
+                if join_type == JoinType::LeftAnti {
+                    "EXCEPT"
+                } else {
+                    "INTERSECT"
+                }
             );
         }
 
@@ -2187,7 +2182,7 @@ pub fn validate_unique_names<'a>(
                 Ok(())
             },
             Some((existing_position, existing_expr)) => {
-                plan_err!("{node_name} require unique expression names \
+                refusal_err!("0A000", "{node_name} require unique expression names \
                              but the expression \"{existing_expr}\" at position {existing_position} and \"{expr}\" \
                              at position {position} have the same name. Consider aliasing (\"AS\") one of them."
                             )
@@ -3139,7 +3134,7 @@ mod tests {
             LogicalPlanBuilder::intersect(plan1.build()?, plan2.build()?, true)
                 .unwrap_err();
 
-        assert_snapshot!(err_msg1.strip_backtrace(), @"Error during planning: INTERSECT/EXCEPT query must have the same number of columns. Left is 1 and right is 2.");
+        assert_snapshot!(err_msg1.strip_backtrace(), @"External error: each INTERSECT query must have the same number of columns");
 
         Ok(())
     }

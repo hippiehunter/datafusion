@@ -31,9 +31,9 @@ use arrow::{
     datatypes::{DataType, Field},
 };
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, downcast_value, internal_err, not_impl_err,
-    plan_err,
+    Result, ScalarValue, downcast_value, internal_err, not_impl_err,
 };
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_expr::expr::{AggregateFunction, Sort};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::type_coercion::aggregates::{INTEGERS, NUMERICS};
@@ -212,9 +212,9 @@ impl ApproxPercentileCont {
 
 fn validate_input_max_size_expr(expr: &Arc<dyn PhysicalExpr>) -> Result<usize> {
     let scalar_value = get_scalar_value(expr).map_err(|_e| {
-        DataFusionError::Plan(
+        refusal_datafusion_err!(
+            "22023",
             "Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be a literal"
-                .to_string(),
         )
     })?;
 
@@ -228,7 +228,7 @@ fn validate_input_max_size_expr(expr: &Arc<dyn PhysicalExpr>) -> Result<usize> {
         ScalarValue::Int16(Some(q)) if q > 0 => q as usize,
         ScalarValue::Int8(Some(q)) if q > 0 => q as usize,
         sv => {
-            return plan_err!(
+            return refusal_err!("22023",
                 "Tdigest max_size value for 'APPROX_PERCENTILE_CONT' must be UInt > 0 literal (got data type {}).",
                 sv.data_type()
             );
@@ -298,10 +298,10 @@ impl AggregateUDFImpl for ApproxPercentileCont {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("approx_percentile_cont requires numeric input types");
+            return refusal_err!("42883", "approx_percentile_cont requires numeric input types");
         }
         if arg_types.len() == 3 && !arg_types[2].is_integer() {
-            return plan_err!(
+            return refusal_err!("42883",
                 "approx_percentile_cont requires integer centroids input types"
             );
         }

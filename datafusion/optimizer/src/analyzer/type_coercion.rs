@@ -26,6 +26,7 @@ use arrow::array::{ListArray, new_empty_array};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 
 use crate::analyzer::AnalyzerRule;
 use crate::utils::NamePreserver;
@@ -34,7 +35,7 @@ use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
-    exec_err, internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
+    internal_datafusion_err, internal_err, not_impl_err, 
     plan_err,
 };
 use datafusion_expr::expr::{
@@ -442,7 +443,7 @@ impl<'a> TypeCoercionRewriter<'a> {
             if dt.is_integer() || dt.is_null() {
                 expr.cast_to(&DataType::Int64, schema)
             } else {
-                plan_err!("Expected {expr_name} to be an integer or null, but got {dt}")
+                refusal_err!("42804", "Expected {expr_name} to be an integer or null, but got {dt}")
             }
         }
 
@@ -469,7 +470,7 @@ impl<'a> TypeCoercionRewriter<'a> {
         match expr_type {
             DataType::Boolean => Ok(expr),
             DataType::Null => expr.cast_to(&DataType::Boolean, self.schema),
-            other => plan_err!("Join condition must be boolean type, but got {other:?}"),
+            other => refusal_err!("42804", "Join condition must be boolean type, but got {other:?}"),
         }
     }
 
@@ -535,7 +536,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let expr_type = expr.get_type(self.schema)?;
                 let subquery_type = new_plan.schema().field(0).data_type();
                 let common_type = comparison_coercion(&expr_type, subquery_type).ok_or(
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                     "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
                 ),
                 )?;
@@ -587,7 +588,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     } else {
                         "LIKE"
                     };
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42883",
                         "There isn't a common type to coerce {left_type} and {right_type} in {op_name} expression"
                     )
                 })?;
@@ -661,7 +662,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 let result_type =
                     get_coerce_type_for_list(&expr_data_type, &list_data_types);
                 match result_type {
-                    None => plan_err!(
+                    None => refusal_err!("42804",
                         "Can not find compatible types to compare {expr_data_type} with [{}]",
                         list_data_types.iter().join(", ")
                     ),
@@ -780,7 +781,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     let subquery_type = new_plan.schema().field(0).data_type();
                     let common_type =
                         comparison_coercion(&expr_type, subquery_type).ok_or(
-                            plan_datafusion_err!(
+                            refusal_datafusion_err!("42883",
                                 "expr type {expr_type} can't cast to {subquery_type} in AnyExpr"
                             ),
                         )?;
@@ -812,7 +813,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     let subquery_type = new_plan.schema().field(0).data_type();
                     let common_type =
                         comparison_coercion(&expr_type, subquery_type).ok_or(
-                            plan_datafusion_err!(
+                            refusal_datafusion_err!("42883",
                                 "expr type {expr_type} can't cast to {subquery_type} in AllExpr"
                             ),
                         )?;
@@ -934,7 +935,7 @@ fn coerce_scalar_range_aware(
         // If type coercion fails, check if the largest type in family works:
         if let Some(largest_type) = get_widest_type_in_family(target_type) {
             coerce_scalar(largest_type, value).map_or_else(
-                |_| exec_err!("Cannot cast {value:?} to {target_type}"),
+                |_| refusal_err!("42804", "Cannot cast {value:?} to {target_type}"),
                 |_| ScalarValue::try_from(target_type),
             )
         } else {
@@ -1173,7 +1174,7 @@ fn coerce_window_frame(
             WindowFrameUnits::Range => match expressions {
                 [key] => Some(key.expr.get_type(schema)?),
                 _ => {
-                    return plan_err!(
+                    return refusal_err!("42P20",
                         "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
                     );
                 }
@@ -1206,7 +1207,7 @@ fn coerce_window_frame(
                 || is_offset(&window_frame.end_bound))
                 && expressions.len() != 1
             {
-                return plan_err!(
+                return refusal_err!("42P20",
                     "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
                 );
             }
@@ -1469,7 +1470,7 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
             let coerced_type =
                 get_coerce_type_for_case_expression(&when_types, Some(case_type));
             coerced_type.ok_or_else(|| {
-                plan_datafusion_err!(
+                refusal_datafusion_err!("42804",
                     "Failed to coerce case ({case_type}) and when ({}) \
                      to common types in CASE WHEN expression",
                     when_types.iter().join(", ")
@@ -1481,13 +1482,13 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
         get_coerce_type_for_case_expression(&then_types, else_type.as_ref()).ok_or_else(
             || {
                 if let Some(else_type) = else_type {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42804",
                         "Failed to coerce then ({}) and else ({else_type}) \
                          to common types in CASE WHEN expression",
                         then_types.iter().join(", ")
                     )
                 } else {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42804",
                         "Failed to coerce then ({}) and else (None) \
                          to common types in CASE WHEN expression",
                         then_types.iter().join(", ")
@@ -1604,7 +1605,7 @@ fn coerce_union_schema_with_schema(
         metadata.retain(|key, value| plan_schema.metadata().get(key) == Some(value));
 
         if plan_schema.fields().len() != base_schema.fields().len() {
-            return plan_err!(
+            return refusal_err!("42601",
                 "Union schemas have different number of fields: \
                 query 1 has {} fields whereas query {} has {} fields",
                 base_schema.fields().len(),
@@ -1623,7 +1624,7 @@ fn coerce_union_schema_with_schema(
             let coerced_type =
                 comparison_coercion(union_datatype, plan_field.data_type()).ok_or_else(
                     || {
-                        plan_datafusion_err!(
+                        refusal_datafusion_err!("42804",
                             "Incompatible inputs for Union: Previous inputs were \
                             of type {}, but got incompatible type {} on column '{}'",
                             union_datatype,
@@ -3176,7 +3177,7 @@ mod test {
         let err = coerce_case_expression(case, &schema).unwrap_err();
         assert_snapshot!(
             err.strip_backtrace(),
-            @"Error during planning: Failed to coerce case (Interval(MonthDayNano)) and when (Float32, Binary, Utf8) to common types in CASE WHEN expression"
+            @"External error: Failed to coerce case (Interval(MonthDayNano)) and when (Float32, Binary, Utf8) to common types in CASE WHEN expression"
         );
 
         let case = Case {
@@ -3191,7 +3192,7 @@ mod test {
         let err = coerce_case_expression(case, &schema).unwrap_err();
         assert_snapshot!(
             err.strip_backtrace(),
-            @"Error during planning: Failed to coerce case (Utf8) and when (Float32, Utf8, Utf8) to common types in CASE WHEN expression"
+            @"External error: Failed to coerce case (Utf8) and when (Float32, Utf8, Utf8) to common types in CASE WHEN expression"
         );
 
         Ok(())

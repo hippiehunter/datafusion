@@ -33,7 +33,7 @@
 use std::sync::Arc;
 
 use datafusion_common::error::column_not_found;
-use datafusion_common::plan_err;
+use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, SchemaError, TableReference, schema_datafusion_err,
@@ -1055,7 +1055,7 @@ fn combine_row_locks(
         && right.wait_policy != TableScanRowLockWaitPolicy::Block
         && left.wait_policy != right.wait_policy
     {
-        return plan_err!(
+        return refusal_err!("0A000",
             "conflicting row lock wait policies for the same table scan: {} and {}",
             left.wait_policy,
             right.wait_policy

@@ -64,8 +64,8 @@ impl ContextProvider for UnnestProvider {
         self.inner.get_table_source(name)
     }
 
-    fn is_set_returning_function(&self, name: &str) -> bool {
-        name == "unnest"
+    fn is_set_returning_function(&self, name_parts: &[String]) -> bool {
+        matches!(name_parts, [name] if name == "unnest")
     }
 
     /// `TABLE(collection)` over an array: its elements, as the column

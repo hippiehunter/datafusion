@@ -18,8 +18,9 @@
 use crate::planner::{PlannerContext, PlannerResult, SqlSyntaxCall, SqlToRel};
 use crate::utils::convert_parser_span;
 use datafusion_common::error::sqlstate_datafusion_err;
+use datafusion_common::refusal_err;
 use datafusion_common::{DFSchema, Result, ScalarValue};
-use datafusion_common::{not_impl_err, plan_err};
+use datafusion_common::not_impl_err;
 use datafusion_expr::Expr;
 
 use sqlparser::ast::{
@@ -165,7 +166,7 @@ impl SqlToRel<'_> {
                 vec![arg, from_logic, for_logic]
             }
             (None, None) => {
-                return plan_err!("Substring without for/from is not valid {expr:?}");
+                return refusal_err!("42601", "Substring without for/from is not valid {expr:?}");
             }
         };
 

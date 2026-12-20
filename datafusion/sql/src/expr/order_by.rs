@@ -22,9 +22,9 @@ use super::value::{folded_number_constant, sql_number_literal};
 use crate::planner::{PlannerContext, SqlToRel};
 use crate::utils::convert_parser_location;
 use datafusion_common::error::{sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint};
+use datafusion_common::refusal_err;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, Diagnostic, Result, ScalarValue, not_impl_err,
-    plan_err,
 };
 use datafusion_expr::expr::{Sort, SortOperator};
 use datafusion_expr::{Expr, SortExpr};
@@ -323,7 +323,7 @@ impl SqlToRel<'_> {
                 return not_impl_err!("ORDER BY WITH FILL is not supported: {with_fill}");
             }
             if using.is_some() && asc.is_some() {
-                return plan_err!(
+                return refusal_err!("42601",
                     "ORDER BY ... USING may not be combined with ASC or DESC"
                 );
             }
@@ -404,7 +404,7 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::config::ConfigOptions;
-    use datafusion_common::{DataFusionSqlStateError, Location, TableReference};
+    use datafusion_common::{DataFusionSqlStateError, Location, TableReference, plan_err};
     use datafusion_expr::logical_plan::builder::LogicalTableSource;
     use datafusion_expr::{
         AggregateUDF, GroupingSet, LogicalPlan, ScalarUDF, TableSource, WindowUDF,

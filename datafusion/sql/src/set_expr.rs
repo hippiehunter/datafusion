@@ -23,6 +23,7 @@ use datafusion_common::{
     Column, DataFusionError, Diagnostic, JoinType, NullEquality, Result, Span,
     not_impl_err, plan_datafusion_err, plan_err,
 };
+use datafusion_common::refusal_err;
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::logical_plan::builder::requalify_sides_if_needed;
 use datafusion_expr::logical_plan::{SetOperation, SetOperationKind};
@@ -114,7 +115,7 @@ impl SqlToRel<'_> {
             // its ONLY marker.
             SetExpr::Table(table) => {
                 let Some(relation) = &table.relation else {
-                    return plan_err!("TABLE command names no relation");
+                    return refusal_err!("42601", "TABLE command names no relation");
                 };
                 let select = Select {
                     hints: vec![],
@@ -215,7 +216,11 @@ impl SqlToRel<'_> {
             ),
             right_span,
         );
-        plan_err!("{} queries have different number of columns", op; diagnostic =diagnostic)
+        refusal_err!(
+            "42601",
+            "each {op} query must have the same number of columns";
+            diagnostic = diagnostic
+        )
     }
 
     pub(super) fn set_operation_to_plan(
@@ -322,7 +327,7 @@ impl SqlToRel<'_> {
         for (i, field) in right_schema.fields().iter().enumerate() {
             let name = field.name().as_str();
             if positions.insert(name, i).is_some() {
-                return plan_err!("{op} BY NAME: duplicate right column \"{name}\"");
+                return refusal_err!("42701", "{op} BY NAME: duplicate right column \"{name}\"");
             }
         }
         let left_fields = left.schema().fields();
@@ -333,7 +338,7 @@ impl SqlToRel<'_> {
         for field in left_fields {
             let name = field.name().as_str();
             let Some(i) = positions.remove(name) else {
-                return plan_err!(
+                return refusal_err!("42601",
                     "{op} BY NAME: column \"{name}\" of the left input must name exactly one column of the right"
                 );
             };
@@ -343,7 +348,7 @@ impl SqlToRel<'_> {
             }
         }
         if let Some(name) = positions.into_keys().min() {
-            return plan_err!(
+            return refusal_err!("42601",
                 "{op} BY NAME: column \"{name}\" of the right input has no column of that name on the left"
             );
         }

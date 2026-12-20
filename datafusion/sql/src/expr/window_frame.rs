@@ -26,7 +26,8 @@
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::sqlstate_datafusion_err;
-use datafusion_common::{DFSchema, Result, ScalarValue, plan_err};
+use datafusion_common::refusal_err;
+use datafusion_common::{DFSchema, Result, ScalarValue};
 use datafusion_expr::expr::is_untyped_placeholder;
 use datafusion_expr::{
     Expr, ExprSchemable, SortExpr, WindowFrame, WindowFrameBound, WindowFrameExclusion,
@@ -173,12 +174,12 @@ pub(super) fn convert_window_frame(
 
     if let WindowFrameBound::Following(val) = &start_bound {
         if val.is_null() {
-            plan_err!("Invalid window frame: start bound cannot be UNBOUNDED FOLLOWING")?
+            refusal_err!("42P20", "frame start cannot be UNBOUNDED FOLLOWING")?
         }
     } else if let WindowFrameBound::Preceding(val) = &end_bound
         && val.is_null()
     {
-        plan_err!("Invalid window frame: end bound cannot be UNBOUNDED PRECEDING")?
+        refusal_err!("42P20", "frame end cannot be UNBOUNDED PRECEDING")?
     }
 
     Ok(WindowFrame::new_bounds_with_exclusion(
@@ -299,8 +300,9 @@ fn row_offset(value: &ast::Expr, end: &str) -> Result<Option<ScalarValue>> {
                 "22013",
                 format!("frame {end} offset must not be negative"),
             )),
-            Err(_) => plan_err!(
-                "Invalid window frame: frame offsets for ROWS / GROUPS must be non negative integers"
+            Err(_) => refusal_err!(
+                "22P02",
+                "invalid input syntax for type bigint: \"{text}\""
             ),
         },
         _ => Ok(None),
@@ -398,7 +400,7 @@ fn convert_window_frame_units(value: ast::WindowFrameUnits) -> WindowFrameUnits 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_common::{DataFusionError, DataFusionSqlStateError};
+    use datafusion_common::{DataFusionError, DataFusionSqlStateError, plan_err};
     use datafusion_expr::expr::Placeholder;
 
     /// Reads an interval offset as `interval`, and plans an offset the
@@ -457,7 +459,7 @@ mod tests {
             convert_window_frame(start, &mut no_intervals())
                 .unwrap_err()
                 .strip_backtrace(),
-            "Error during planning: Invalid window frame: start bound cannot be UNBOUNDED FOLLOWING"
+            "External error: frame start cannot be UNBOUNDED FOLLOWING"
         );
 
         let end = ast::WindowFrame {
@@ -470,7 +472,7 @@ mod tests {
             convert_window_frame(end, &mut no_intervals())
                 .unwrap_err()
                 .strip_backtrace(),
-            "Error during planning: Invalid window frame: end bound cannot be UNBOUNDED PRECEDING"
+            "External error: frame end cannot be UNBOUNDED PRECEDING"
         );
     }
 

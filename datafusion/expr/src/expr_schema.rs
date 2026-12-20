@@ -27,16 +27,18 @@ use crate::type_coercion::functions::{
 use crate::udf::ReturnFieldArgs;
 use crate::logical_plan::builder::{DEDUPLICATED_OUTPUT_NAME_METADATA_KEY, REPEATED_RESULT_LABEL};
 use crate::logical_plan::unnested_list_metadata;
-use crate::{LogicalPlan, Projection, Signature, Subquery, WindowFunctionDefinition, utils};
+use crate::{
+    LogicalPlan, Operator, Projection, Signature, Subquery, WindowFunctionDefinition, utils,
+};
 use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::FieldExt;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Column, DataFusionError, ExprSchema, Result, ScalarValue, Spans, TableReference,
     VALUES_PAYLOAD_PARAMETER_METADATA_KEY, is_values_payload_parameter,
-    plan_datafusion_err, plan_err,
 };
 use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
@@ -156,7 +158,7 @@ impl ExprSchemable for Expr {
                     DataType::Struct(_) => Ok(arg_data_type),
                     DataType::Null => Ok(DataType::Null),
                     _ => {
-                        plan_err!(
+                        refusal_err!("42883",
                             "unnest() can only be applied to array, struct and null"
                         )
                     }
@@ -594,17 +596,23 @@ impl ExprSchemable for Expr {
                 let mut coercer = BinaryTypeCoercer::new(lhs_type, op, rhs_type);
                 coercer.set_lhs_spans(left.spans().cloned().unwrap_or_default());
                 coercer.set_rhs_spans(right.spans().cloned().unwrap_or_default());
-                Ok(Arc::new(Field::new(
+                let field = Field::new(
                     &schema_name,
                     coercer.get_result_type()?,
                     lhs_nullable || rhs_nullable,
-                )))
+                );
+                Ok(Arc::new(match op {
+                    Operator::StringConcat => {
+                        field.with_metadata(concatenated_text_identity(&left_field, &right_field))
+                    }
+                    _ => field,
+                }))
             }
-            // The field the function declares, its metadata included,
-            // named as the expression.
+            // The field the function declares, its metadata included, as a
+            // computed value's, named as the expression.
             Expr::WindowFunction(window_function) => self
                 .window_function_field(schema, window_function)
-                .map(|field| field.renamed(&schema_name)),
+                .map(|field| computed_result_field(field).renamed(&schema_name)),
             Expr::AggregateFunction(aggregate_function) => {
                 let AggregateFunction {
                     func,
@@ -629,7 +637,7 @@ impl ExprSchemable for Expr {
                     .into_iter()
                     .collect::<Vec<_>>();
 
-                func.return_field(&new_fields)
+                func.return_field(&new_fields).map(computed_result_field)
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
                 let (arg_types, fields): (Vec<DataType>, Vec<Arc<Field>>) = args
@@ -835,7 +843,7 @@ impl ExprSchemable for Expr {
                 _ => Ok(Expr::Cast(Cast::new(Box::new(self), cast_to_type.clone()))),
             }
         } else {
-            plan_err!("Cannot automatically convert {this_type} to {cast_to_type}")
+            refusal_err!("42846", "Cannot automatically convert {this_type} to {cast_to_type}")
         }
     }
 }
@@ -1023,11 +1031,72 @@ fn coercion_error(
         DataFusionError::Plan(msg) => msg,
         err => err.to_string(),
     };
-    plan_datafusion_err!(
+    refusal_datafusion_err!("42883",
         "{} {}",
         message,
         utils::generate_signature_error_msg(name, signature, arg_types)
     )
+}
+
+/// The field metadata keys through which a PostgreSQL host names the table
+/// column a value was read from: the relation's OID and the attribute
+/// number.
+const COLUMN_PROVENANCE_METADATA_KEYS: [&str; 2] = ["pg_table_oid", "pg_column_id"];
+
+/// The field of an aggregate's or a window function's result, from `field`,
+/// the one the function declares. The value is computed over a group or a
+/// frame: it is no table column's, even where it is one of the argument's
+/// values, and it has no type modifier, as PostgreSQL's `exprTypmod` of an
+/// `Aggref` or a `WindowFunc` is -1 (`lag` of a `varchar(5)` column is a
+/// `varchar` without a length). The modifier is stated as -1, which a
+/// character length beside it does not override.
+fn computed_result_field(field: FieldRef) -> FieldRef {
+    let [char_len, type_modifier] = TYPE_MODIFIER_METADATA_KEYS;
+    let metadata = field.metadata();
+    let declares_modifier = metadata.contains_key(char_len)
+        || metadata
+            .get(type_modifier)
+            .is_some_and(|modifier| modifier != "-1");
+    if !declares_modifier
+        && !COLUMN_PROVENANCE_METADATA_KEYS
+            .iter()
+            .any(|key| metadata.contains_key(*key))
+    {
+        return field;
+    }
+    let mut metadata = metadata.clone();
+    for key in COLUMN_PROVENANCE_METADATA_KEYS {
+        metadata.remove(key);
+    }
+    if declares_modifier {
+        metadata.insert(type_modifier.to_string(), "-1".to_string());
+    }
+    Arc::new(field.as_ref().clone().with_metadata(metadata))
+}
+
+/// The field metadata key through which a PostgreSQL host names the
+/// encoding of a character value whose carrier holds the database's own
+/// bytes, a byte string, as a SQL_ASCII database keeps its text.
+const PG_ENCODING_METADATA_KEY: &str = "pg_encoding";
+
+/// The identity of `left || right` over two character strings: `text`,
+/// which `||` returns whatever character types it concatenates, with no
+/// modifier. On a carrier no other text shares only the encoding of the
+/// bytes names it as text; on its own carrier `text` needs no identity.
+fn concatenated_text_identity(
+    left: &Field,
+    right: &Field,
+) -> std::collections::HashMap<String, String> {
+    match (
+        left.metadata().get(PG_ENCODING_METADATA_KEY),
+        right.metadata().get(PG_ENCODING_METADATA_KEY),
+    ) {
+        (Some(left), Some(right)) if left == right => std::collections::HashMap::from([
+            ("pg_type".to_string(), "text".to_string()),
+            (PG_ENCODING_METADATA_KEY.to_string(), left.clone()),
+        ]),
+        _ => std::collections::HashMap::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1049,7 +1118,7 @@ mod tests {
 
     use arrow::datatypes::Schema;
 
-    use datafusion_common::{DFSchema, ScalarValue, assert_or_internal_err};
+    use datafusion_common::{DFSchema, ScalarValue, assert_or_internal_err, plan_err};
 
     macro_rules! test_is_expr_nullable {
         ($EXPR_TYPE:ident) => {{

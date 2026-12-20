@@ -24,10 +24,11 @@ use arrow::datatypes::{
     ArrowNativeType, DataType, DecimalType, Field, FieldRef, ToByteSlice,
 };
 use datafusion_common::cast::{as_list_array, as_primitive_array};
+use datafusion_common::refusal_err;
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{
-    HashSet, Result, ScalarValue, exec_err, internal_datafusion_err,
+    HashSet, Result, ScalarValue, internal_datafusion_err,
 };
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -143,7 +144,7 @@ impl<T: DecimalType> DecimalAverager<T> {
             })
         } else {
             // can't convert the lit decimal to the returned data type
-            exec_err!("Arithmetic Overflow in AvgAccumulator")
+            refusal_err!("22003", "Arithmetic Overflow in AvgAccumulator")
         }
     }
 
@@ -167,11 +168,11 @@ impl<T: DecimalType> DecimalAverager<T> {
             if validate.is_ok() {
                 Ok(new_value)
             } else {
-                exec_err!("Arithmetic Overflow in AvgAccumulator")
+                refusal_err!("22003", "Arithmetic Overflow in AvgAccumulator")
             }
         } else {
             // can't convert the lit decimal to the returned data type
-            exec_err!("Arithmetic Overflow in AvgAccumulator")
+            refusal_err!("22003", "Arithmetic Overflow in AvgAccumulator")
         }
     }
 }

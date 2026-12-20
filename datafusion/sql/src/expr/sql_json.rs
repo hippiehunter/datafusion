@@ -37,8 +37,9 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::error::{
     sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
 };
+use datafusion_common::refusal_err;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{DFSchema, Result, ScalarValue, not_impl_err, plan_err};
+use datafusion_common::{DFSchema, Result, ScalarValue, not_impl_err};
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::logical_plan::SQL_JSON_RETURNING_METADATA_PREFIX;
 use datafusion_expr::{
@@ -828,7 +829,7 @@ impl SqlToRel<'_> {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(right)),
         ] = list.args.as_slice()
         else {
-            return plan_err!("JSON_EQUAL takes two expressions");
+            return refusal_err!("42601", "JSON_EQUAL takes two expressions");
         };
         let mut args = vec![
             self.sql_expr_to_logical_expr(left, schema, planner_context)?,
@@ -851,7 +852,7 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
         let [context_item, path] = arguments.values.as_slice() else {
-            return plan_err!("{name} takes a context item and a path expression");
+            return refusal_err!("42601", "{name} takes a context item and a path expression");
         };
         let mut args = vec![
             self.sql_expr_to_logical_expr(
@@ -1009,7 +1010,7 @@ impl SqlToRel<'_> {
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, bool)> {
         let SQLExpr::Subquery(query, _) = subquery else {
-            return plan_err!("JSON_ARRAY expects a query or a value list");
+            return refusal_err!("42601", "JSON_ARRAY expects a query or a value list");
         };
         let aggregate = self.sql_json_aggregate(SqlJsonAggregate::ArrayAgg)?;
         let (expr, input_field) = self.plan_scalar_subquery_aggregate(
@@ -1056,7 +1057,7 @@ impl SqlToRel<'_> {
         // concatenation of `json` fragments.
         let (args, jsonb) = if form == SqlJsonAggregate::ArrayAgg {
             let [value] = arguments.values.as_slice() else {
-                return plan_err!("JSON_ARRAYAGG takes one value expression");
+                return refusal_err!("42601", "JSON_ARRAYAGG takes one value expression");
             };
             let value = self.plan_json_member(value, schema, planner_context)?;
             let jsonb = self.is_jsonb_expr(&value, schema)?;
@@ -1069,7 +1070,7 @@ impl SqlToRel<'_> {
             )
         } else {
             let [(key, value)] = arguments.pairs.as_slice() else {
-                return plan_err!("JSON_OBJECTAGG takes a key and a value expression");
+                return refusal_err!("42601", "JSON_OBJECTAGG takes a key and a value expression");
             };
             let key = self.sql_expr_to_logical_expr(key, schema, planner_context)?;
             let value = self.plan_json_member(value, schema, planner_context)?;

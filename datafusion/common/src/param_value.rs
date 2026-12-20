@@ -77,7 +77,7 @@ impl ParamValues {
             ParamValues::List(list) => {
                 // Verify if the number of params matches the number of values
                 if expect.len() != list.len() {
-                    return _plan_err!(
+                    return crate::refusal_err!("08P01",
                         "Expected {} parameters, got {}",
                         expect.len(),
                         list.len()
@@ -122,7 +122,7 @@ impl ParamValues {
                     .checked_sub(1);
                 // value at the idx-th position in param_values should be the value for the placeholder
                 let value = idx.and_then(|idx| list.get(idx)).ok_or_else(|| {
-                    _plan_datafusion_err!("No value found for placeholder with id {id}")
+                    crate::refusal_datafusion_err!("42P02", "No value found for placeholder with id {id}")
                 })?;
                 Ok(value.clone())
             }
@@ -131,7 +131,7 @@ impl ParamValues {
                 let name = &id[1..];
                 // value at the name position in param_values should be the value for the placeholder
                 let value = map.get(name).ok_or_else(|| {
-                    _plan_datafusion_err!("No value found for placeholder with name {id}")
+                    crate::refusal_datafusion_err!("42P02", "No value found for placeholder with name {id}")
                 })?;
                 Ok(value.clone())
             }

@@ -36,8 +36,9 @@ use arrow::array::ArrowNativeTypeOp;
 use crate::min_max::{max_udaf, min_udaf};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, assert_eq_or_internal_err,
-    internal_datafusion_err, plan_err, utils::take_function_args,
+    internal_datafusion_err, utils::take_function_args,
 };
+use datafusion_common::refusal_err;
 use datafusion_expr::type_coercion::aggregates::NUMERICS;
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
@@ -235,7 +236,7 @@ impl AggregateUDFImpl for PercentileCont {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         if !arg_types[0].is_numeric() {
-            return plan_err!("percentile_cont requires numeric input types");
+            return refusal_err!("42883", "percentile_cont requires numeric input types");
         }
         // PERCENTILE_CONT performs linear interpolation and should return a float type
         // For integer inputs, return Float64 (matching PostgreSQL/DuckDB behavior)
@@ -257,7 +258,7 @@ impl AggregateUDFImpl for PercentileCont {
             | DataType::Int32
             | DataType::Int64 => Ok(DataType::Float64),
             // Shouldn't happen due to signature check, but just in case
-            dt => plan_err!(
+            dt => refusal_err!("42883",
                 "percentile_cont does not support input type {}, must be numeric",
                 dt
             ),

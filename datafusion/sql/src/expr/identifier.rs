@@ -17,6 +17,7 @@
 
 use arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion_common::datatype::DataTypeExt;
+use datafusion_common::refusal_datafusion_err;
 use datafusion_common::error::column_not_found;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Diagnostic,
@@ -303,7 +304,7 @@ impl SqlToRel<'_> {
             .map(|member| {
                 let path = [record.clone(), Ident::with_quote('"', member.name())];
                 let field = self.context_provider.pl_variable(&path)?.ok_or_else(|| {
-                    plan_datafusion_err!(
+                    refusal_datafusion_err!("42703",
                         "record variable \"{}\" does not read its field \"{}\"",
                         relation.table(),
                         member.name()
@@ -1275,6 +1276,7 @@ fn ambiguous_pl_variable_error(name: &str, span: Option<Span>) -> DataFusionErro
             "It could refer to either a PL/pgSQL variable or a table column.".to_string(),
         ),
         hint: None,
+        routine: None,
         missing_from_entry: None,
         function_call: None,
     }))
@@ -1292,6 +1294,7 @@ fn missing_record_field_error(record: &str, field: &str, span: Option<Span>) -> 
         message,
         detail: None,
         hint: None,
+        routine: None,
         missing_from_entry: None,
         function_call: None,
     }))
@@ -1365,6 +1368,7 @@ fn missing_from_entry_error(
         message,
         detail,
         hint,
+        routine: None,
         missing_from_entry: Some(Box::new(MissingFromEntryReference {
             qualifier: qualifier.clone(),
             column: column.map(str::to_owned),
