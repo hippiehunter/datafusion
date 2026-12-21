@@ -808,8 +808,14 @@ impl SqlToRel<'_> {
                 self.context_provider.plan_literal(expr, value.span)
             }
             SQLExpr::Extract { field, expr, .. } => {
+                // A field written as a string constant or a quoted identifier
+                // names the field by its text, not by its quoted form.
+                let field_name = match field {
+                    DateTimeField::Custom(name) => name.value.clone(),
+                    field => field.to_string(),
+                };
                 let mut extract_args = vec![
-                    Expr::Literal(ScalarValue::from(format!("{field}")), None),
+                    Expr::Literal(ScalarValue::from(field_name), None),
                     self.sql_expr_to_logical_expr(
                         expr.as_ref(),
                         schema,
@@ -1617,13 +1623,12 @@ impl SqlToRel<'_> {
                 Ok(Expr::Cast(Cast::new(
                     Box::new(timestamp),
                     match time_zone.as_ref() {
-                        SQLExpr::Value(ValueWithSpan {
-                            value: Value::SingleQuotedString(s),
-                            span: _,
-                        }) => DataType::Timestamp(
-                            TimeUnit::Nanosecond,
-                            Some(s.as_str().into()),
-                        ),
+                        SQLExpr::Value(value) if value.value.string_constant().is_some() => {
+                            DataType::Timestamp(
+                                TimeUnit::Nanosecond,
+                                value.value.string_constant().map(Into::into),
+                            )
+                        }
                         other => {
                             return not_impl_err!(
                                 "Unsupported ast node in sqltorel: {other:?}"
@@ -2260,8 +2265,8 @@ impl SqlToRel<'_> {
         let (pattern, escape_char) = match escape_char {
             None => (pattern, None),
             Some(value) => match value {
-                Value::SingleQuotedString(text) if single_char(text).is_some() => {
-                    (pattern, single_char(text))
+                value if value.string_constant().and_then(single_char).is_some() => {
+                    (pattern, value.string_constant().and_then(single_char))
                 }
                 value => {
                     let escape = self.sql_expr_to_logical_expr(

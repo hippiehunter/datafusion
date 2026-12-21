@@ -1235,14 +1235,7 @@ impl SqlToRel<'_> {
                 let field = self.convert_data_type_to_field(&named.r#type)?;
                 let data_type = field.data_type().clone();
 
-                // Extract path - it should be a string literal
-                let path = match named.path {
-                    sqlparser::ast::Value::SingleQuotedString(s)
-                    | sqlparser::ast::Value::DoubleQuotedString(s) => s,
-                    _ => {
-                        return refusal_err!("42601", "JSON_TABLE path must be a string literal");
-                    }
-                };
+                let path = Self::json_table_path_string(named.path)?;
 
                 // An EXISTS column keeps the boolean outcome its clause names.
                 let value_type = (!named.exists).then_some(&named.r#type);
@@ -1273,16 +1266,7 @@ impl SqlToRel<'_> {
                 Ok(JsonTableColumnDef::Ordinality { name: ident.value })
             }
             sqlparser::ast::JsonTableColumn::Nested(nested) => {
-                // Extract nested path - it should be a string literal
-                let path = match nested.path {
-                    sqlparser::ast::Value::SingleQuotedString(s)
-                    | sqlparser::ast::Value::DoubleQuotedString(s) => s,
-                    _ => {
-                        return refusal_err!("42601",
-                            "JSON_TABLE nested path must be a string literal"
-                        );
-                    }
-                };
+                let path = Self::json_table_path_string(nested.path)?;
 
                 let nested_columns =
                     self.convert_json_table_columns(nested.columns, planner_context)?;
@@ -1374,9 +1358,14 @@ impl SqlToRel<'_> {
 
     fn json_table_path_string(value: sqlparser::ast::Value) -> Result<String> {
         match value {
-            sqlparser::ast::Value::SingleQuotedString(s)
-            | sqlparser::ast::Value::DoubleQuotedString(s) => Ok(s),
-            other => refusal_err!("42601", "JSON_TABLE path must be a string literal, got {other}"),
+            sqlparser::ast::Value::DoubleQuotedString(s) => Ok(s),
+            other => match other.string_constant() {
+                Some(text) => Ok(text.to_string()),
+                None => refusal_err!(
+                    "42601",
+                    "JSON_TABLE path must be a string literal, got {other}"
+                ),
+            },
         }
     }
 

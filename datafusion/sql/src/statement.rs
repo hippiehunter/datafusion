@@ -268,9 +268,10 @@ fn lower_create_view_check_option(view: &ast::CreateView) -> CreateViewCheckOpti
             let value = match value {
                 SQLExpr::Identifier(ident) => ident.value.clone(),
                 SQLExpr::Value(value) => match &value.value {
-                    Value::SingleQuotedString(value)
-                    | Value::DoubleQuotedString(value) => value.clone(),
-                    value => value.to_string(),
+                    Value::DoubleQuotedString(value) => value.clone(),
+                    value => value
+                        .string_constant()
+                        .map_or_else(|| value.to_string(), String::from),
                 },
                 value => value.to_string(),
             };

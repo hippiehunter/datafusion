@@ -288,22 +288,22 @@ fn row_offset(value: &ast::Expr, end: &str) -> Result<Option<ScalarValue>> {
             value: ast::Value::Number(text, false),
             span: _,
         }) => Ok(text.parse::<u64>().ok().map(|count| ScalarValue::UInt64(Some(count)))),
-        ast::Expr::Value(ValueWithSpan {
-            value: ast::Value::SingleQuotedString(text),
-            span: _,
-        }) => match text.trim().parse::<i128>() {
-            Ok(offset) if offset >= 0 => {
-                ScalarValue::try_from_string(offset.to_string(), &DataType::UInt64)
-                    .map(Some)
-            }
-            Ok(_) => Err(sqlstate_datafusion_err(
-                "22013",
-                format!("frame {end} offset must not be negative"),
-            )),
-            Err(_) => refusal_err!(
-                "22P02",
-                "invalid input syntax for type bigint: \"{text}\""
-            ),
+        ast::Expr::Value(value) => match value.value.string_constant() {
+            Some(text) => match text.trim().parse::<i128>() {
+                Ok(offset) if offset >= 0 => {
+                    ScalarValue::try_from_string(offset.to_string(), &DataType::UInt64)
+                        .map(Some)
+                }
+                Ok(_) => Err(sqlstate_datafusion_err(
+                    "22013",
+                    format!("frame {end} offset must not be negative"),
+                )),
+                Err(_) => refusal_err!(
+                    "22P02",
+                    "invalid input syntax for type bigint: \"{text}\""
+                ),
+            },
+            None => Ok(None),
         },
         _ => Ok(None),
     }
@@ -340,38 +340,32 @@ fn range_offset(
                 .map(Some),
             _ => Ok(None),
         },
-        ast::Expr::Value(ValueWithSpan {
-            value: ast::Value::SingleQuotedString(text),
-            span: _,
-        }) => Ok(Some(ScalarValue::Utf8(Some(text)))),
+        ast::Expr::Value(value) => Ok(value
+            .value
+            .string_constant()
+            .map(|text| ScalarValue::Utf8(Some(text.to_string())))),
         ast::Expr::Interval(interval) => offsets.interval(&interval),
         ast::Expr::Cast {
             expr, data_type, ..
         } => match (sqlparser::arena::AstBox::into_owned(expr), data_type) {
-            (
-                ast::Expr::Value(ValueWithSpan {
-                    value: ast::Value::SingleQuotedString(text),
-                    span,
-                }),
-                ast::DataType::Interval { .. },
-            ) => offsets.interval(&ast::Interval {
-                value: sqlparser::arena::AstBox::new(ast::Expr::Value(ValueWithSpan {
-                    value: ast::Value::SingleQuotedString(text),
-                    span,
-                })),
-                leading_field: None,
-                leading_precision: None,
-                last_field: None,
-                fractional_seconds_precision: None,
-                extent: ast::AttachedToken::empty(),
-            }),
-            (
-                ast::Expr::Value(ValueWithSpan {
-                    value: ast::Value::SingleQuotedString(text),
-                    span: _,
-                }),
-                _,
-            ) => Ok(Some(ScalarValue::Utf8(Some(text)))),
+            (ast::Expr::Value(value), ast::DataType::Interval { .. })
+                if value.value.string_constant().is_some() =>
+            {
+                offsets.interval(&ast::Interval {
+                    value: sqlparser::arena::AstBox::new(ast::Expr::Value(value)),
+                    leading_field: None,
+                    leading_precision: None,
+                    last_field: None,
+                    fractional_seconds_precision: None,
+                    extent: ast::AttachedToken::empty(),
+                })
+            }
+            (ast::Expr::Value(value), _) if value.value.string_constant().is_some() => {
+                Ok(value
+                    .value
+                    .string_constant()
+                    .map(|text| ScalarValue::Utf8(Some(text.to_string()))))
+            }
             (operand, _) => range_offset(operand, offsets),
         },
         _ => Ok(None),

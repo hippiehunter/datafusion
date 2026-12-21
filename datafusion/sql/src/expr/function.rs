@@ -1694,9 +1694,8 @@ impl SqlToRel<'_> {
                     self.sql_expr_to_logical_expr(arg, schema, planner_context)?;
                 // Extract the string value from the literal to use as the key name
                 let key_name = match value {
-                    Value::SingleQuotedString(s) => Some(s.clone()),
                     Value::DoubleQuotedString(s) => Some(s.clone()),
-                    _ => None,
+                    value => value.string_constant().map(String::from),
                 };
                 Ok((value_expr, key_name))
             }

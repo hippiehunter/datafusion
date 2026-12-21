@@ -330,27 +330,30 @@ impl SqlToRel<'_> {
             return Ok(None);
         }
         let (value, negative) = match interval.value.as_ref() {
-            SQLExpr::Value(ValueWithSpan {
-                value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),
-                span: _,
-            }) => (lit(s.clone()), negative),
-            SQLExpr::Value(ValueWithSpan {
-                value: Value::Number(n, _),
-                span: _,
-            }) => (lit(n.clone()), negative),
+            SQLExpr::Value(value) => match (interval_value_text(&value.value), &value.value) {
+                (Some(text), _) => (lit(text), negative),
+                (None, Value::Number(n, _)) => (lit(n.clone()), negative),
+                (None, _) => (
+                    self.sql_expr_to_logical_expr(
+                        interval.value.as_ref().clone(),
+                        schema,
+                        planner_context,
+                    )?,
+                    negative,
+                ),
+            },
             SQLExpr::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr,
                 ..
             } => match expr.as_ref() {
-                SQLExpr::Value(ValueWithSpan {
-                    value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),
-                    span: _,
-                }) => (lit(s.clone()), !negative),
-                SQLExpr::Value(ValueWithSpan {
-                    value: Value::Number(n, _),
-                    span: _,
-                }) => (lit(n.clone()), !negative),
+                SQLExpr::Value(value) => {
+                    match (interval_value_text(&value.value), &value.value) {
+                        (Some(text), _) => (lit(text), !negative),
+                        (None, Value::Number(n, _)) => (lit(n.clone()), !negative),
+                        (None, _) => return Ok(None),
+                    }
+                }
                 _ => return Ok(None),
             },
             SQLExpr::BinaryOp { .. } => return Ok(None),
@@ -483,12 +486,22 @@ impl SqlToRel<'_> {
     }
 }
 
+/// The text of an interval value written as a string constant, or as the
+/// double-quoted string DataFusion also reads there.
+fn interval_value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::DoubleQuotedString(text) => Some(text.clone()),
+        value => value.string_constant().map(String::from),
+    }
+}
+
 fn interval_literal(interval_value: &SQLExpr, negative: bool) -> Result<String> {
+    if let SQLExpr::Value(value) = interval_value
+        && let Some(text) = interval_value_text(&value.value)
+    {
+        return Ok(if negative { format!("-{text}") } else { text });
+    }
     let s = match interval_value {
-        SQLExpr::Value(ValueWithSpan {
-            value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),
-            span: _,
-        }) => s.clone(),
         SQLExpr::Value(ValueWithSpan {
             value: Value::Number(v, long),
             span: _,

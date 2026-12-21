@@ -220,7 +220,12 @@ impl SqlToRel<'_> {
         let name = function.name.to_string().to_ascii_lowercase();
         let name_parts = self.normalized_function_name_parts(&function.name)?;
         let is_set_returning = self.context_provider.is_set_returning_function(&name_parts);
-        if !is_set_returning && self.context_provider.get_function_meta(&name).is_some() {
+        // Only a set-returning name is read as the rows of a scan. Any other
+        // call in a values row is a value of the row: the provider binds a
+        // call of a function, a type's constructor or a coercion as a
+        // one-row source too, which is the FROM item such a call is and no
+        // value to write into a column.
+        if !is_set_returning {
             return Ok(None);
         }
         let schema = DFSchema::empty();
@@ -251,11 +256,10 @@ impl SqlToRel<'_> {
             FunctionArguments::None => Vec::new(),
             _ => return Ok(None),
         };
-        if is_set_returning
-            && let Some(expansion) = self
-                .context_provider
-                .plan_set_returning_function(&name_parts, &args, variadic, &schema, None, None,
-            )?
+        if let Some(expansion) = self
+            .context_provider
+            .plan_set_returning_function(&name_parts, &args, variadic, &schema, None, None,
+        )?
         {
             let columns = match expansion {
                 crate::planner::SetReturningColumns::Lists(columns) => columns,
