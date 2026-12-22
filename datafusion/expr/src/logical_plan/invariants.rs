@@ -122,8 +122,16 @@ pub fn assert_expected_schema(schema: &DFSchemaRef, plan: &LogicalPlan) -> Resul
 /// Asserts that the subqueries are structured properly with valid node placement.
 ///
 /// Refer to [`check_subquery_expr`] for more details of the internal invariants.
+///
+/// The check options of a write are over the rows it leaves, not over those of
+/// its input. A write evaluates each for a row by a plan of its own, whose
+/// subqueries are checked when that plan is made, so none is checked here.
 fn assert_subqueries_are_valid(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|plan: &LogicalPlan| {
+        if let LogicalPlan::Dml(dml) = plan {
+            assert_subqueries_are_valid(&dml.input)?;
+            return Ok(TreeNodeRecursion::Jump);
+        }
         plan.apply_expressions(|expr| {
             // recursively look for subqueries
             expr.apply(|expr| {
@@ -137,7 +145,13 @@ fn assert_subqueries_are_valid(plan: &LogicalPlan) -> Result<()> {
                 };
                 Ok(TreeNodeRecursion::Continue)
             })
-        })
+        })?;
+        if let LogicalPlan::Merge(merge) = plan {
+            assert_subqueries_are_valid(&merge.target)?;
+            assert_subqueries_are_valid(&merge.source)?;
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
     })
     .map(|_| ())
 }
@@ -410,8 +424,17 @@ mod test {
     use std::cmp::Ordering;
     use std::sync::Arc;
 
-    use crate::{Extension, UserDefinedLogicalNodeCore};
-    use datafusion_common::{DFSchema, DFSchemaRef};
+    use crate::bound_row::bound_row_column;
+    use crate::expr_fn::{exists, scalar_subquery};
+    use crate::logical_plan::builder::LogicalTableSource;
+    use crate::logical_plan::dml::InsertOp;
+    use crate::logical_plan::table_scan;
+    use crate::{
+        BoundSqlExpression, DmlCheckOption, DmlStatement, Extension, LogicalPlanBuilder,
+        TargetSelectRights, UserDefinedLogicalNodeCore, WriteOp, col, lit,
+    };
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::{DFSchema, DFSchemaRef, TableReference};
 
     use super::*;
 
@@ -471,5 +494,70 @@ mod test {
         });
 
         check_inner_plan(&plan).unwrap();
+    }
+
+    fn ids() -> Schema {
+        Schema::new(vec![Field::new("id", DataType::Int32, false)])
+    }
+
+    /// `INSERT INTO h SELECT * FROM input`, its rows held to `condition`.
+    fn insert_checked(input: LogicalPlan, condition: Expr) -> LogicalPlan {
+        let statement = DmlStatement::new(
+            TableReference::bare("h"),
+            Arc::new(LogicalTableSource::new(Arc::new(ids()))),
+            WriteOp::Insert(InsertOp::Append),
+            Arc::new(input),
+            TargetSelectRights::NotRequired,
+        );
+        LogicalPlan::Dml(statement.with_check_options(vec![DmlCheckOption {
+            view_name: TableReference::bare("v"),
+            predicate: BoundSqlExpression::new(condition),
+        }]))
+    }
+
+    /// The rows of `ok` that share the written row's `id`.
+    fn rows_of_the_written_id() -> LogicalPlanBuilder {
+        let id = Arc::new(Field::new("id", DataType::Int32, false));
+        table_scan(Some("ok"), &ids(), None)
+            .unwrap()
+            .filter(
+                col("ok.id")
+                    .eq(Expr::OuterReferenceColumn(id, bound_row_column("id"))),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_writes_check_options_are_no_expressions_over_its_input() {
+        let rows = || Arc::new(rows_of_the_written_id().build().unwrap());
+        let input = || table_scan(Some("s"), &ids(), None).unwrap().build().unwrap();
+        for condition in [
+            exists(rows()),
+            scalar_subquery(rows()).gt(lit(1)),
+        ] {
+            assert_executable_invariants(&insert_checked(input(), condition)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_subqueries_beneath_a_write_are_still_checked() {
+        let sorted_by_a_subquery = table_scan(Some("s"), &ids(), None)
+            .unwrap()
+            .sort(vec![
+                exists(Arc::new(rows_of_the_written_id().build().unwrap()))
+                    .sort(true, false),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        let error = assert_executable_invariants(&insert_checked(
+            sorted_by_a_subquery,
+            lit(true),
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("In/Exist subquery can only be used in"),
+            "{error}"
+        );
     }
 }

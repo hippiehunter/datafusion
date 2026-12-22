@@ -42,8 +42,8 @@ use datafusion_expr::logical_plan::xml_table::XmlTable;
 use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion_expr::{
-    AggregateUDF, BoundSqlExpression, Cast, Expr, ExprSchemable, GetFieldAccess,
-    RoutineMark, ScalarUDF, SortExpr, TableSource, TryCast, WindowFrame,
+    AggregateUDF, BoundSqlExpression, Cast, DmlCheckOption, Expr, ExprSchemable,
+    GetFieldAccess, RoutineMark, ScalarUDF, SortExpr, TableSource, TryCast, WindowFrame,
     WindowFunctionDefinition, WindowUDF,
 };
 
@@ -2622,13 +2622,11 @@ pub struct ViewDmlTarget {
     /// when the view definition entered the catalog; an UPDATE or DELETE
     /// through the view may only touch rows the view shows.
     pub row_restrictions: Vec<BoundSqlExpression>,
-    /// The outermost view whose check option the written row must satisfy,
-    /// recorded on the DML plan node.
-    pub check_option_view: Option<TableReference>,
-    /// The check-option subset of `row_restrictions`, already rewritten over
-    /// the final base relation. They are already bound semantic values; the
-    /// SQL planner only combines and stamps them on the DML plan.
-    pub check_option_restrictions: Vec<BoundSqlExpression>,
+    /// The `row_restrictions` a check option holds the written rows to, each
+    /// with the view whose condition it is, the innermost view's first. They
+    /// are already bound semantic values over the final base relation; the
+    /// SQL planner only records them on the DML plan node.
+    pub check_options: Vec<DmlCheckOption>,
     /// The view's bare name, kept reachable as a qualifier where the
     /// statement uses it and named in errors.
     pub view_name: String,

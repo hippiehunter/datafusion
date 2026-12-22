@@ -1369,22 +1369,17 @@ impl LogicalPlan {
                 Projection::try_new(expr, Arc::new(input)).map(LogicalPlan::Projection)
             }
             LogicalPlan::Dml(dml) => {
-                let check_option = match &dml.check_option {
-                    Some(check_option) => {
-                        if expr.len() != 1 {
-                            return internal_err!(
-                                "DML with a check option expects exactly one expression"
-                            );
-                        }
-                        let mut check_option = check_option.clone();
-                        check_option.predicate = BoundSqlExpression::new(expr.remove(0));
-                        Some(check_option)
-                    }
-                    None => {
-                        self.assert_no_expressions(expr)?;
-                        None
-                    }
-                };
+                if expr.len() != dml.check_options.len() {
+                    return internal_err!(
+                        "DML expects an expression for each of its {} view checks, not {}",
+                        dml.check_options.len(),
+                        expr.len()
+                    );
+                }
+                let mut check_options = dml.check_options.clone();
+                for (check, predicate) in check_options.iter_mut().zip(expr) {
+                    check.predicate = BoundSqlExpression::new(predicate);
+                }
                 let input = self.only_input(inputs)?;
                 let mut new_dml = DmlStatement::new(
                     dml.table_name.clone(),
@@ -1400,7 +1395,7 @@ impl LogicalPlan {
                 new_dml.returning_exprs = dml.returning_exprs.clone();
                 new_dml.returning_context = dml.returning_context.clone();
                 new_dml.overriding_system_value = dml.overriding_system_value;
-                new_dml.check_option = check_option;
+                new_dml.check_options = check_options;
                 new_dml.carried = dml.carried.clone();
                 new_dml.storage_maintenance = dml.storage_maintenance;
                 Ok(LogicalPlan::Dml(new_dml))
@@ -1530,7 +1525,7 @@ impl LogicalPlan {
                     output_schema: Arc::clone(&merge.output_schema),
                     target_select_rights: merge.target_select_rights,
                     target_read_columns: merge.target_read_columns.clone(),
-                    check_option: merge.check_option.clone(),
+                    check_options: merge.check_options.clone(),
                 }))
             }
             LogicalPlan::Copy(CopyTo {

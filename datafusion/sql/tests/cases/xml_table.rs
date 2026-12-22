@@ -347,6 +347,6 @@ fn right_and_full_joins_may_not_read_the_left_item() {
     // side of a RIGHT join.
     plan(
         &provider,
-        "SELECT x FROM unnest_table AS arr RIGHT JOIN LATERAL unnest(ARRAY[1]) AS x ON true",
+        "SELECT x.v FROM j1 RIGHT JOIN LATERAL XMLTABLE('/r' PASSING '<r/>' COLUMNS v text) AS x ON true",
     );
 }

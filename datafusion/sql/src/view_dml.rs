@@ -33,8 +33,8 @@
 use crate::ast_walk::Walk as AstWalk;
 use crate::planner::{ViewDmlError, ViewDmlTarget};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DataFusionError, Result};
-use datafusion_expr::{BoundSqlExpression, DmlCheckOption, LogicalPlan};
+use datafusion_common::Result;
+use datafusion_expr::{BoundSqlExpression, LogicalPlan};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
     MergeInsertKind, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr, TableAlias,
@@ -43,43 +43,20 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-/// Combine the already-bound check-option restrictions retained by the
-/// catalog. View source is never reopened during DML planning.
-pub(crate) fn bind_check_option(
-    target: &ViewDmlTarget,
-) -> Result<Option<DmlCheckOption>> {
-    let Some(view_name) = target.check_option_view.clone() else {
-        return Ok(None);
-    };
-    let predicate = target
-        .check_option_restrictions
-        .iter()
-        .map(|restriction| restriction.expression().clone())
-        .reduce(|left, right| left.and(right))
-        .ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "view {view_name} has a check-option marker without a row restriction"
-            ))
-        })?;
-    Ok(Some(DmlCheckOption {
-        view_name,
-        predicate: BoundSqlExpression::new(predicate),
-    }))
-}
-
-/// Record the retargeted write's already-bound check-option obligation on its
-/// DML plan node. A RETURNING clause can leave the write under a projection,
-/// so the DML node is found rather than assumed to be the root.
-pub(crate) fn stamp_check_option(
+/// Record the already-bound conditions the check options of `target`'s views
+/// hold the retargeted write's rows to on its DML plan node. A RETURNING
+/// clause can leave the write under a projection, so the DML node is found
+/// rather than assumed to be the root.
+pub(crate) fn stamp_check_options(
     plan: LogicalPlan,
-    check_option: Option<DmlCheckOption>,
+    target: &ViewDmlTarget,
 ) -> Result<LogicalPlan> {
-    let Some(check_option) = check_option else {
+    if target.check_options.is_empty() {
         return Ok(plan);
-    };
+    }
     plan.transform_down(|node| match node {
         LogicalPlan::Dml(mut dml) => {
-            dml.check_option = Some(check_option.clone());
+            dml.check_options = target.check_options.clone();
             Ok(Transformed::yes(LogicalPlan::Dml(dml)))
         }
         other => Ok(Transformed::no(other)),
@@ -551,8 +528,7 @@ mod tests {
             read_expressions: Vec::new(),
             join_rows: None,
             row_restrictions: Vec::new(),
-            check_option_view: None,
-            check_option_restrictions: Vec::new(),
+            check_options: Vec::new(),
             view_name: "v".to_string(),
             column_defaults: Vec::new(),
             base_source,

@@ -54,7 +54,6 @@ use datafusion_common::{
 };
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::dml::written_row_schema;
-use datafusion_expr::expr::{AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource};
 use datafusion_expr::logical_plan::builder::project;
 use datafusion_expr::utils::is_system_column;
 use datafusion_expr::{
@@ -410,7 +409,7 @@ impl RuleRowValues {
             {
                 return Ok(Transformed::yes(value.clone().unalias()));
             }
-            if let Some(subquery) = subquery_mut(&mut expr) {
+            if let Some(subquery) = expr.subquery_mut() {
                 self.substitute_outer_references(subquery)?;
                 return Ok(Transformed::yes(expr));
             }
@@ -437,7 +436,7 @@ impl RuleRowValues {
     }
 
     fn outer_reference(&self, mut expr: Expr) -> Result<Transformed<Expr>> {
-        if let Some(subquery) = subquery_mut(&mut expr) {
+        if let Some(subquery) = expr.subquery_mut() {
             subquery.outer_ref_columns = std::mem::take(&mut subquery.outer_ref_columns)
                 .into_iter()
                 .map(|expr| self.outer_reference(expr).map(|transformed| transformed.data))
@@ -513,25 +512,6 @@ impl RuleRowsBeside {
             other => Ok(Transformed::no(other)),
         })
         .map(|transformed| transformed.data)
-    }
-}
-
-/// The subquery an expression node evaluates, mutably: the nodes
-/// [`Expr::subquery`] reads.
-fn subquery_mut(expr: &mut Expr) -> Option<&mut Subquery> {
-    match expr {
-        Expr::Exists(Exists { subquery, .. })
-        | Expr::InSubquery(InSubquery { subquery, .. })
-        | Expr::ScalarSubquery(subquery)
-        | Expr::AnyExpr(AnyExpr {
-            source: QuantifiedSource::Subquery(subquery),
-            ..
-        })
-        | Expr::AllExpr(AllExpr {
-            source: QuantifiedSource::Subquery(subquery),
-            ..
-        }) => Some(subquery),
-        _ => None,
     }
 }
 

@@ -2211,6 +2211,24 @@ impl Expr {
         }
     }
 
+    /// [`Self::subquery`], mutably.
+    pub fn subquery_mut(&mut self) -> Option<&mut Subquery> {
+        match self {
+            Expr::Exists(Exists { subquery, .. })
+            | Expr::InSubquery(InSubquery { subquery, .. })
+            | Expr::ScalarSubquery(subquery)
+            | Expr::AnyExpr(AnyExpr {
+                source: QuantifiedSource::Subquery(subquery),
+                ..
+            })
+            | Expr::AllExpr(AllExpr {
+                source: QuantifiedSource::Subquery(subquery),
+                ..
+            }) => Some(subquery),
+            _ => None,
+        }
+    }
+
     /// Returns true if the expression node is volatile, i.e. whether it can return
     /// different results when evaluated multiple times with the same input.
     /// Note: unlike [`Self::is_volatile`], this function does not consider inputs:

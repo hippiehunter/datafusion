@@ -201,7 +201,7 @@ fn the_conjuncts_reading_rownum_decide_the_numbering_and_the_others_filter_first
         ("SELECT j1_id FROM j1 WHERE ROWNUM IN (1, 3)", "rownum IN ([Int32(1), Int32(3)])"),
         (
             "SELECT j1_id FROM j1 WHERE ROWNUM BETWEEN 2 AND 4",
-            "rownum BETWEEN Int32(2) AND Int32(4)",
+            "rownum >= Int32(2) AND rownum <= Int32(4)",
         ),
     ] {
         let found = counters(&planned(sql));

@@ -2382,8 +2382,8 @@ mod tests {
             ExprSimplifier::new(SimplifyContext::new(&props).with_schema(test_schema()));
 
         // should be able to simplify to false
-        // (i * (1 - 2)) > 0
-        let expr = (col("i") * (lit(1) - lit(1))).gt(lit(0));
+        // (i * (1 - 1)) > 0, the operands of one type as coercion leaves them
+        let expr = (col("i") * (lit(1_i64) - lit(1_i64))).gt(lit(0_i64));
         let expected = lit(false);
         assert_eq!(expected, simplifier.simplify(expr).unwrap());
     }

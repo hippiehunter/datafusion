@@ -54,9 +54,10 @@ pub struct Merge {
     /// Authored caller-visible target reads, consumed by authorization before
     /// executable lowering substitutes or prunes their expressions.
     pub target_read_columns: Option<Vec<String>>,
-    /// The check option of the view the statement wrote through, which every
-    /// row an INSERT or UPDATE arm writes must satisfy.
-    pub check_option: Option<DmlCheckOption>,
+    /// The conditions the check options of the views the statement writes
+    /// through hold every row an INSERT or UPDATE arm writes to, the
+    /// innermost view's first.
+    pub check_options: Vec<DmlCheckOption>,
 }
 
 impl Merge {
@@ -80,7 +81,7 @@ impl Merge {
             output_schema: make_count_schema(),
             target_select_rights,
             target_read_columns: None,
-            check_option: None,
+            check_options: Vec::new(),
         }
     }
 
@@ -114,7 +115,7 @@ impl Debug for Merge {
             .field("output_schema", &self.output_schema)
             .field("target_select_rights", &self.target_select_rights)
             .field("target_read_columns", &self.target_read_columns)
-            .field("check_option", &self.check_option)
+            .field("check_options", &self.check_options)
             .finish()
     }
 }
@@ -132,7 +133,7 @@ impl PartialEq for Merge {
             && self.output_schema == other.output_schema
             && self.target_select_rights == other.target_select_rights
             && self.target_read_columns == other.target_read_columns
-            && self.check_option == other.check_option
+            && self.check_options == other.check_options
     }
 }
 
@@ -151,7 +152,7 @@ impl Hash for Merge {
         self.output_schema.hash(state);
         self.target_select_rights.hash(state);
         self.target_read_columns.hash(state);
-        self.check_option.hash(state);
+        self.check_options.hash(state);
     }
 }
 

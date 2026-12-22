@@ -18,8 +18,9 @@
 //! Whether a write through a view reaches one base relation, decided on the
 //! view's planned body.
 
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, Result};
+use arrow::datatypes::FieldRef;
+use datafusion_common::{Column, DFSchema, Result, internal_datafusion_err};
+use datafusion_expr::bound_row::{RowReads, bound_row_column, rewrite_row_reads};
 use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::logical_plan::{Projection, SubqueryAlias, TableScan};
 use datafusion_expr::utils::conjunction;
@@ -256,20 +257,9 @@ fn postgresql_view_updatability(
             return Ok(CreateViewUpdatability::NotUpdatable(reason));
         }
     };
-    let relation_schema = relation.schema();
-    let base_name = |column: &Column| -> Result<String> {
-        let index = relation_schema.index_of_column(column)?;
-        Ok(base_names[index].clone())
-    };
-    let over_base = |expression: Expr| -> Result<Expr> {
-        expression
-            .transform(|expression| match expression {
-                Expr::Column(column) => Ok(Transformed::yes(Expr::Column(
-                    Column::new_unqualified(base_name(&column)?),
-                ))),
-                other => Ok(Transformed::no(other)),
-            })
-            .map(|transformed| transformed.data)
+    let base_row = BaseRow {
+        read_as: relation.schema(),
+        base_names: &base_names,
     };
     let columns = output
         .fields()
@@ -278,13 +268,13 @@ fn postgresql_view_updatability(
         .map(|(field, expression)| {
             let expression = expression.unalias_nested().data;
             let write_source = match &expression {
-                Expr::Column(column) => Some(base_name(column)?),
+                Expr::Column(column) => Some(base_row.name(column)?),
                 _ => None,
             };
             Ok(CreateViewColumn {
                 name: field.name().clone(),
                 write_source,
-                read_expression: BoundSqlExpression::new(over_base(expression)?),
+                read_expression: base_row.bound(expression)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -292,25 +282,91 @@ fn postgresql_view_updatability(
         source: scan.table_name.clone(),
         columns,
         restriction: restriction
-            .map(|predicate| over_base(predicate).map(BoundSqlExpression::new))
+            .map(|predicate| base_row.bound(predicate))
             .transpose()?,
     })
+}
+
+/// The row of a view's relation, as the view's query reads it. An expression
+/// moves from it to the relation's own row: a column it reads itself is the
+/// base column's name, and one a subquery of it reads is that name under
+/// [`BOUND_ROW`](datafusion_expr::bound_row::BOUND_ROW).
+struct BaseRow<'a> {
+    /// The columns the view's query names, position by position with
+    /// `base_names`.
+    read_as: &'a DFSchema,
+    base_names: &'a [String],
+}
+
+impl BaseRow<'_> {
+    fn name(&self, column: &Column) -> Result<String> {
+        Ok(self.base_names[self.read_as.index_of_column(column)?].clone())
+    }
+
+    fn bound(&self, expression: Expr) -> Result<BoundSqlExpression> {
+        rewrite_row_reads(expression, self).map(BoundSqlExpression::new)
+    }
+}
+
+impl RowReads for BaseRow<'_> {
+    fn is_row(&self, column: &Column) -> bool {
+        self.read_as.has_column(column)
+    }
+
+    fn read(&self, column: &Column) -> Result<Expr> {
+        Ok(Expr::Column(Column::new_unqualified(self.name(column)?)))
+    }
+
+    fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+        let index = self
+            .base_names
+            .iter()
+            .position(|name| name == &column.name)
+            .ok_or_else(|| {
+                internal_datafusion_err!("the view's relation has no column {column}")
+            })?;
+        let field = self.read_as.field(index).as_ref().clone();
+        Ok((
+            FieldRef::new(field.with_name(&column.name)),
+            bound_row_column(&column.name),
+        ))
+    }
 }
 
 /// `expression`, over the output of `projection`, as an expression over the
 /// projection's input.
 fn through_projection(expression: Expr, projection: &Projection) -> Result<Expr> {
-    expression
-        .transform(|expression| match expression {
-            Expr::Column(column) => {
-                let index = projection.schema.index_of_column(&column)?;
-                Ok(Transformed::yes(
-                    projection.expr[index].clone().unalias_nested().data,
-                ))
-            }
-            other => Ok(Transformed::no(other)),
-        })
-        .map(|transformed| transformed.data)
+    rewrite_row_reads(
+        expression,
+        &InputRow {
+            output: &projection.schema,
+            input: projection.input.schema(),
+            computed: &|index| projection.expr[index].clone().unalias_nested().data,
+        },
+    )
+}
+
+/// The row an operator reads, for an expression over the row it returns.
+struct InputRow<'a> {
+    output: &'a DFSchema,
+    input: &'a DFSchema,
+    /// What each column of the output is over the input.
+    computed: &'a dyn Fn(usize) -> Expr,
+}
+
+impl RowReads for InputRow<'_> {
+    fn is_row(&self, column: &Column) -> bool {
+        self.output.has_column(column)
+    }
+
+    fn read(&self, column: &Column) -> Result<Expr> {
+        Ok((self.computed)(self.output.index_of_column(column)?))
+    }
+
+    fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+        let (_, field) = self.input.qualified_field_from_column(column)?;
+        Ok((FieldRef::clone(field), column.clone()))
+    }
 }
 
 /// Where a view's rows come from.
@@ -497,19 +553,15 @@ fn oracle_view_updatability(
             }
         }
     };
-    let base_name = |column: &Column| -> Result<String> {
-        let index = scan.projected_schema.index_of_column(column)?;
-        Ok(scan.projected_schema.field(index).name().clone())
-    };
-    let over_base = |expression: Expr| -> Result<Expr> {
-        expression
-            .transform(|expression| match expression {
-                Expr::Column(column) => Ok(Transformed::yes(Expr::Column(
-                    Column::new_unqualified(base_name(&column)?),
-                ))),
-                other => Ok(Transformed::no(other)),
-            })
-            .map(|transformed| transformed.data)
+    let base_names = scan
+        .projected_schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    let base_row = BaseRow {
+        read_as: &scan.projected_schema,
+        base_names: &base_names,
     };
     let columns = output
         .fields()
@@ -518,13 +570,13 @@ fn oracle_view_updatability(
         .map(|(field, expression)| {
             let expression = expression.unalias_nested().data;
             let write_source = match &expression {
-                Expr::Column(column) => Some(base_name(column)?),
+                Expr::Column(column) => Some(base_row.name(column)?),
                 _ => None,
             };
             Ok(CreateViewColumn {
                 name: field.name().clone(),
                 write_source,
-                read_expression: BoundSqlExpression::new(over_base(expression)?),
+                read_expression: base_row.bound(expression)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -532,9 +584,8 @@ fn oracle_view_updatability(
         source: scan.table_name.clone(),
         columns,
         restriction: conjunction(restrictions)
-            .map(over_base)
-            .transpose()?
-            .map(BoundSqlExpression::new),
+            .map(|restriction| base_row.bound(restriction))
+            .transpose()?,
     })
 }
 
@@ -542,17 +593,15 @@ fn oracle_view_updatability(
 /// alias's input: the alias names the same columns, position by position,
 /// under its own qualifier.
 fn through_alias(expression: Expr, alias: &SubqueryAlias) -> Result<Expr> {
-    expression
-        .transform(|expression| match expression {
-            Expr::Column(column) => {
-                let index = alias.schema.index_of_column(&column)?;
-                Ok(Transformed::yes(Expr::Column(Column::from(
-                    alias.input.schema().qualified_field(index),
-                ))))
-            }
-            other => Ok(Transformed::no(other)),
-        })
-        .map(|transformed| transformed.data)
+    let input = alias.input.schema();
+    rewrite_row_reads(
+        expression,
+        &InputRow {
+            output: &alias.schema,
+            input,
+            computed: &|index| Expr::Column(Column::from(input.qualified_field(index))),
+        },
+    )
 }
 
 /// Why a view whose rows come from `plan` carries no write under Oracle's

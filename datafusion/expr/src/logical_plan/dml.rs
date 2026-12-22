@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::file_options::file_type::FileType;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, TableReference, internal_err,
 };
@@ -47,17 +47,38 @@ use crate::logical_plan::Subquery;
 use crate::utils::is_system_column;
 use crate::{BoundSqlExpression, Expr, LogicalPlan, TableSource};
 
-/// A row-visibility predicate imposed by an automatically updatable view.
+/// The condition of an automatically updatable view that a check option, its
+/// own or that of a view over it, holds the rows a write leaves to.
 ///
 /// The SQL frontend binds the predicate while the view AST and catalog
 /// provider are available. Logical optimizers and execution lowerers receive
 /// only this parser-independent semantic value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct DmlCheckOption {
-    /// The view named in a constraint-violation diagnostic.
+    /// The view whose condition this is, named in a violation's diagnostic.
     pub view_name: TableReference,
-    /// The view-stack restriction expressed over the final base relation.
+    /// The view's condition expressed over the final base relation. Its
+    /// subqueries read the written row as [`crate::bound_row`] names it.
     pub predicate: BoundSqlExpression,
+}
+
+impl DmlCheckOption {
+    /// This check with its predicate rewritten by `f`.
+    pub(crate) fn map_predicate(
+        self,
+        f: impl FnOnce(Expr) -> Result<Transformed<Expr>>,
+    ) -> Result<Transformed<Self>> {
+        let Self {
+            view_name,
+            predicate,
+        } = self;
+        f(predicate.into_expression())?.map_data(|predicate| {
+            Ok(Self {
+                view_name,
+                predicate: BoundSqlExpression::new(predicate),
+            })
+        })
+    }
 }
 
 /// Non-default, parser-independent evaluation context for a `RETURNING`
@@ -379,9 +400,10 @@ pub struct DmlStatement {
     pub returning_context: Option<ReturningContext>,
     /// OVERRIDING SYSTEM VALUE was specified (PostgreSQL identity columns)
     pub overriding_system_value: bool,
-    /// Parser-free check-option obligation inherited while retargeting a write
-    /// through an automatically updatable view.
-    pub check_option: Option<DmlCheckOption>,
+    /// The conditions the check options of the views the statement writes
+    /// through hold its rows to, in the order a row is checked: the innermost
+    /// view's first.
+    pub check_options: Vec<DmlCheckOption>,
     /// Whether the statement's own expressions read the target's columns.
     pub target_select_rights: TargetSelectRights,
     /// Authored caller-visible target-column reads before view substitution.
@@ -489,7 +511,7 @@ impl Hash for DmlStatement {
         self.returning_exprs.hash(state);
         self.returning_context.hash(state);
         self.overriding_system_value.hash(state);
-        self.check_option.hash(state);
+        self.check_options.hash(state);
         self.target_select_rights.hash(state);
         self.target_read_columns.hash(state);
         self.carried.hash(state);
@@ -509,7 +531,7 @@ impl PartialEq for DmlStatement {
             && self.returning_exprs == other.returning_exprs
             && self.returning_context == other.returning_context
             && self.overriding_system_value == other.overriding_system_value
-            && self.check_option == other.check_option
+            && self.check_options == other.check_options
             && self.target_select_rights == other.target_select_rights
             && self.target_read_columns == other.target_read_columns
             && self.carried == other.carried
@@ -530,7 +552,7 @@ impl Debug for DmlStatement {
             .field("returning_columns", &self.returning_columns)
             .field("returning_exprs", &self.returning_exprs)
             .field("returning_context", &self.returning_context)
-            .field("check_option", &self.check_option)
+            .field("check_options", &self.check_options)
             .field("target_select_rights", &self.target_select_rights)
             .field("target_read_columns", &self.target_read_columns)
             .field("carried", &self.carried)
@@ -559,7 +581,7 @@ impl DmlStatement {
             returning_exprs: None,
             returning_context: None,
             overriding_system_value: false,
-            check_option: None,
+            check_options: Vec::new(),
             target_select_rights,
             target_read_columns: None,
             carried: Vec::new(),
@@ -621,9 +643,10 @@ impl DmlStatement {
         self
     }
 
-    /// Record a bound updatable-view check option.
-    pub fn with_check_option(mut self, check_option: DmlCheckOption) -> Self {
-        self.check_option = Some(check_option);
+    /// Record the bound view conditions the written rows are checked against
+    /// (see [`Self::check_options`]).
+    pub fn with_check_options(mut self, check_options: Vec<DmlCheckOption>) -> Self {
+        self.check_options = check_options;
         self
     }
 

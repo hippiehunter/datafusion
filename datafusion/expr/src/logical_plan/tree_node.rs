@@ -261,7 +261,7 @@ impl TreeNode for LogicalPlan {
                 returning_exprs,
                 returning_context,
                 overriding_system_value,
-                check_option,
+                check_options,
                 target_select_rights,
                 target_read_columns,
                 carried,
@@ -278,7 +278,7 @@ impl TreeNode for LogicalPlan {
                     returning_exprs,
                     returning_context,
                     overriding_system_value,
-                    check_option,
+                    check_options,
                     target_select_rights,
                     target_read_columns,
                     carried,
@@ -297,7 +297,7 @@ impl TreeNode for LogicalPlan {
                 output_schema,
                 target_select_rights,
                 target_read_columns,
-                check_option,
+                check_options,
             }) => (target, source)
                 .map_elements(f)?
                 .update_data(|(target, source)| {
@@ -313,7 +313,7 @@ impl TreeNode for LogicalPlan {
                         output_schema,
                         target_select_rights,
                         target_read_columns,
-                        check_option,
+                        check_options,
                     })
                 }),
             LogicalPlan::CopyFrom(CopyFrom {
@@ -616,10 +616,10 @@ impl LogicalPlan {
                 }
                 Ok(TreeNodeRecursion::Continue)
             }
-            LogicalPlan::Dml(dml) => match &dml.check_option {
-                Some(check_option) => f(check_option.predicate.expression()),
-                None => Ok(TreeNodeRecursion::Continue),
-            },
+            LogicalPlan::Dml(dml) => dml
+                .check_options
+                .iter()
+                .apply_until_stop(|check| f(check.predicate.expression())),
             LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
                 spec,
                 ..
@@ -845,16 +845,13 @@ impl LogicalPlan {
                     LogicalPlan::Merge(merge).with_new_exprs(exprs.data, inputs)?;
                 Transformed::new(plan, exprs.transformed, exprs.tnr)
             }
-            LogicalPlan::Dml(mut dml) => {
-                let Some(mut check_option) = dml.check_option.take() else {
-                    return Ok(Transformed::no(LogicalPlan::Dml(dml)));
-                };
-                f(check_option.predicate.expression().clone())?.update_data(|predicate| {
-                    check_option.predicate = crate::BoundSqlExpression::new(predicate);
-                    dml.check_option = Some(check_option);
+            LogicalPlan::Dml(mut dml) => std::mem::take(&mut dml.check_options)
+                .into_iter()
+                .map_until_stop_and_collect(|check| check.map_predicate(&mut f))?
+                .update_data(|check_options| {
+                    dml.check_options = check_options;
                     LogicalPlan::Dml(dml)
-                })
-            }
+                }),
             LogicalPlan::JsonTable(jt) => {
                 let exprs = LogicalPlan::JsonTable(jt.clone()).expressions();
                 let exprs = exprs.map_elements(f)?;
@@ -1107,11 +1104,17 @@ impl LogicalPlan {
     /// Similarly to [`Self::apply`], calls `f` on  this node and its inputs
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
+    ///
+    /// The check options of a MERGE are over the row an action writes, while
+    /// every expression [`Self::apply_expressions`] visits is over the target
+    /// and source rows. They are no expressions of the node there, but the
+    /// relations their subqueries read are read by the statement, so their
+    /// subqueries are visited here.
     pub fn apply_subqueries<F: FnMut(&Self) -> Result<TreeNodeRecursion>>(
         &self,
         mut f: F,
     ) -> Result<TreeNodeRecursion> {
-        self.apply_expressions(|expr| {
+        let mut subqueries_of = |expr: &Expr| {
             expr.apply(|expr| match expr.subquery() {
                 // use a synthetic plan so the collector sees a
                 // LogicalPlan::Subquery (even though it is
@@ -1119,18 +1122,27 @@ impl LogicalPlan {
                 Some(subquery) => f(&LogicalPlan::Subquery(subquery.clone())),
                 None => Ok(TreeNodeRecursion::Continue),
             })
-        })
+        };
+        self.apply_expressions(&mut subqueries_of)?
+            .visit_sibling(|| match self {
+                LogicalPlan::Merge(merge) => merge
+                    .check_options
+                    .iter()
+                    .apply_until_stop(|check| subqueries_of(check.predicate.expression())),
+                _ => Ok(TreeNodeRecursion::Continue),
+            })
     }
 
     /// Similarly to [`Self::map_children`], rewrites all subqueries that may
-    /// appear in expressions such as `IN (SELECT ...)` using `f`.
+    /// appear in expressions such as `IN (SELECT ...)` using `f`: those
+    /// [`Self::apply_subqueries`] visits.
     ///
     /// Returns the current node.
     pub fn map_subqueries<F: FnMut(Self) -> Result<Transformed<Self>>>(
         self,
         mut f: F,
     ) -> Result<Transformed<Self>> {
-        self.map_expressions(|expr| {
+        let mut subqueries_of = |expr: Expr| {
             expr.transform_down(|expr| match expr {
                 Expr::Exists(Exists { subquery, negated }) => {
                     f(LogicalPlan::Subquery(subquery))?.map_data(|s| match s {
@@ -1185,7 +1197,20 @@ impl LogicalPlan {
                 }),
                 _ => Ok(Transformed::no(expr)),
             })
-        })
+        };
+        self.map_expressions(&mut subqueries_of)?
+            .transform_sibling(|plan| match plan {
+                LogicalPlan::Merge(mut merge) => std::mem::take(&mut merge.check_options)
+                    .into_iter()
+                    .map_until_stop_and_collect(|check| {
+                        check.map_predicate(&mut subqueries_of)
+                    })?
+                    .map_data(|check_options| {
+                        merge.check_options = check_options;
+                        Ok(LogicalPlan::Merge(merge))
+                    }),
+                plan => Ok(Transformed::no(plan)),
+            })
     }
 }
 

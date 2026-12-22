@@ -746,15 +746,15 @@ fn quantified_list_elements_are_typed_as_written_comparisons() {
         planned(plan_in(sql, &OracleDialect {}, state), sql);
         recorder.0.lock().expect("comparison recorder").clone()
     };
-    let list = pairs("SELECT id FROM person WHERE first_name > ANY (1, 'c')");
+    let list = pairs("SELECT id FROM person WHERE age > ANY (1, 2.5)");
     assert_eq!(
         list,
         vec![
-            (true, DataType::Utf8, DataType::Int32),
-            (true, DataType::Utf8, DataType::Utf8),
+            (true, DataType::Int32, DataType::Int32),
+            (true, DataType::Int32, DataType::Float64),
         ]
     );
-    let alone: Vec<_> = pairs("SELECT id FROM person WHERE first_name > 1 OR first_name > 'c'")
+    let alone: Vec<_> = pairs("SELECT id FROM person WHERE age > 1 OR age > 2.5")
         .into_iter()
         .filter(|(_, _, right)| right != &DataType::Boolean)
         .map(|(_, left, right)| (true, left, right))

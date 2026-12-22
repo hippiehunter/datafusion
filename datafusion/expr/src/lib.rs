@@ -48,6 +48,7 @@ mod udwf;
 mod bound_sql;
 
 pub mod arguments;
+pub mod bound_row;
 pub mod conditional_expressions;
 pub mod execution_props;
 pub mod expr;

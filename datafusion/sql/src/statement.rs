@@ -62,6 +62,7 @@ use datafusion_common::{
     TableReference, ToDFSchema, internal_err, not_impl_err, plan_datafusion_err,
     plan_err, schema_err,
 };
+use datafusion_expr::bound_row::{RowReads, reads_bound_row, rewrite_row_reads};
 use datafusion_expr::dml::{
     CONFLICT_SOURCE_COLUMN_PREFIX, ConflictAssignment, ConflictTarget, CopyFrom, CopyTo,
     DoUpdateAction, EXCLUDED, InsertOp, OnConflict, OnConflictAction, TargetSelectRights,
@@ -453,13 +454,7 @@ fn apply_bound_view_row_restrictions(
     else {
         return Ok(plan);
     };
-    let mut using_columns = HashSet::new();
-    expr_to_columns(&predicate, &mut using_columns)?;
-    let predicate = normalize_col_with_schemas_and_ambiguity_check(
-        predicate,
-        &[&[plan.schema()]],
-        &[using_columns.into()],
-    )?;
+    let predicate = normalize_bound_view_expression(predicate, plan.schema())?;
     Ok(LogicalPlan::Filter(Filter::try_new(
         predicate,
         Arc::new(plan),
@@ -549,14 +544,75 @@ fn view_row_reads(
         .collect()
 }
 
+/// `expression`, over the base relation's row, over the columns of `schema`,
+/// the scan the statement reads that row from. Its subqueries read the row
+/// under the scan's name too.
 fn normalize_bound_view_expression(expression: Expr, schema: &DFSchema) -> Result<Expr> {
     let mut using_columns = HashSet::new();
     expr_to_columns(&expression, &mut using_columns)?;
-    normalize_col_with_schemas_and_ambiguity_check(
+    let expression = normalize_col_with_schemas_and_ambiguity_check(
         expression,
         &[&[schema]],
         &[using_columns.into()],
-    )
+    )?;
+    rewrite_row_reads(expression, &ScannedRow(schema))
+}
+
+/// The base relation's row as a statement scans it.
+struct ScannedRow<'a>(&'a DFSchema);
+
+impl RowReads for ScannedRow<'_> {
+    fn is_row(&self, column: &Column) -> bool {
+        reads_bound_row(column)
+    }
+
+    fn read(&self, column: &Column) -> Result<Expr> {
+        if !reads_bound_row(column) {
+            return Ok(Expr::Column(column.clone()));
+        }
+        Ok(Expr::Column(Column::from(
+            self.0.qualified_field_with_unqualified_name(&column.name)?,
+        )))
+    }
+
+    fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+        let (_, field) = self.0.qualified_field_from_column(column)?;
+        Ok((Arc::clone(field), column.clone()))
+    }
+}
+
+/// The row of an updatable view as the statement writing through it reads
+/// it, each column of it computed from the base relation's row.
+struct ViewRow<'a> {
+    /// The name the statement reads the view's row under.
+    qualifier: &'a str,
+    /// What each column of the view is over `base`, by its name in lower
+    /// case.
+    reads: HashMap<String, Expr>,
+    /// The base relation's columns, as the statement scans them.
+    base: DFSchema,
+}
+
+impl RowReads for ViewRow<'_> {
+    fn is_row(&self, column: &Column) -> bool {
+        column
+            .relation
+            .as_ref()
+            .is_none_or(|relation| relation.table().eq_ignore_ascii_case(self.qualifier))
+            && self.reads.contains_key(&column.name.to_ascii_lowercase())
+    }
+
+    fn read(&self, column: &Column) -> Result<Expr> {
+        Ok(match self.reads.get(&column.name.to_ascii_lowercase()) {
+            Some(read) if self.is_row(column) => read.clone(),
+            _ => Expr::Column(column.clone()),
+        })
+    }
+
+    fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+        let (_, field) = self.base.qualified_field_from_column(column)?;
+        Ok((Arc::clone(field), column.clone()))
+    }
 }
 
 /// Replace columns bound against [`view_expression_scope_under`] under
@@ -588,43 +644,23 @@ fn substitute_bound_view_reads_under(
     base_schema: &DFSchema,
     target_width: usize,
 ) -> Result<Expr> {
-    let target_schema = schema_prefix(base_schema, target_width)?;
-    let replacements = target
+    let base = schema_prefix(base_schema, target_width)?;
+    let reads = target
         .read_expressions
         .iter()
         .map(|(name, expression)| {
-            normalize_bound_view_expression(
-                expression.expression().clone(),
-                &target_schema,
-            )
-            .map(|expression| (name.to_ascii_lowercase(), expression))
+            normalize_bound_view_expression(expression.expression().clone(), &base)
+                .map(|expression| (name.to_ascii_lowercase(), expression))
         })
         .collect::<Result<HashMap<_, _>>>()?;
-    expression
-        .transform_down(|expression| match expression {
-            Expr::Column(column)
-                if column.relation.is_none()
-                    || column.relation.as_ref().is_some_and(|relation| {
-                        relation.table().eq_ignore_ascii_case(view_qualifier)
-                    }) =>
-            {
-                replacements
-                    .get(&column.name.to_ascii_lowercase())
-                    .cloned()
-                    .map_or_else(
-                        || Ok(Transformed::no(Expr::Column(column))),
-                        |replacement| {
-                            Ok(Transformed::new(
-                                replacement,
-                                true,
-                                TreeNodeRecursion::Jump,
-                            ))
-                        },
-                    )
-            }
-            other => Ok(Transformed::no(other)),
-        })
-        .map(|transformed| transformed.data)
+    rewrite_row_reads(
+        expression,
+        &ViewRow {
+            qualifier: view_qualifier,
+            reads,
+            base,
+        },
+    )
 }
 
 /// Substitute a RETURNING list while preserving the names derived in the
@@ -3336,8 +3372,8 @@ impl SqlToRel<'_> {
                 rule,
                 outer_planner_context,
             )?;
-            let check_option = crate::view_dml::bind_check_option(&view_target)?;
-            let plan = crate::view_dml::stamp_check_option(plan, check_option)?;
+            // A check option is over the rows a write leaves in the view's
+            // relation, and a DELETE leaves none.
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
         // Extract table name from the TableWithJoins
@@ -4531,11 +4567,23 @@ impl SqlToRel<'_> {
         // base row the view hides matches no source row, so the source row
         // takes a NOT MATCHED arm, and no NOT MATCHED BY SOURCE arm acts on
         // it. They are the view's, not the statement's reads, so they add no
-        // target privilege.
+        // target privilege. A restriction that reads other relations is
+        // applied to the target's own rows: a subquery of a MERGE condition
+        // is evaluated for a source row.
         let mut on_expr = on_expr;
-        let mut check_option = None;
         if let Some(target) = &view_target {
-            if let Some(restriction) = target
+            let mut reads_relations = false;
+            for restriction in &target.row_restrictions {
+                reads_relations |= restriction
+                    .expression()
+                    .exists(|node| Ok(node.subquery().is_some()))?;
+            }
+            if reads_relations {
+                target_plan = apply_bound_view_row_restrictions(
+                    target_plan,
+                    &target.row_restrictions,
+                )?;
+            } else if let Some(restriction) = target
                 .row_restrictions
                 .iter()
                 .map(|restriction| restriction.expression().clone())
@@ -4553,7 +4601,6 @@ impl SqlToRel<'_> {
                     }
                 }
             }
-            check_option = crate::view_dml::bind_check_option(target)?;
         }
 
         // RETURNING reads the target's row as the row's action left it, the
@@ -4616,7 +4663,9 @@ impl SqlToRel<'_> {
             merge_clauses,
             target_select_rights,
         );
-        merge.check_option = check_option;
+        merge.check_options = view_target
+            .as_ref()
+            .map_or_else(Vec::new, |target| target.check_options.clone());
         merge.target_read_columns = Some(target_read_columns);
         if let Some((labels, exprs, context, output_schema)) = planned_returning {
             merge.returning_columns = Some(labels);
@@ -4820,8 +4869,7 @@ impl SqlToRel<'_> {
                 rule,
                 outer_planner_context,
             )?;
-            let check_option = crate::view_dml::bind_check_option(&view_target)?;
-            let plan = crate::view_dml::stamp_check_option(plan, check_option)?;
+            let plan = crate::view_dml::stamp_check_options(plan, &view_target)?;
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
         // Reject writes to generated columns and recompute the stored ones the
@@ -5911,8 +5959,7 @@ impl SqlToRel<'_> {
                 rule,
                 outer_planner_context,
             )?;
-            let check_option = crate::view_dml::bind_check_option(&view_target)?;
-            let plan = crate::view_dml::stamp_check_option(plan, check_option)?;
+            let plan = crate::view_dml::stamp_check_options(plan, &view_target)?;
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
         // Generated columns accept only DEFAULT (their value is the

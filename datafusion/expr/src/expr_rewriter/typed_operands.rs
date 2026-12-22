@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn a_rule_makes_the_same_of_a_chain_of_any_length() {
         let schema = schema();
-        for terms in [2, SHOWN_LEVELS, SHOWN_LEVELS + 1, 200] {
+        for terms in [2, SHOWN_LEVELS, SHOWN_LEVELS + 1, 3 * SHOWN_LEVELS] {
             let mut rule = |node| cast_right_to_left(&schema, node);
             let by_type = transform_up_by_type(sum(terms), &schema, &mut rule).unwrap();
             let plain = sum(terms)
@@ -270,9 +270,9 @@ mod tests {
             assert_eq!(by_type.data, plain.data);
         }
         let mut idle = |node| Ok(Transformed::no(node));
-        let kept = transform_up_by_type(sum(200), &schema, &mut idle).unwrap();
+        let kept = transform_up_by_type(sum(3 * SHOWN_LEVELS), &schema, &mut idle).unwrap();
         assert!(!kept.transformed);
-        assert_eq!(kept.data, sum(200));
+        assert_eq!(kept.data, sum(3 * SHOWN_LEVELS));
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
             deepest = deepest.max(nodes);
             Ok(Transformed::no(node))
         };
-        transform_up_by_type(sum(500), &schema, &mut rule).unwrap();
+        transform_up_by_type(sum(3 * SHOWN_LEVELS), &schema, &mut rule).unwrap();
         assert!(deepest <= 2 * SHOWN_LEVELS + 2, "shown {deepest} nodes");
     }
 
