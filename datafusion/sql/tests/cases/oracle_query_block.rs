@@ -24,20 +24,17 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DataFusionError, DataFusionSqlStateError, Result, TableReference, internal_err,
 };
-use datafusion_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion_expr::model::ModelNode;
 use datafusion_expr::{
-    AggregateUDF, ColumnarValue, Expr, JoinType, Limit, LogicalPlan, PartitionEvaluator,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableSource, Volatility,
-    WindowUDF, WindowUDFImpl,
+    AggregateUDF, ColumnarValue, Expr, JoinType, Limit, LogicalPlan, ScalarFunctionArgs,
+    ScalarUDF, ScalarUDFImpl, Signature, TableSource, Volatility, WindowUDF,
 };
-use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_sql::parser::DFParser;
 use datafusion_sql::planner::{
     ContextProvider, ParserOptions, RowLimitingBound, RowLimitingTies, SqlToRel,
@@ -377,45 +374,6 @@ fn read_count(bound: RowLimitingBound) -> Arc<ScalarUDF> {
     }))
 }
 
-/// A ranking window function the planner binds and never runs.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Ranking {
-    name: &'static str,
-    signature: Signature,
-}
-
-impl WindowUDFImpl for Ranking {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn name(&self) -> &str {
-        self.name
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn partition_evaluator(
-        &self,
-        _: PartitionEvaluatorArgs,
-    ) -> Result<Box<dyn PartitionEvaluator>> {
-        internal_err!("{} is only planned in these tests", self.name)
-    }
-
-    fn field(&self, _: WindowUDFFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(self.name, DataType::UInt64, false)))
-    }
-}
-
-fn ranking(name: &'static str) -> Arc<WindowUDF> {
-    Arc::new(WindowUDF::new_from_impl(Ranking {
-        name,
-        signature: Signature::nullary(Volatility::Immutable),
-    }))
-}
-
 /// A provider that reads row-limiting clauses as Oracle does: each written
 /// count through its reading, `WITH TIES` by rank within the bound.
 struct OracleCounts(MockContextProvider);
@@ -487,10 +445,7 @@ fn read_by(bound: Option<&Expr>) -> Option<String> {
 
 fn oracle_counts() -> OracleCounts {
     OracleCounts(MockContextProvider {
-        state: MockSessionState::default()
-            .with_aggregate_function(count_udaf())
-            .with_window_function(ranking("row_number"))
-            .with_window_function(ranking("rank")),
+        state: MockSessionState::default(),
     })
 }
 

@@ -141,7 +141,15 @@ pub trait TableSource: Sync + Send {
 /// columns, and the predicate of a partial index planned the same way.
 #[derive(Debug, Clone)]
 pub struct UniqueIndexArbiter {
+    /// The index's identity in the host's catalog, which no rename changes: a
+    /// plan names its arbiters by it.
+    pub id: u64,
     pub name: String,
     pub key_exprs: Vec<Expr>,
     pub predicate: Option<Expr>,
+    /// Whether the index enforces a deferrable constraint. An inference
+    /// clause may resolve to it, and the host refuses the first row it would
+    /// arbitrate; Oracle holds such a constraint by an index that is not
+    /// unique, which its hint cannot name.
+    pub deferrable: bool,
 }

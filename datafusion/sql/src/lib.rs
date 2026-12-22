@@ -66,6 +66,7 @@ mod set_expr;
 mod stack;
 mod statement;
 pub use expr::{missing_from_entry_refusal, scalar_subquery_ordering, sql_number_literal};
+pub use query::select_into_refusal;
 pub use statement::is_host_utility_statement;
 #[cfg(feature = "unparser")]
 pub mod unparser;
@@ -73,6 +74,7 @@ pub mod utils;
 mod values;
 pub mod view_analysis;
 mod view_dml;
+mod with_items;
 #[deprecated(
     since = "46.0.0",
     note = "use datafusion_common::{ResolvedTableReference, TableReference}"

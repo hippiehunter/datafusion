@@ -254,6 +254,8 @@ fn limits(plan: &LogicalPlan) -> Vec<Limit> {
 fn call(expr: &Expr) -> &ScalarFunction {
     match expr {
         Expr::ScalarFunction(call) => call,
+        // The label of a repeated select-list name.
+        Expr::Alias(alias) => call(&alias.expr),
         other => panic!("not a function call: {other}"),
     }
 }
@@ -640,7 +642,7 @@ fn quantified_list_evaluates_its_left_operand_once_whatever_it_is() {
         ("SELECT id FROM person WHERE age > ANY (1, 2)", col("person.age")),
         (
             "SELECT id FROM person WHERE age + 1 > ANY (1, 2)",
-            col("person.age") + Expr::Literal(ScalarValue::Int64(Some(1)), None),
+            col("person.age") + Expr::Literal(ScalarValue::Int32(Some(1)), None),
         ),
         (
             "SELECT id FROM person WHERE random() > ANY (1, 2)",
@@ -653,7 +655,7 @@ fn quantified_list_evaluates_its_left_operand_once_whatever_it_is() {
             "SELECT id FROM person WHERE :low > ANY (1, 2)",
             Expr::Placeholder(datafusion_expr::expr::Placeholder::new_with_field(
                 ":low".to_string(),
-                Some(Arc::new(Field::new("Int64(1)", DataType::Int64, false))),
+                Some(Arc::new(Field::new("Int32(1)", DataType::Int32, false))),
             )),
         ),
     ] {
@@ -666,7 +668,7 @@ fn quantified_list_evaluates_its_left_operand_once_whatever_it_is() {
             assert_eq!(planned_operand, &operand, "{sql}");
             assert_eq!(occurrences(&predicate, &operand), 1, "{sql}: {predicate}");
         }
-        for (comparison, element) in comparisons.iter().zip([1_i64, 2]) {
+        for (comparison, element) in comparisons.iter().zip([1_i32, 2]) {
             let Expr::BinaryExpr(datafusion_expr::BinaryExpr { left, op, right }) =
                 comparison
             else {
@@ -676,7 +678,7 @@ fn quantified_list_evaluates_its_left_operand_once_whatever_it_is() {
             assert_eq!(*op, Operator::Gt, "{sql}");
             assert_eq!(
                 right.as_ref(),
-                &Expr::Literal(ScalarValue::Int64(Some(element)), None),
+                &Expr::Literal(ScalarValue::Int32(Some(element)), None),
                 "{sql}"
             );
         }
@@ -748,7 +750,7 @@ fn quantified_list_elements_are_typed_as_written_comparisons() {
     assert_eq!(
         list,
         vec![
-            (true, DataType::Utf8, DataType::Int64),
+            (true, DataType::Utf8, DataType::Int32),
             (true, DataType::Utf8, DataType::Utf8),
         ]
     );

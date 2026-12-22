@@ -39,6 +39,7 @@ use crate::expr::{
 use crate::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, normalize_cols, normalize_sorts,
 };
+use crate::expr_schema::describe_computed_value;
 use crate::logical_plan::display::{GraphvizVisitor, IndentVisitor};
 use crate::logical_plan::extension::UserDefinedLogicalNode;
 use crate::logical_plan::{
@@ -5598,7 +5599,9 @@ const ARRAY_DIMENSIONS_METADATA: &str = "pg_array_dims";
 /// metadata is merged, with the innermost item winning, so a list-valued SRF
 /// keeps the type of the row it expands into even when an intervening
 /// projection did not copy the metadata onto the list itself; the declared
-/// dimension count drops by the levels consumed.
+/// dimension count drops by the levels consumed. The value is the result of a
+/// function: `unnest` of a `varchar(5)[]` column returns `varchar` without a
+/// length, which is not the column.
 pub(crate) fn unnested_list_metadata(
     field: &Field,
     depth: usize,
@@ -5628,6 +5631,7 @@ pub(crate) fn unnested_list_metadata(
             metadata.remove(ARRAY_DIMENSIONS_METADATA);
         }
     }
+    describe_computed_value(&mut metadata);
     metadata
 }
 
@@ -5697,7 +5701,7 @@ fn get_unnested_list_datatype_recursive(
 mod tests {
     use super::*;
     use crate::builder::LogicalTableSource;
-    use crate::expr::{AllExpr, AnyExpr, QuantifiedSource};
+    use crate::expr::{AllExpr, AnyExpr, QuantifiedSource, Unnest as UnnestExpr};
     use crate::logical_plan::table_scan;
     use crate::planning_values::{BoundValue, PlanningValues};
     use crate::select_expr::SelectExpr;
@@ -6818,6 +6822,47 @@ mod tests {
             .build()?;
         let inputs = plan.inputs().into_iter().cloned().collect();
         assert_eq!(plan.with_new_exprs(plan.expressions(), inputs)?, plan);
+        Ok(())
+    }
+
+    /// An element is described by its list's item without the item's type
+    /// modifier, and is no table column's, whether the list is a column that
+    /// a FROM item unnests or an expression of the select list.
+    #[test]
+    fn an_unnested_element_has_neither_a_modifier_nor_a_column() -> Result<()> {
+        let stated = |entries: &[(&str, &str)]| -> HashMap<String, String> {
+            entries
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        let item = Field::new_list_field(DataType::Utf8, true).with_metadata(stated(&[
+            ("pg_type", "varchar"),
+            ("pg_char_len", "5"),
+            ("pg_type_modifier", "9"),
+        ]));
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new_list("xs", item, true).with_metadata(stated(&[
+                ("pg_table_oid", "16384"),
+                ("pg_column_id", "2"),
+            ])),
+        ]);
+        let scan = table_scan(Some("t"), &schema, None)?.build()?;
+        let selected = Expr::Unnest(UnnestExpr::new(col("xs"))).to_field(scan.schema())?;
+        let from = LogicalPlanBuilder::from(scan)
+            .unnest_column("xs")?
+            .build()?;
+        for element in [selected.1.as_ref(), from.schema().field(1).as_ref()] {
+            assert_eq!(
+                element.metadata(),
+                &stated(&[
+                    ("pg_type", "varchar"),
+                    ("pg_char_len", "5"),
+                    ("pg_type_modifier", "-1"),
+                ])
+            );
+        }
         Ok(())
     }
 

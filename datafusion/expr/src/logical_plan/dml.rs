@@ -32,13 +32,15 @@ use datafusion_common::{
 /// Identifies which unique constraint should trigger the conflict handling.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum ConflictTarget {
-    /// Column list: `ON CONFLICT (col_a, col_b)`
-    Columns(Vec<String>),
+    /// Every unique index an inference clause — `ON CONFLICT (col_a,
+    /// lower(col_b)) WHERE predicate` — matches, by the identity the table
+    /// source gives it ([`UniqueIndexArbiter::id`]). Never empty: a clause
+    /// that matches none is refused while it is planned.
+    ///
+    /// [`UniqueIndexArbiter::id`]: crate::UniqueIndexArbiter::id
+    Indexes(Vec<u64>),
     /// Named constraint: `ON CONFLICT ON CONSTRAINT constraint_name`
     OnConstraint(String),
-    /// The unique index an inference clause — `ON CONFLICT (lower(col))
-    /// WHERE predicate` — resolved to, named as the table source names it.
-    Index(String),
 }
 
 use crate::logical_plan::Subquery;
@@ -830,7 +832,7 @@ impl Display for InsertOp {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct OnConflict {
-    /// The conflict target - either column list or constraint name.
+    /// The conflict target - either the inferred indexes or a constraint name.
     /// If None, applies to any constraint conflict.
     pub conflict_target: Option<ConflictTarget>,
     /// The action to take on conflict.
@@ -868,21 +870,18 @@ impl Display for OnConflict {
         write!(f, "ON CONFLICT")?;
         if let Some(target) = &self.conflict_target {
             match target {
-                ConflictTarget::Columns(cols) => {
-                    write!(f, " (")?;
-                    for (i, col) in cols.iter().enumerate() {
+                ConflictTarget::Indexes(ids) => {
+                    write!(f, " ON INDEXES (")?;
+                    for (i, id) in ids.iter().enumerate() {
                         if i > 0 {
                             write!(f, ", ")?;
                         }
-                        write!(f, "{col}")?;
+                        write!(f, "{id}")?;
                     }
                     write!(f, ")")?;
                 }
                 ConflictTarget::OnConstraint(name) => {
                     write!(f, " ON CONSTRAINT {name}")?;
-                }
-                ConflictTarget::Index(name) => {
-                    write!(f, " ON INDEX {name}")?;
                 }
             }
         }

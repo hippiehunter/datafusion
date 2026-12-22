@@ -1985,6 +1985,17 @@ pub trait ExprPlanner: Debug + Send + Sync {
         Ok(PlannerResult::Original(group))
     }
 
+    /// Plans the conditions an `AND` or `OR` has on its right in parentheses,
+    /// joined by the same operator: `b AND c` of `a AND (b AND c)`, once they
+    /// are planned. The parser gives a long chain written without parentheses
+    /// a tree of the same shape, so a planner that renders expressions back to
+    /// SQL marks the group here.
+    ///
+    /// Returns the original group if not possible
+    fn plan_condition_group(&self, group: Expr) -> Result<PlannerResult<Expr>> {
+        Ok(PlannerResult::Original(group))
+    }
+
     /// Plans the comparison group implementing a period OVERLAPS operator.
     /// Catalog printers can retain its SQL provenance before it is expanded.
     fn plan_overlaps(&self, group: Expr) -> Result<PlannerResult<Expr>> {
@@ -2623,8 +2634,9 @@ pub struct ViewDmlTarget {
     pub view_name: String,
     /// Column defaults attached to the view itself (`ALTER VIEW ... ALTER
     /// COLUMN ... SET DEFAULT`), which override the base relation's. The host
-    /// returns already-bound semantics; INSERT planning applies them directly
-    /// to omitted columns without manufacturing or reparsing SQL syntax.
+    /// returns already-bound semantics; planning applies them directly to a
+    /// column an INSERT leaves out and to one any write sets to `DEFAULT`,
+    /// without manufacturing or reparsing SQL syntax.
     pub column_defaults: Vec<(String, BoundSqlExpression)>,
     /// How the host marks the source of the base relation as reached through
     /// the view: the retargeted write's target, and the scan of the rows it
@@ -2650,6 +2662,18 @@ impl ViewDmlTarget {
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(view_column))
             .map(|(_, base)| base.as_deref())
+    }
+
+    /// The view's own default for what a write stores in `base_column`.
+    pub(crate) fn base_column_default(&self, base_column: &str) -> Option<Expr> {
+        self.column_defaults
+            .iter()
+            .find(|(view_column, _)| {
+                self.base_column(view_column)
+                    .flatten()
+                    .is_some_and(|base| base.eq_ignore_ascii_case(base_column))
+            })
+            .map(|(_, default)| default.expression().clone())
     }
 }
 

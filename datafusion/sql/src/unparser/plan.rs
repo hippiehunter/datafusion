@@ -40,10 +40,12 @@ use crate::unparser::{ast::UnnestRelationBuilder, rewrite::rewrite_qualify};
 use crate::utils::UNNEST_PLACEHOLDER;
 use datafusion_common::{
     Column, DataFusionError, Result, ScalarValue, TableReference, assert_or_internal_err,
+    descent::check_descent,
     internal_err, not_impl_err,
     tree_node::{TransformedResult, TreeNode},
 };
 use datafusion_expr::expr::OUTER_REFERENCE_COLUMN_PREFIX;
+use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     BinaryExpr, Distinct, Expr, JoinConstraint, JoinType, LogicalPlan,
     LogicalPlanBuilder, Merge, MergeAction, MergeAssignmentTarget, MergeClauseKind,
@@ -517,6 +519,7 @@ impl Unparser<'_> {
         select: &mut SelectBuilder,
         relation: &mut RelationBuilder,
     ) -> Result<()> {
+        check_descent()?;
         match plan {
             LogicalPlan::TableScan(scan) => {
                 if let Some(unparsed_table_scan) = Self::unparse_table_scan_pushdown(
@@ -875,15 +878,7 @@ impl Unparser<'_> {
                     join.filter.clone()
                 } else {
                     // Combine `table_scan_filters` into a single filter using `AND`
-                    let Some(combined_filters) =
-                        table_scan_filters.into_iter().reduce(|acc, filter| {
-                            Expr::BinaryExpr(BinaryExpr {
-                                left: Box::new(acc),
-                                op: Operator::And,
-                                right: Box::new(filter),
-                            })
-                        })
-                    else {
+                    let Some(combined_filters) = conjunction(table_scan_filters) else {
                         return internal_err!("Failed to combine TableScan filters");
                     };
 
@@ -1107,16 +1102,15 @@ impl Unparser<'_> {
                         ast::SetQuantifier::All
                     };
 
-                // Build the union expression tree bottom-up by reversing the order
-                // note that we are also swapping left and right inputs because of the rev
+                // Set operators group to the left, which the text then needs
+                // no parentheses to say.
                 let union_expr = input_exprs
                     .into_iter()
-                    .rev()
-                    .reduce(|a, b| SetExpr::SetOperation {
+                    .reduce(|left, right| SetExpr::SetOperation {
                         op: ast::SetOperator::Union,
                         set_quantifier,
-                        left: SQLBox::new(b),
-                        right: SQLBox::new(a),
+                        left: SQLBox::new(left),
+                        right: SQLBox::new(right),
                     })
                     .unwrap();
 

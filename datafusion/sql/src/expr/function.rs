@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::definition_plan::{SetReturningCall, WithQuery, as_definition_node};
+use crate::definition_plan::{
+    FunctionRelationCall, SetReturningCall, WithQuery, as_definition_node,
+};
 use crate::planner::{
     BoundCall, PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm, RawWindowExpr,
     RoutineCallKind, SqlToRel,
@@ -924,25 +926,49 @@ impl SqlToRel<'_> {
                 .context_provider
                 .plans_definitions_as_written()
                 .then(|| srf_args.clone());
-            let expanded = match self
-                .context_provider
-                .plan_set_returning_function(&name_parts, &srf_args, variadic, schema, None, None,
-            )?
-            {
+            // The provider records the routine it binds the call to, as it
+            // does for a FROM call.
+            let mut definition = written_args.as_ref().map(|args| FunctionRelationCall {
+                name: name.clone(),
+                function: None,
+                routine,
+                args: args.clone(),
+                column_definitions: Vec::new(),
+            });
+            let expanded = match self.context_provider.plan_set_returning_function(
+                &name_parts,
+                &srf_args,
+                variadic,
+                schema,
+                None,
+                definition.as_mut(),
+            )? {
                 Some(crate::planner::SetReturningColumns::Lists(columns)) => {
                     self.set_returning_expr(&name, columns)?
                 }
                 Some(crate::planner::SetReturningColumns::Rows(rows)) => {
                     Expr::Unnest(Unnest::new(rows))
                 }
-                None => {
-                    self.set_returning_source_expr(&name_parts, srf_args, variadic, schema)?
-                }
+                None => self.set_returning_source_expr(
+                    &name_parts,
+                    srf_args,
+                    variadic,
+                    schema,
+                    definition.as_mut(),
+                )?,
             };
-            return match written_args {
-                Some(args) => {
+            return match written_args.zip(definition) {
+                Some((args, definition)) => {
                     let (_, row) = expanded.to_field(schema)?;
-                    let call = SetReturningCall::new(name.clone(), row).call(routine, args);
+                    // A routine of any other schema than `pg_catalog` is
+                    // named with it: the definition is read where no other
+                    // schema is searched.
+                    let bound = if definition.name.starts_with("pg_catalog.") {
+                        name.clone()
+                    } else {
+                        definition.name
+                    };
+                    let call = SetReturningCall::new(bound, row).call(routine, args);
                     match written_positions {
                         Some(written) => self.plan_written_named_call(call, &written),
                         None => Ok(call),
@@ -1614,51 +1640,23 @@ impl SqlToRel<'_> {
             FunctionArg::Unnamed(FunctionArgExpr::OracleVectorKeyword(keyword)) => {
                 Ok((oracle_vector_keyword_literal(*keyword), None))
             }
-            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(object_name)) => {
-                let qualifier =
-                    self.object_name_to_table_reference(object_name.clone())?;
-                // In a function argument PostgreSQL's `relation.*` is one
-                // composite whole-row value, not a projection wildcard, of a
-                // relation of this query or of an enclosing one. This is what
-                // lets calls such as `row_to_json(t.*)` preserve the
-                // relation's field names. A bare `*` remains the special
-                // aggregate wildcard used by count(*). Inside MATCH_RECOGNIZE
-                // `v.*` names the rows of a pattern variable, as `COUNT(v.*)`
-                // counts them, and stays a qualified wildcard.
-                if !planner_context.in_row_pattern()
-                    && let Some(record) = self.try_plan_whole_row_reference(
-                        &qualifier,
-                        schema,
-                        planner_context,
-                    )?
-                {
-                    return Ok((record, None));
-                }
-                // Sanity check on qualifier with schema
-                let qualified_indices = schema.fields_indices_with_qualified(&qualifier);
-                if qualified_indices.is_empty() {
-                    return Err(DataFusionSqlStateError {
-                        missing_from_entry: Some(Box::new(MissingFromEntryReference {
-                            qualifier: qualifier.clone(),
-                            column: None,
-                        })),
-                        ..DataFusionSqlStateError::new(
-                            "42P01",
-                            format!(
-                                "missing FROM-clause entry for table \"{}\"",
-                                qualifier.table()
-                            ),
-                        )
-                    }
-                    .into_datafusion());
-                }
-
-                #[expect(deprecated)]
-                let expr = Expr::Wildcard {
-                    qualifier: qualifier.into(),
-                    options: Box::new(WildcardOptions::default()),
-                };
+            FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(relation))
+            | FunctionArg::Variadic(FunctionArgExpr::QualifiedWildcard(relation)) => {
+                let expr = self.whole_row_argument(relation, schema, planner_context)?;
                 Ok((expr, None))
+            }
+            FunctionArg::Named {
+                name,
+                arg: FunctionArgExpr::QualifiedWildcard(relation),
+                operator: _,
+            }
+            | FunctionArg::ExprNamed {
+                name: SQLExpr::Identifier(name),
+                arg: FunctionArgExpr::QualifiedWildcard(relation),
+                operator: _,
+            } => {
+                let expr = self.whole_row_argument(relation, schema, planner_context)?;
+                Ok((expr, Some(self.ident_normalizer.normalize(name.clone()))))
             }
             // PostgreSQL dialect uses ExprNamed variant with expression for name
             FunctionArg::ExprNamed {
@@ -1708,6 +1706,52 @@ impl SqlToRel<'_> {
             }
             _ => not_impl_err!("Unsupported qualified wildcard argument: {sql:?}"),
         }
+    }
+
+    /// The argument `relation.*` of a call, in an expression or in FROM.
+    /// PostgreSQL's `relation.*` is one composite whole-row value there, not
+    /// a projection wildcard, of a relation of this query or of an enclosing
+    /// one. This is what lets calls such as `row_to_json(t.*)` preserve the
+    /// relation's field names. A bare `*` remains the special aggregate
+    /// wildcard used by count(*). Inside MATCH_RECOGNIZE `v.*` names the rows
+    /// of a pattern variable, as `COUNT(v.*)` counts them, and stays a
+    /// qualified wildcard.
+    pub(crate) fn whole_row_argument(
+        &self,
+        relation: &ObjectName,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<Expr> {
+        let qualifier = self.object_name_to_table_reference(relation.clone())?;
+        if !planner_context.in_row_pattern()
+            && let Some(record) =
+                self.try_plan_whole_row_reference(&qualifier, schema, planner_context)?
+        {
+            return Ok(record);
+        }
+        if schema.fields_indices_with_qualified(&qualifier).is_empty() {
+            return Err(DataFusionSqlStateError {
+                missing_from_entry: Some(Box::new(MissingFromEntryReference {
+                    qualifier: qualifier.clone(),
+                    column: None,
+                })),
+                ..DataFusionSqlStateError::new(
+                    "42P01",
+                    format!(
+                        "missing FROM-clause entry for table \"{}\"",
+                        qualifier.table()
+                    ),
+                )
+            }
+            .into_datafusion());
+        }
+
+        #[expect(deprecated)]
+        let rows = Expr::Wildcard {
+            qualifier: qualifier.into(),
+            options: Box::new(WildcardOptions::default()),
+        };
+        Ok(rows)
     }
 
     /// `call` with the written arguments `args` and `WITHIN GROUP` sort keys
@@ -2455,6 +2499,7 @@ impl SqlToRel<'_> {
         args: Vec<Expr>,
         variadic: bool,
         schema: &DFSchema,
+        definition: Option<&mut FunctionRelationCall>,
     ) -> Result<Expr> {
         let name = name_parts.join(".");
         let name = name.as_str();
@@ -2468,7 +2513,7 @@ impl SqlToRel<'_> {
                 variadic,
                 &DFSchema::empty(),
                 &[],
-                None,
+                definition,
             )?;
         let plan = match source.get_logical_plan() {
             Some(plan) => plan.into_owned(),
@@ -2937,10 +2982,20 @@ mod scalar_subquery_aggregate_tests {
     #[test]
     fn declined_typed_literal_preserves_postgres_date_and_parameter_planning() -> Result<()> {
         let context = ArrayContext::default();
-        let plan = plan_with_context(
-            "PREPARE typed_date(DATE) AS SELECT DATE '2026-01-02', DATE $1",
-            &context,
-        )?;
+        let Some(Statement::Statement(statement)) = DFParser::parse_sql_with_dialect(
+            "SELECT DATE '2026-01-02', DATE $1",
+            &PostgreSqlDialect {},
+        )?
+        .pop_front() else {
+            panic!("one SQL statement")
+        };
+        // The types a host prepares the statement with.
+        let mut planner_context = PlannerContext::new().with_prepare_param_data_types(vec![
+            Arc::new(Field::new("$1", DataType::Date32, true)),
+        ]);
+        let plan = SqlToRel::new(&context)
+            .sql_statement_to_plan_with_context_ref(&statement, &mut planner_context)?;
+        assert_eq!(plan.schema().field(0).data_type(), &DataType::Date32);
         assert_eq!(plan.get_parameter_types()?.get("$1"), Some(&Some(DataType::Date32)));
         Ok(())
     }
@@ -2966,7 +3021,7 @@ mod scalar_subquery_aggregate_tests {
                 .expect("one statement");
             let error = SqlToRel::new(&context).statement_to_plan(statement).unwrap_err();
             assert!(
-                error.to_string().contains("requires dialect expression lowering"),
+                error.to_string().contains("dialect expression lowering"),
                 "{sql}: {error}"
             );
         }

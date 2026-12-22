@@ -36,6 +36,7 @@ use crate::planner::{
 };
 
 use arrow::datatypes::{DataType, Field};
+use datafusion_common::descent::check_descent;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -216,6 +217,16 @@ impl SqlToRel<'_> {
                     arg: FunctionArgExpr::Expr(expr),
                     ..
                 } => self.sql_expr_to_logical_expr(expr, schema, planner_context)?,
+                FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(relation))
+                | FunctionArg::Variadic(FunctionArgExpr::QualifiedWildcard(relation))
+                | FunctionArg::Named {
+                    arg: FunctionArgExpr::QualifiedWildcard(relation),
+                    ..
+                }
+                | FunctionArg::ExprNamed {
+                    arg: FunctionArgExpr::QualifiedWildcard(relation),
+                    ..
+                } => self.whole_row_argument(&relation, schema, planner_context)?,
                 other => {
                     return refusal_err!("0A000", "Unsupported function argument: {other:?}");
                 }
@@ -326,6 +337,7 @@ impl SqlToRel<'_> {
         relation: &TableFactor,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        check_descent()?;
         // Extension planners currently own their input. Preserve that contract
         // at the explicit extension boundary; the built-in planner remains
         // borrowed for the normal Gantry path.

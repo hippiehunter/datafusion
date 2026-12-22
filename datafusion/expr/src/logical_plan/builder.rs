@@ -39,7 +39,7 @@ use crate::logical_plan::{
 use crate::select_expr::SelectExpr;
 use crate::type_coercion::is_utf8_or_utf8view_or_large_utf8;
 use crate::utils::{
-    can_hash, columnize_expr, compare_sort_expr, enumerate_grouping_sets,
+    can_hash, columnize_expr, compare_sort_expr, conjunction, enumerate_grouping_sets,
     expand_qualified_wildcard, expand_wildcard, expr_to_columns,
     find_valid_equijoin_key_pair, group_window_expr_by_sort_keys,
 };
@@ -360,7 +360,7 @@ impl LogicalPlanBuilder {
             return refusal_err!("42601", "Values list cannot be empty");
         }
         let n_cols = values[0].len();
-        for (i, row) in values.iter().enumerate() {
+        for row in &values {
             if row.len() != n_cols {
                 return refusal_err!("42601", "VALUES lists must all be the same length");
             }
@@ -387,7 +387,7 @@ impl LogicalPlanBuilder {
             return refusal_err!("42601", "Values list cannot be empty");
         }
         let n_cols = schema.fields().len();
-        for (i, row) in values.iter().enumerate() {
+        for row in &values {
             if row.len() != n_cols {
                 return refusal_err!("42601", "VALUES lists must all be the same length");
             }
@@ -1230,7 +1230,7 @@ impl LogicalPlanBuilder {
         join_type: JoinType,
         on_exprs: impl IntoIterator<Item = Expr>,
     ) -> Result<Self> {
-        let filter = on_exprs.into_iter().reduce(Expr::and);
+        let filter = conjunction(on_exprs);
 
         self.join_detailed(
             right,

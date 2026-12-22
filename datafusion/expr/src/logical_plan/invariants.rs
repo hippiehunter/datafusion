@@ -19,6 +19,7 @@ use datafusion_common::{
     DFSchemaRef, Result, assert_or_internal_err, 
     tree_node::{TreeNode, TreeNodeRecursion},
 };
+use datafusion_common::descent::check_descent;
 use datafusion_common::refusal_err;
 
 use crate::{
@@ -243,6 +244,7 @@ fn check_correlations_in_subquery(inner_plan: &LogicalPlan) -> Result<()> {
 // Recursively check the unsupported outer references in the sub query plan.
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn check_inner_plan(inner_plan: &LogicalPlan) -> Result<()> {
+    check_descent()?;
     // We want to support as many operators as possible inside the correlated subquery
     match inner_plan {
         LogicalPlan::Aggregate(_) => {
@@ -380,7 +382,7 @@ fn get_correlated_expressions(inner_plan: &LogicalPlan) -> Result<Vec<Expr>> {
                 .partition(|e| e.contains_outer());
 
             for expr in correlated {
-                exprs.push(strip_outer_reference(expr.clone()));
+                exprs.push(strip_outer_reference(expr.clone())?);
             }
         }
         Ok(TreeNodeRecursion::Continue)

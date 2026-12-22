@@ -49,7 +49,7 @@ static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
 pub fn reads_result_relation(plan: &LogicalPlan) -> Result<bool> {
     let mut reads = false;
     plan.apply(|node| match node {
-        LogicalPlan::Dml(_) => Ok(TreeNodeRecursion::Jump),
+        LogicalPlan::Dml(_) | LogicalPlan::Merge(_) => Ok(TreeNodeRecursion::Jump),
         LogicalPlan::TableScan(scan) if scan.result_relation => {
             reads = true;
             Ok(TreeNodeRecursion::Stop)
@@ -274,8 +274,10 @@ impl UserDefinedLogicalNodeCore for SharedInputRead {
 mod tests {
     use super::*;
     use crate::logical_plan::builder::LogicalTableSource;
+    use crate::logical_plan::{Merge, TargetSelectRights};
     use crate::{LogicalPlanBuilder, col, lit};
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::TableReference;
 
     fn scan() -> LogicalPlan {
         let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
@@ -297,6 +299,25 @@ mod tests {
         assert_eq!(read_node.identity(), shared.identity());
         assert_eq!(read.schema(), shared.input().schema());
         assert_ne!(SharedInput::new(scan()).identity(), shared.identity());
+    }
+
+    /// The target a nested MERGE writes is that statement's own.
+    #[test]
+    fn a_nested_merge_hides_the_target_it_reads() {
+        let LogicalPlan::TableScan(target) = scan() else {
+            unreachable!("a scan builds a table scan")
+        };
+        let target = LogicalPlan::TableScan(target.into_merge_target());
+        assert!(reads_result_relation(&target).unwrap());
+        let merge = LogicalPlan::Merge(Merge::new(
+            TableReference::bare("t"),
+            Arc::new(target),
+            Arc::new(scan()),
+            lit(true),
+            vec![],
+            TargetSelectRights::NotRequired,
+        ));
+        assert!(!reads_result_relation(&merge).unwrap());
     }
 
     #[test]

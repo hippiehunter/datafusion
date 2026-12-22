@@ -113,7 +113,7 @@ fn is_constant_expression(expr: &Expr) -> bool {
         Expr::Literal(_, _) => true,
         Expr::ScalarFunction(e) => {
             matches!(
-                e.func.signature().volatility,
+                e.func.volatility(),
                 Volatility::Immutable | Volatility::Stable
             ) && e.args.iter().all(is_constant_expression)
         }

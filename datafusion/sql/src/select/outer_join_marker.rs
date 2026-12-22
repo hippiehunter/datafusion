@@ -60,6 +60,7 @@ use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DataFusionError, Result, internal_datafusion_err};
 use datafusion_expr::expr::{AllExpr, AnyExpr, QuantifiedSource};
+use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, Filter, JoinType, LogicalPlan, LogicalPlanBuilder};
 use sqlparser::ast::{
     BinaryOperator, Expr as SQLExpr, Query, TableFactor, TableWithJoins, Visitor,
@@ -154,7 +155,7 @@ impl SqlToRel<'_> {
             });
         let (joined, filters) =
             self.join_marked_items(items, &rows, written, planner_context)?;
-        let filtered = match filters.into_iter().reduce(Expr::and) {
+        let filtered = match conjunction(filters) {
             Some(filter) => LogicalPlan::Filter(Filter::try_new(filter, Arc::new(joined))?),
             None => joined,
         };

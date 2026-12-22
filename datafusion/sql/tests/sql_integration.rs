@@ -345,7 +345,7 @@ fn multi_argument_unnest_in_from_is_rows_from_of_one_argument_calls() {
             plan.schema()
                 .fields()
                 .iter()
-                .map(|f| f.name().as_str())
+                .map(|f| projection_output_name(f))
                 .collect::<Vec<_>>(),
             names,
             "{sql}"
@@ -676,14 +676,45 @@ fn merge_update_values_are_assigned_to_their_columns() {
     assert_eq!(assignment.value.to_string(), "CAST(Float64(2.5) AS Int32)");
 }
 
+/// Every arm of a MERGE names the target's columns as UPDATE and INSERT do,
+/// and is refused where it writes another name, or one name twice.
 #[test]
-fn merge_update_of_a_missing_column_is_a_missing_field() {
-    let error = logical_plan(
-        "MERGE INTO person p USING orders o ON p.id = o.order_id \
-         WHEN MATCHED THEN UPDATE SET doesnotexist = 1",
-    )
-    .unwrap_err();
-    assert_field_not_found(error, "doesnotexist");
+fn merge_refuses_a_column_the_target_lacks_or_names_twice() {
+    let missing = "column \"doesnotexist\" of relation \"person\" does not exist";
+    let repeated = "column \"id\" specified more than once";
+    for (arm, sqlstate, message, written) in [
+        ("MATCHED THEN UPDATE SET doesnotexist = 1", "42703", missing, "doesnotexist"),
+        (
+            "NOT MATCHED THEN INSERT (id, doesnotexist) VALUES (1, 2)",
+            "42703",
+            missing,
+            "doesnotexist",
+        ),
+        // The names are read before the values are counted.
+        (
+            "NOT MATCHED THEN INSERT (doesnotexist) VALUES (1, 2)",
+            "42703",
+            missing,
+            "doesnotexist",
+        ),
+        ("NOT MATCHED THEN INSERT (id, id) VALUES (1, 2)", "42701", repeated, "id) VALUES"),
+    ] {
+        let sql = format!(
+            "MERGE INTO person p USING orders o ON p.id = o.order_id WHEN {arm}"
+        );
+        assert_eq!(
+            planning_sqlstate(&sql),
+            (sqlstate.to_string(), message.to_string()),
+            "{sql}"
+        );
+        let error = logical_plan(&sql).unwrap_err();
+        let position = error
+            .diagnostic()
+            .and_then(|diagnostic| diagnostic.span)
+            .map(|span| span.start.column);
+        let column = sql.find(written).map(|offset| offset as u64 + 1);
+        assert_eq!(position, column, "{sql}");
+    }
 }
 
 #[test]
@@ -3514,7 +3545,7 @@ fn join_with_ambiguous_column() {
         plan,
         @r#"
         Projection: id
-          Projection: a.id AS id, a.first_name, a.last_name, a.age, a.state, a.salary, a.birth_date, a.😀, b.first_name, b.last_name, b.age, b.state, b.salary, b.birth_date, b.😀, a.id, b.id
+          Projection: a.id AS id, a.id, a.first_name, a.last_name, a.age, a.state, a.salary, a.birth_date, a.😀, b.id, b.first_name, b.last_name, b.age, b.state, b.salary, b.birth_date, b.😀
             Inner Join: Using a.id = b.id
               SubqueryAlias: a
                 TableScan: person
@@ -5026,7 +5057,7 @@ fn join_with_using() {
         plan,
         @r#"
 Projection: person.first_name, id
-  Projection: person.id AS id, person.first_name, person.last_name, person.age, person.state, person.salary, person.birth_date, person.😀, person2.first_name, person2.last_name, person2.age, person2.state, person2.salary, person2.birth_date, person2.😀, person.id, person2.id
+  Projection: person.id AS id, person.id, person.first_name, person.last_name, person.age, person.state, person.salary, person.birth_date, person.😀, person2.id, person2.first_name, person2.last_name, person2.age, person2.state, person2.salary, person2.birth_date, person2.😀
     Inner Join: Using person.id = person2.id
       TableScan: person
       SubqueryAlias: person2
@@ -5235,24 +5266,34 @@ fn intersect_and_except_by_name_match_the_right_side_to_the_lefts_names() {
 }
 
 #[test]
-fn intersect_and_except_by_name_read_null_for_a_column_one_side_lacks() {
+fn intersect_and_except_by_name_refuse_a_column_one_side_lacks() {
     for op in ["INTERSECT", "EXCEPT"] {
-        let sql = format!(
-            "SELECT order_id FROM orders {op} BY NAME SELECT price, order_id FROM orders"
-        );
-        let plan = logical_plan(&sql).unwrap();
-        // The left side's columns come first, then those only the right has,
-        // as UNION BY NAME orders them.
-        assert_eq!(plan_field_names(&plan), ["order_id", "price"], "{sql}");
-        assert_eq!(
-            set_operation_key_names(&plan),
-            [
-                ("order_id".to_string(), "order_id".to_string()),
-                ("price".to_string(), "price".to_string()),
-            ],
-            "{sql}"
-        );
-        assert_contains!(plan.to_string(), "NULL AS price");
+        for (sql, message) in [
+            (
+                format!(
+                    "SELECT order_id FROM orders {op} BY NAME SELECT price, order_id FROM orders"
+                ),
+                format!(
+                    "{op} BY NAME: column \"price\" of the right input has no column of \
+                     that name on the left"
+                ),
+            ),
+            (
+                format!(
+                    "SELECT price, order_id FROM orders {op} BY NAME SELECT order_id FROM orders"
+                ),
+                format!(
+                    "{op} BY NAME: column \"price\" of the left input must name exactly \
+                     one column of the right"
+                ),
+            ),
+        ] {
+            assert_eq!(
+                planning_sqlstate(&sql),
+                ("42601".to_string(), message),
+                "{sql}"
+            );
+        }
     }
 }
 
@@ -6462,7 +6503,7 @@ mod postgres_planning_semantics {
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_common::{
         Constraint, DFSchema, DataFusionError, DataFusionSqlStateError, Result,
-        ScalarValue,
+        ScalarValue, SchemaError,
     };
     use datafusion_expr::dml::ConflictTarget;
     use datafusion_expr::expr::ScalarFunction;
@@ -6850,6 +6891,62 @@ mod postgres_planning_semantics {
         );
     }
 
+    /// An inference clause resolves to every unique index whose keys are its
+    /// elements, in whatever order and however often each is written, and a
+    /// partial index only where the clause names its predicate.
+    #[test]
+    fn on_conflict_inference_resolves_to_every_matching_index() {
+        type Resolved = (Option<ConflictTarget>, Option<Vec<String>>);
+        let target = |clause: &str| -> Result<Resolved> {
+            let sql = format!(
+                "INSERT INTO person (id, first_name, last_name) VALUES (1, 'A', 'B') \
+                 ON CONFLICT {clause} DO NOTHING"
+            );
+            match logical_plan(&sql)? {
+                LogicalPlan::Dml(dml) => match dml.op {
+                    WriteOp::Insert(InsertOp::WithConflictClause(conflict)) => {
+                        Ok((conflict.conflict_target, dml.target_read_columns))
+                    }
+                    other => panic!("expected INSERT with ON CONFLICT: {other:?}"),
+                },
+                other => panic!("expected DML plan: {other:?}"),
+            }
+        };
+        for (clause, ids) in [
+            ("(id)", vec![1, 2]),
+            ("(id, (id))", vec![1, 2]),
+            ("(last_name, first_name)", vec![3]),
+            ("(age) WHERE age > 20", vec![4]),
+        ] {
+            let (resolved, _) = target(clause).expect(clause);
+            assert_eq!(resolved, Some(ConflictTarget::Indexes(ids)), "{clause}");
+        }
+        let (_, read) = target("(age) WHERE age > 20").unwrap();
+        assert!(
+            read.expect("bound target reads")
+                .iter()
+                .any(|name| name == "age")
+        );
+        for clause in ["(first_name)", "(age)", "(age) WHERE age > 21"] {
+            let err = target(clause).expect_err(clause);
+            assert_eq!(sqlstate(&err), Some("42P10"), "{clause}: {err}");
+        }
+        // A name that is no column of the table is that, not a key no index has.
+        for clause in ["(nosuch)", "(id, nosuch)", "(age) WHERE nosuch > 20"] {
+            let err = target(clause).expect_err(clause);
+            assert!(
+                matches!(
+                    err.find_root(),
+                    DataFusionError::SchemaError(inner, _) if matches!(
+                        inner.as_ref(),
+                        SchemaError::FieldNotFound { field, .. } if field.name() == "nosuch"
+                    )
+                ),
+                "{clause}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn on_conflict_on_qualified_constraint_is_a_syntax_error() {
         let err = logical_plan(
@@ -7023,7 +7120,8 @@ mod postgres_planning_semantics {
                 (Operator::RegexNotMatch, vec![lit("J%"), lit("!")]),
                 (
                     Operator::RegexMatch,
-                    vec![lit("J%"), Expr::Literal(ScalarValue::Utf8(None), None)]
+                    // An untyped NULL, whose type the call settles.
+                    vec![lit("J%"), Expr::Literal(ScalarValue::Null, None)]
                 ),
             ]
         );
@@ -8565,18 +8663,19 @@ fn test_select_qualify_without_window_function() {
     );
 }
 
-// Removed cases: select_cluster_by_unsupported, select_lateral_view_unsupported,
-// select_sort_by_unsupported (CLUSTER BY, LATERAL VIEW, SORT BY syntax removed
-// from sqlparser fork - these now fail at the parser level, not the planner)
-#[rstest]
-#[case::select_top_unsupported(
-    "SELECT TOP (5) * FROM person",
-    "This feature is not implemented: TOP"
-)]
+/// `TOP` is no row limit in PostgreSQL but a name, here of a function whose
+/// result is multiplied.
 #[test]
-fn test_select_unsupported_syntax_errors(#[case] sql: &str, #[case] error: &str) {
-    let err = logical_plan(sql).unwrap_err();
-    assert_eq!(err.strip_backtrace(), error)
+fn top_is_a_name() {
+    let err = logical_plan("SELECT TOP (5) * FROM person").unwrap_err();
+    assert_eq!(
+        err.strip_backtrace(),
+        "SQL error: ParserError(\"Expected: an expression, found: FROM at Line: 1, Column: 18\")"
+    );
+    assert_eq!(
+        planning_sqlstate("SELECT TOP (5) * id FROM person").0,
+        "42883"
+    );
 }
 
 #[test]
@@ -8674,7 +8773,7 @@ fn test_ambiguous_column_references_with_in_using_join() {
         plan,
         @r#"
 Projection: p1.id, p1.age, p2.id
-  Projection: p1.id AS id, p1.first_name, p1.last_name, p1.age, p1.state, p1.salary, p1.birth_date, p1.😀, p2.first_name, p2.last_name, p2.age, p2.state, p2.salary, p2.birth_date, p2.😀, p1.id, p2.id
+  Projection: p1.id AS id, p1.id, p1.first_name, p1.last_name, p1.age, p1.state, p1.salary, p1.birth_date, p1.😀, p2.id, p2.first_name, p2.last_name, p2.age, p2.state, p2.salary, p2.birth_date, p2.😀
     Inner Join: Using p1.id = p2.id
       SubqueryAlias: p1
         TableScan: person
@@ -8852,20 +8951,17 @@ fn test_no_functions_registered() {
 
     assert_contains!(
         err.unwrap_err().to_string(),
-        "Internal error: No functions registered with this context."
+        "function foo() does not exist"
     );
 }
 
 #[test]
 fn test_no_substring_registered() {
-    // substring requires an expression planner
-    let sql = "SELECT SUBSTRING(foo, bar, baz) FROM person";
-    let err = logical_plan(sql).expect_err("query should have failed");
-
-    assert_snapshot!(
-        err.strip_backtrace(),
-        @"This feature is not implemented: Substring could not be planned by registered expr planner. Hint: Please try with `unicode_expressions` DataFusion feature enabled"
-    );
+    // Written with commas, substring is an ordinary function call.
+    let (sqlstate, message) =
+        planning_sqlstate("SELECT SUBSTRING(first_name, 1, 2) FROM person");
+    assert_eq!(sqlstate, "42883", "{message}");
+    assert!(message.starts_with("function substring("), "{message}");
 }
 
 #[test]

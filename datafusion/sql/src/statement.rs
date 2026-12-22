@@ -963,8 +963,8 @@ struct MergeInsertDefaults<'a> {
     table_source: &'a dyn TableSource,
     generated: Option<&'a DmlGeneratedColumns>,
     overriding: Option<MergeIdentityOverride>,
-    /// For a MERGE into a view, the view's own defaults for the columns the
-    /// arm leaves out, keyed by base column; they replace the base relation's.
+    /// For a MERGE into a view, the view's own defaults, keyed by base
+    /// column; they replace the base relation's.
     view_defaults: &'a [(String, BoundSqlExpression)],
 }
 
@@ -983,11 +983,14 @@ impl MergeInsertDefaults<'_> {
     /// a view that has one, else its planner default, else the bound draw of
     /// the sequence behind it, else NULL. A MERGE arm's kernel writes the
     /// row it is handed, so the draw a plain INSERT leaves to the host
-    /// stands in the row here, where the rewriter puts it.
+    /// stands in the row here, where the rewriter puts it. The value that
+    /// replaces a discarded one is the identity column's own, whatever
+    /// default the view has.
     fn column_default(&self, column: &str) -> Expr {
         self.view_defaults
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            .filter(|_| !self.discards_written_value(column))
             .map(|(_, expression)| expression.expression().clone())
             .or_else(|| self.table_source.get_column_default(column).cloned())
             .or_else(|| {
@@ -1374,7 +1377,7 @@ impl SqlToRel<'_> {
             let result_type = expr.get_type(schema)?;
             // The key is evaluated against rows of whichever relation it
             // routes, so it keeps no table qualifier of its own.
-            let expr = unnormalize_col(expr);
+            let expr = unnormalize_col(expr)?;
             keys.push(CreateTablePartitionKey {
                 column_name,
                 expr,
@@ -2206,6 +2209,12 @@ impl SqlToRel<'_> {
                     .collect::<Result<Vec<_>>>()?;
 
                 let query = SQLBox::into_owned(view.query);
+                if query.select_into().is_some() {
+                    return refusal_err!(
+                        "0A000",
+                        "views must not contain SELECT INTO"
+                    );
+                }
                 // The view's query is planned as a statement of its own, which
                 // a view's definition must not be once it holds a write.
                 let mut view_context = PlannerContext::without_parameters();
@@ -3038,7 +3047,7 @@ impl SqlToRel<'_> {
                 })?;
             generated.push((
                 self.ident_normalizer.normalize(column.name.clone()),
-                BoundSqlExpression::new(unnormalize_col(expression)),
+                BoundSqlExpression::new(unnormalize_col(expression)?),
             ));
         }
         Ok(generated)
@@ -3791,10 +3800,10 @@ impl SqlToRel<'_> {
     /// VALUE` an identity column takes its default whatever was written. The
     /// arm's kernel and the READ COMMITTED recheck both write this row as it
     /// stands. `named_columns` empty means the row was written positionally
-    /// over the whole target row.
+    /// over the whole target row; the columns it names are the target's, each
+    /// named once.
     fn merge_insert_row_in_table_order(
         &self,
-        target: &TableReference,
         target_schema: &Schema,
         named_columns: &[String],
         values: &[Option<Expr>],
@@ -3827,23 +3836,11 @@ impl SqlToRel<'_> {
                     .context_provider
                     .insert_width_error(values.len(), named_columns.len()));
             }
-            let mut positions = HashMap::with_capacity(named_columns.len());
-            for (index, column) in named_columns.iter().enumerate() {
-                if target_schema.index_of(column).is_err() {
-                    return refusal_err!(
-                        "42703",
-                        "column \"{column}\" of relation \"{}\" does not exist",
-                        target.table()
-                    );
-                }
-                if positions.insert(column.as_str(), index).is_some() {
-                    return refusal_err!(
-                        "42701",
-                        "column \"{column}\" specified more than once"
-                    );
-                }
-            }
-            positions
+            named_columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| (column.as_str(), index))
+                .collect()
         };
 
         let mut row = Vec::with_capacity(target_schema.fields().len());
@@ -4356,6 +4353,21 @@ impl SqlToRel<'_> {
                             .collect::<Vec<_>>(),
                         target_schema.metadata().clone(),
                     );
+                    for (index, (column, written)) in
+                        named_columns.iter().zip(&insert.columns).enumerate()
+                    {
+                        let span = convert_parser_span(written.span);
+                        if written_row.index_of(column).is_err() {
+                            return Err(unknown_target_column(column, &table_ref, span));
+                        }
+                        if named_columns[..index].contains(column) {
+                            let message =
+                                format!("column \"{column}\" specified more than once");
+                            let diagnostic = Diagnostic::new_error(message.clone(), span);
+                            return Err(sqlstate_datafusion_err("42701", message)
+                                .with_diagnostic(diagnostic));
+                        }
+                    }
                     let written_columns: Vec<String> = if named_columns.is_empty() {
                         let width = match &insert.kind {
                             ast::MergeInsertKind::DefaultValues => 0,
@@ -4379,7 +4391,6 @@ impl SqlToRel<'_> {
                         ast::MergeInsertKind::DefaultValues => {
                             MergeInsertKind::Values(vec![
                                 self.merge_insert_row_in_table_order(
-                                    &table_ref,
                                     &written_row,
                                     &named_columns,
                                     &[],
@@ -4403,7 +4414,6 @@ impl SqlToRel<'_> {
                                     });
                                 }
                                 rows.push(self.merge_insert_row_in_table_order(
-                                    &table_ref,
                                     &written_row,
                                     &named_columns,
                                     &expr_row,
@@ -4868,7 +4878,7 @@ impl SqlToRel<'_> {
                 .ok_or_else(|| plan_datafusion_err!("Empty column id"))?
                 .as_ident()
                 .unwrap();
-            Ok(ident.value.clone())
+            Ok(self.ident_normalizer.normalize(ident.clone()))
         };
 
         // Assignments through a subscript or field path, per column in
@@ -5278,18 +5288,21 @@ impl SqlToRel<'_> {
                 }
                 let expr = match assign_map.remove(field.name()) {
                     // `SET col = DEFAULT` writes the column's declared default,
-                    // or NULL when it has none — the same resolution an
-                    // omitted INSERT value takes.
+                    // the written view's before the base relation's, or NULL
+                    // when it has none — the same resolution an omitted
+                    // INSERT value takes.
                     Some(new_value)
                         if matches!(
                             new_value.as_ref(),
                             SQLExpr::Identifier(ident) if is_default_identifier(ident)
                         ) =>
                     {
-                        let default = generated_columns
-                            .as_ref()
-                            .and_then(|generated| {
-                                generated.explicit_default(field.name())
+                        let default = view_target
+                            .and_then(|target| target.base_column_default(field.name()))
+                            .or_else(|| {
+                                generated_columns.as_ref().and_then(|generated| {
+                                    generated.explicit_default(field.name())
+                                })
                             })
                             .or_else(|| {
                                 table_source.get_column_default(field.name()).cloned()
@@ -6018,11 +6031,14 @@ impl SqlToRel<'_> {
         } else {
             &implied_columns
         };
-        let column_default = |name: &str| {
+        let view_default = |name: &str| {
             view_column_defaults
                 .iter()
                 .find(|(column, _)| column.eq_ignore_ascii_case(name))
                 .map(|(_, expression)| expression.expression().clone())
+        };
+        let column_default = |name: &str| {
+            view_default(name)
                 .or_else(|| table_source.get_column_default(name).cloned())
         };
 
@@ -6315,13 +6331,19 @@ impl SqlToRel<'_> {
                             // (another row writes it) evaluates the column's
                             // default here, drawing its sequence row by row.
                             // A column the write omits is filled by the host,
-                            // so its slots draw nothing of their own.
+                            // so its slots draw nothing of their own. A
+                            // default of the view the statement writes comes
+                            // before either.
                             let provided = !records_target_columns
                                 || target_col_names.iter().any(|column| column == name);
-                            let explicit = generated_columns
-                                .as_ref()
-                                .filter(|_| provided)
-                                .and_then(|generated| generated.explicit_default(name));
+                            let explicit = view_default(name).or_else(|| {
+                                generated_columns
+                                    .as_ref()
+                                    .filter(|_| provided)
+                                    .and_then(|generated| {
+                                        generated.explicit_default(name)
+                                    })
+                            });
                             ValuesDefault::Column(
                                 explicit.or_else(|| column_default(name)),
                             )
@@ -6546,12 +6568,12 @@ impl SqlToRel<'_> {
             // for is skipped: the statement reads no target row of its own.
             (false, false, Some(InsertConflict::IgnoreOnIndex(indexes))) => {
                 InsertOp::WithConflictClause(OnConflict::new(
-                    Some(ConflictTarget::Index(
+                    Some(ConflictTarget::Indexes(vec![
                         crate::dml_front::dupkey_hint_arbiter(
                             indexes,
                             table_source.unique_index_arbiters(),
                         )?,
-                    )),
+                    ])),
                     OnConflictAction::DoNothing,
                 ))
             }
@@ -6564,6 +6586,7 @@ impl SqlToRel<'_> {
                     &table_source,
                     &table_schema,
                     generated_columns.as_ref(),
+                    view_column_defaults,
                     source,
                     outer_planner_context,
                     &mut target_read_columns,
@@ -6581,11 +6604,6 @@ impl SqlToRel<'_> {
                 "Conflicting insert operations: `overwrite` and `replace_into` cannot both be true"
             )?,
         };
-        if let InsertOp::WithConflictClause(conflict) = &insert_op {
-            if let Some(ConflictTarget::Columns(columns)) = &conflict.conflict_target {
-                target_read_columns.extend(columns.iter().cloned());
-            }
-        }
         let mut target_select_rights = match &insert_op {
             // An arbiter the statement infers reads the target's rows to find
             // a conflict, and DO UPDATE reads the conflicting row. Oracle's
@@ -6741,7 +6759,8 @@ impl SqlToRel<'_> {
     /// the values that would have been inserted).
     /// Plan an `ON CONFLICT` clause against the INSERT `source`. A DO UPDATE
     /// sub-select is computed on the source, which comes back widened by one
-    /// column per sub-select.
+    /// column per sub-select. `view_column_defaults` are those of the view
+    /// the INSERT writes, keyed by base column.
     #[expect(clippy::too_many_arguments)]
     fn plan_on_conflict(
         &self,
@@ -6751,6 +6770,7 @@ impl SqlToRel<'_> {
         table_source: &Arc<dyn TableSource>,
         table_schema: &DFSchema,
         generated_columns: Option<&DmlGeneratedColumns>,
+        view_column_defaults: &[(String, BoundSqlExpression)],
         source: LogicalPlan,
         planner_context: &mut PlannerContext,
         target_read_columns: &mut Vec<String>,
@@ -6862,10 +6882,15 @@ impl SqlToRel<'_> {
                         AssignmentTarget::Indirection(target) => {
                             let (column, mut path) = split_column_target(&target.column)?;
                             path.extend(target.indirection.iter().cloned());
-                            vec![((column, path), Cow::Borrowed(&assignment.value))]
+                            vec![(
+                                &target.column,
+                                (column, path),
+                                Cow::Borrowed(&assignment.value),
+                            )]
                         }
                         AssignmentTarget::ColumnName(name) => {
                             vec![(
+                                name,
                                 split_column_target(name)?,
                                 Cow::Borrowed(&assignment.value),
                             )]
@@ -6899,18 +6924,18 @@ impl SqlToRel<'_> {
                                 .iter()
                                 .zip(values)
                                 .map(|(target, value)| {
-                                    Ok((split_column_target(target)?, value))
+                                    Ok((target, split_column_target(target)?, value))
                                 })
                                 .collect::<Result<Vec<_>>>()?
                         }
                     };
-                    for ((column, path), value) in targets {
+                    for (written, (column, path), value) in targets {
                         let field = table_schema.field_with_unqualified_name(&column).map_err(
                             |_| {
-                                refusal_datafusion_err!(
-                                    "42703",
-                                    "column \"{column}\" of relation \"{}\" does not exist",
-                                    table_name.table()
+                                unknown_target_column(
+                                    &column,
+                                    table_name,
+                                    Self::reference_start_span(written),
                                 )
                             },
                         )?;
@@ -7025,8 +7050,15 @@ impl SqlToRel<'_> {
                             .generated_column_write_error(table_name.table(), &target));
                     }
                     let value = if is_default {
-                        let default = generated_columns
-                            .and_then(|generated| generated.explicit_default(&target))
+                        let default = view_column_defaults
+                            .iter()
+                            .find(|(column, _)| column.eq_ignore_ascii_case(&target))
+                            .map(|(_, expression)| expression.expression().clone())
+                            .or_else(|| {
+                                generated_columns.and_then(|generated| {
+                                    generated.explicit_default(&target)
+                                })
+                            })
                             .or_else(|| table_source.get_column_default(&target).cloned())
                             .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
                         self.context_provider.bind_column_default(default)?
@@ -7198,9 +7230,13 @@ impl SqlToRel<'_> {
 
         let conflict_target = match conflict.conflict_target.as_ref() {
             None => None,
-            Some(ast::ConflictTarget::Columns(idents)) => Some(ConflictTarget::Columns(
-                idents.iter().map(|ident| ident.value.clone()).collect(),
-            )),
+            Some(ast::ConflictTarget::Columns(idents)) => Some(self.infer_arbiters(
+                idents.iter().cloned().map(SQLExpr::Identifier).collect(),
+                None,
+                table_source.as_ref(),
+                planner_context,
+                target_read_columns,
+            )?),
             Some(ast::ConflictTarget::OnConstraint(name)) => {
                 // PostgreSQL's grammar takes a bare `name` here, so a qualified
                 // name is a syntax error. The target is the constraint's catalog
@@ -7218,95 +7254,87 @@ impl SqlToRel<'_> {
                 };
                 Some(ConflictTarget::OnConstraint(ident.value.clone()))
             }
-            Some(ast::ConflictTarget::Inference(inference)) => {
-                let plain_columns = inference.predicate.is_none()
-                    && inference.elements.iter().all(|element| {
-                        element.collation.is_none()
-                            && element.opclass.is_none()
-                            && matches!(element.expr, SQLExpr::Identifier(_))
-                    });
-                if plain_columns {
-                    Some(ConflictTarget::Columns(
-                        inference
-                            .elements
-                            .iter()
-                            .filter_map(|element| match &element.expr {
-                                SQLExpr::Identifier(ident) => Some(ident.value.clone()),
-                                _ => None,
-                            })
-                            .collect(),
-                    ))
-                } else {
-                    // The elements and the predicate are planned over the
-                    // table's own columns, the way the table source planned
-                    // the keys of its unique indexes, and matched to an index
-                    // whose keys are the same set. A partial index arbitrates
-                    // only when the clause names its predicate. Both sides
-                    // are compared by the provider's inference key, which
-                    // is one for expressions that compute the same thing
-                    // however each was written and bound.
-                    let inference_schema = DFSchema::try_from(table_source.schema())?;
-                    let inference_key = |expr: &Expr| {
-                        self.context_provider
-                            .conflict_inference_key(expr, &inference_schema)
-                    };
-                    let mut elements = Vec::with_capacity(inference.elements.len());
-                    for element in &inference.elements {
-                        elements.push(inference_key(&self.sql_to_expr_ref(
-                            &element.expr,
-                            &inference_schema,
-                            planner_context,
-                        )?)?);
-                    }
-                    let predicate = match inference.predicate.as_ref() {
-                        Some(predicate) => Some(inference_key(&self.sql_to_expr_ref(
-                            predicate,
-                            &inference_schema,
-                            planner_context,
-                        )?)?),
-                        None => None,
-                    };
-                    let mut arbiter = None;
-                    for candidate in table_source.unique_index_arbiters() {
-                        if candidate.key_exprs.len() != elements.len() {
-                            continue;
-                        }
-                        let keys = candidate
-                            .key_exprs
-                            .iter()
-                            .map(inference_key)
-                            .collect::<Result<Vec<_>>>()?;
-                        let index_predicate = candidate
-                            .predicate
-                            .as_ref()
-                            .map(inference_key)
-                            .transpose()?;
-                        if elements.iter().all(|element| keys.contains(element))
-                            && keys.iter().all(|key| elements.contains(key))
-                            && match &index_predicate {
-                                None => true,
-                                Some(index_predicate) => {
-                                    predicate.as_ref() == Some(index_predicate)
-                                }
-                            }
-                        {
-                            arbiter = Some(candidate.name.clone());
-                            break;
-                        }
-                    }
-                    match arbiter {
-                        Some(arbiter) => Some(ConflictTarget::Index(arbiter)),
-                        None => {
-                            return refusal_err!("42P10",
-                                "there is no unique or exclusion constraint matching the ON CONFLICT specification"
-                            );
-                        }
-                    }
-                }
-            }
+            Some(ast::ConflictTarget::Inference(inference)) => Some(self.infer_arbiters(
+                inference
+                    .elements
+                    .iter()
+                    .map(|element| element.expr.clone())
+                    .collect(),
+                inference.predicate.as_ref(),
+                table_source.as_ref(),
+                planner_context,
+                target_read_columns,
+            )?),
         };
 
         Ok((OnConflict::new(conflict_target, action), source))
+    }
+
+    /// The unique indexes of `table_source` that an inference clause of
+    /// `elements` and `predicate` matches.
+    ///
+    /// The elements and the predicate are planned over the table's own
+    /// columns, the way the table source planned the keys of its unique
+    /// indexes, and an index matches when its keys are the same set. A
+    /// partial index matches only when the clause names its predicate. Both
+    /// sides are compared by the provider's inference key, which is one for
+    /// expressions that compute the same thing however each was written and
+    /// bound.
+    fn infer_arbiters(
+        &self,
+        elements: Vec<SQLExpr>,
+        predicate: Option<&SQLExpr>,
+        table_source: &dyn TableSource,
+        planner_context: &mut PlannerContext,
+        target_read_columns: &mut Vec<String>,
+    ) -> Result<ConflictTarget> {
+        let schema = DFSchema::try_from(table_source.schema())?;
+        let inference_key = |expr: &Expr| {
+            self.context_provider
+                .conflict_inference_key(expr, &schema)
+        };
+        let mut written_key = |written: &SQLExpr| -> Result<String> {
+            let planned = self.sql_to_expr_ref(written, &schema, planner_context)?;
+            // The clause reads the columns it names.
+            target_read_columns.extend(
+                planned
+                    .column_refs()
+                    .into_iter()
+                    .map(|column| column.name.clone()),
+            );
+            inference_key(&planned)
+        };
+        let elements = elements
+            .iter()
+            .map(&mut written_key)
+            .collect::<Result<HashSet<_>>>()?;
+        let predicate = predicate.map(&mut written_key).transpose()?;
+
+        let mut arbiters = Vec::new();
+        for candidate in table_source.unique_index_arbiters() {
+            if candidate.key_exprs.len() < elements.len() {
+                continue;
+            }
+            let keys = candidate
+                .key_exprs
+                .iter()
+                .map(inference_key)
+                .collect::<Result<HashSet<_>>>()?;
+            if keys != elements {
+                continue;
+            }
+            let index_predicate =
+                candidate.predicate.as_ref().map(inference_key).transpose()?;
+            if index_predicate.is_none() || index_predicate == predicate {
+                arbiters.push(candidate.id);
+            }
+        }
+        if arbiters.is_empty() {
+            return refusal_err!("42P10",
+                "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+            );
+        }
+        Ok(ConflictTarget::Indexes(arbiters))
     }
 
     #[expect(clippy::too_many_arguments)]

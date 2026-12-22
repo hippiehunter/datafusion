@@ -18,6 +18,7 @@
 //! [`TreeNode`] for visiting and rewriting expression and plan trees
 
 use crate::Result;
+use crate::descent::check_descent;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -39,6 +40,10 @@ type TransformCallback<'callback, N> = dyn FnMut(N) -> Result<Transformed<N>> + 
 // public TreeNode methods below remain generic, allocation-free adapters, but
 // every concrete node type now emits one recursive walk per traversal order
 // instead of one walk for every closure passed by downstream crates.
+//
+// The walks that take a node by value ask `check_descent` before they go
+// deeper. `apply` does not: many callers have no error to report, and it
+// takes little stack.
 #[inline(never)]
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn apply_impl<'node, 'callback, N: TreeNode>(
@@ -54,6 +59,7 @@ fn transform_down_impl<'callback, N: TreeNode>(
     node: N,
     f: &mut TransformCallback<'callback, N>,
 ) -> Result<Transformed<N>> {
+    check_descent()?;
     f(node)?.transform_children(|node| {
         node.map_children(|child| transform_down_impl(child, f))
     })
@@ -65,6 +71,7 @@ fn transform_up_impl<'callback, N: TreeNode>(
     node: N,
     f: &mut TransformCallback<'callback, N>,
 ) -> Result<Transformed<N>> {
+    check_descent()?;
     node.map_children(|child| transform_up_impl(child, f))?
         .transform_parent(f)
 }
@@ -76,6 +83,7 @@ fn transform_down_up_impl<'down, 'up, N: TreeNode>(
     f_down: &mut TransformCallback<'down, N>,
     f_up: &mut TransformCallback<'up, N>,
 ) -> Result<Transformed<N>> {
+    check_descent()?;
     handle_transform_recursion!(
         f_down(node),
         |child| transform_down_up_impl(child, f_down, f_up),
@@ -181,6 +189,7 @@ pub trait TreeNode: Sized {
         &'n self,
         visitor: &mut V,
     ) -> Result<TreeNodeRecursion> {
+        check_descent()?;
         visitor
             .f_down(self)?
             .visit_children(|| self.apply_children(|c| c.visit(visitor)))?
@@ -231,6 +240,7 @@ pub trait TreeNode: Sized {
         self,
         rewriter: &mut R,
     ) -> Result<Transformed<Self>> {
+        check_descent()?;
         handle_transform_recursion!(rewriter.f_down(self), |c| c.rewrite(rewriter), |n| {
             rewriter.f_up(n)
         })

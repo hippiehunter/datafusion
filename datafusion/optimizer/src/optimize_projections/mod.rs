@@ -37,6 +37,7 @@ use datafusion_expr::{
 
 use crate::optimize_projections::required_indices::RequiredIndices;
 use crate::utils::NamePreserver;
+use datafusion_common::descent::check_descent;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeContainer, TreeNodeRecursion,
 };
@@ -133,6 +134,7 @@ fn optimize_projections(
     config: &dyn OptimizerConfig,
     indices: RequiredIndices,
 ) -> Result<Transformed<LogicalPlan>> {
+    check_descent()?;
     // Recursively rewrite any nodes that may be able to avoid computation given
     // their parents' required indices.
     match plan {

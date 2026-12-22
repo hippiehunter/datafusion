@@ -60,8 +60,8 @@ use datafusion_common::{
 use datafusion_expr::function::PartitionEvaluatorArgs;
 use datafusion_expr::{
     AggregateUDF, ColumnarValue, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, TableSource, TypeSignature, Volatility, WindowUDF,
-    WindowUDFImpl,
+    ScalarUDFImpl, Signature, TableSource, TypeSignature, UniqueIndexArbiter, Volatility,
+    WindowUDF, WindowUDFImpl,
 };
 use datafusion_sql::parser::DFParser;
 use datafusion_sql::planner::{
@@ -2390,12 +2390,38 @@ impl ConformanceFunctionProvider for ConformanceSessionState {
 /// Empty table source for schema-only testing
 struct EmptyTable {
     schema: SchemaRef,
+    unique_indexes: Vec<UniqueIndexArbiter>,
 }
 
 impl EmptyTable {
     fn new(schema: SchemaRef) -> Self {
-        Self { schema }
+        Self {
+            schema,
+            unique_indexes: Vec::new(),
+        }
     }
+}
+
+/// The unique indexes an `ON CONFLICT` clause may infer.
+fn unique_indexes(table: &str) -> Vec<UniqueIndexArbiter> {
+    let keys: &[&[&str]] = match table {
+        "person" => &[&["id"]],
+        "t" | "t1" => &[&["a"], &["a", "b"]],
+        _ => &[],
+    };
+    keys.iter()
+        .zip(1..)
+        .map(|(columns, id)| UniqueIndexArbiter {
+            id,
+            name: format!("{table}_{}_key", columns.join("_")),
+            key_exprs: columns
+                .iter()
+                .map(|column| datafusion_expr::col(*column))
+                .collect(),
+            predicate: None,
+            deferrable: false,
+        })
+        .collect()
 }
 
 impl TableSource for EmptyTable {
@@ -2405,6 +2431,10 @@ impl TableSource for EmptyTable {
 
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
+    }
+
+    fn unique_index_arbiters(&self) -> &[UniqueIndexArbiter] {
+        &self.unique_indexes
     }
 }
 
@@ -2769,7 +2799,10 @@ impl<'a, F: ConformanceFunctionProvider> ContextProvider
         };
 
         match schema {
-            Ok(s) => Ok(Arc::new(EmptyTable::new(Arc::new(s)))),
+            Ok(s) => Ok(Arc::new(EmptyTable {
+                schema: Arc::new(s),
+                unique_indexes: unique_indexes(table_name),
+            })),
             Err(e) => Err(e),
         }
     }

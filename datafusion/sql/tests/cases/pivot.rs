@@ -547,7 +547,7 @@ fn unpivot_labels_are_constant_expressions_over_one_or_several_columns() {
     assert_eq!(output_names(&numbers), ["id", "k", "v"]);
     assert_eq!(
         numbers.schema().field_with_unqualified_name("k").unwrap().data_type(),
-        &DataType::Int64
+        &DataType::Int32
     );
 
     let tuples = planned(

@@ -466,6 +466,17 @@ fn an_unknown_column_is_reported_where_its_reference_starts() {
         ("INSERT INTO person (id, \"Nope\") VALUES (1, 2)", 1, 25),
         ("UPDATE person SET nope = 1", 1, 19),
         ("UPDATE person SET (id, nope) = (1, 2)", 1, 24),
+        (
+            "INSERT INTO person (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET nope = 1",
+            1,
+            67,
+        ),
+        (
+            "INSERT INTO person (id) VALUES (1) \
+             ON CONFLICT (id) DO UPDATE SET (age, nope) = (1, 2)",
+            1,
+            73,
+        ),
         ("UPDATE person SET age = nope", 1, 25),
         ("UPDATE person SET age = 1 RETURNING nope", 1, 37),
         ("DELETE FROM person RETURNING person.nope", 1, 30),
@@ -502,6 +513,44 @@ fn an_unknown_target_column_names_its_relation() {
             refused.message, "column \"nope\" of relation \"person\" does not exist",
             "{sql}"
         );
+    }
+}
+
+/// The `INTO` that names the table a statement creates stands in the
+/// statement's first SELECT block; one in any other block, or in a query
+/// inside the statement, is refused at the table's name, as PostgreSQL 18
+/// refuses it.
+#[test]
+fn an_into_that_creates_no_table_is_refused_at_its_name() {
+    let nested = "SELECT ... INTO is not allowed here";
+    let later = "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT";
+    for (sql, message, column) in [
+        ("SELECT * FROM (SELECT 1 AS a INTO t) AS d", nested, 35),
+        ("SELECT (SELECT 1 INTO t)", nested, 23),
+        ("SELECT 1 WHERE EXISTS (SELECT 1 INTO t)", nested, 38),
+        ("WITH w AS (SELECT 1 AS a INTO t) SELECT a FROM w", nested, 31),
+        ("CREATE TABLE c AS SELECT 1 AS a INTO t", nested, 38),
+        ("INSERT INTO person (id) SELECT 1 INTO t", nested, 39),
+        ("SELECT * FROM (SELECT 1 AS a INTO t UNION SELECT 2) AS d", nested, 35),
+        ("SELECT 1 AS a UNION SELECT 2 INTO t", later, 35),
+        ("SELECT 1 AS a UNION (SELECT 2 INTO t LIMIT 1)", later, 36),
+        ("VALUES (1) UNION SELECT 1 INTO t", later, 32),
+        ("SELECT 1 AS a INTO s EXCEPT SELECT 2 INTO t", later, 43),
+        ("SELECT * FROM (SELECT 1 AS a UNION SELECT 2 INTO t) AS d", later, 50),
+    ] {
+        let error = refusal(sql);
+        let DataFusionError::External(external) = error.find_root() else {
+            panic!("{sql}: not a SQLSTATE refusal: {error}");
+        };
+        let refused = external
+            .downcast_ref::<DataFusionSqlStateError>()
+            .expect("a SQLSTATE refusal");
+        assert_eq!(
+            (refused.sqlstate.as_str(), refused.message.as_str()),
+            ("42601", message),
+            "{sql}"
+        );
+        assert_eq!(refusal_start(sql), Some(Location::new(1, column)), "{sql}");
     }
 }
 

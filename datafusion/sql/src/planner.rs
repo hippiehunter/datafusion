@@ -29,6 +29,7 @@ use std::vec;
 pub use crate::planner_extension::*;
 use crate::relation::model::ModelScope;
 use crate::utils::make_decimal_type;
+use crate::with_items::WithItems;
 use arrow::datatypes::*;
 use datafusion_common::TableReference;
 use datafusion_common::{refusal_datafusion_err, refusal_err};
@@ -42,6 +43,7 @@ use datafusion_common::{
     DFSchemaRef, Diagnostic, SchemaError, field_not_found, internal_err,
     };
 use datafusion_expr::Expr;
+use datafusion_expr::logical_plan::builder::projection_output_name;
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 use datafusion_expr::utils::find_column_exprs;
 use sqlparser::ast::{AccessExpr, ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
@@ -311,9 +313,8 @@ pub struct PlannerContext {
     /// parameter list rather than the types some parameters were given.
     parameter_list_fixed: bool,
     forbidden_subquery_position: Option<&'static str>,
-    /// Map of CTE name to logical plan of the WITH clause.
-    /// Use `Arc<LogicalPlan>` to allow cheap cloning
-    ctes: HashMap<String, Arc<LogicalPlan>>,
+    /// The WITH items in scope.
+    ctes: WithItems,
     /// The range variables an outer join can null-extend that a query reads
     /// as a whole row; each carries a hidden row-presence column.
     null_extended_whole_rows: HashSet<String>,
@@ -461,7 +462,7 @@ impl PlannerContext {
             prepare_param_data_types: Arc::new(vec![]),
             parameter_list_fixed: false,
             forbidden_subquery_position: None,
-            ctes: HashMap::new(),
+            ctes: WithItems::default(),
             null_extended_whole_rows: HashSet::new(),
             whole_row_sources: HashMap::new(),
             aliased_relations: HashSet::new(),
@@ -938,20 +939,27 @@ impl PlannerContext {
     /// Returns true if there is a Common Table Expression (CTE) /
     /// Subquery for the specified name
     pub fn contains_cte(&self, cte_name: &str) -> bool {
-        self.ctes.contains_key(cte_name)
+        self.ctes.get(cte_name).is_some()
     }
 
     /// Inserts a LogicalPlan for the Common Table Expression (CTE) /
     /// Subquery for the specified name
-    pub fn insert_cte(&mut self, cte_name: impl Into<String>, plan: LogicalPlan) {
-        let cte_name = cte_name.into();
-        self.ctes.insert(cte_name, Arc::new(plan));
+    ///
+    /// # Errors
+    ///
+    /// When the plan, with those of the CTEs it reads, is nested too deeply.
+    pub fn insert_cte(
+        &mut self,
+        cte_name: impl Into<String>,
+        plan: LogicalPlan,
+    ) -> Result<()> {
+        self.ctes.insert(cte_name.into(), plan)
     }
 
     /// Return a plan for the Common Table Expression (CTE) / Subquery for the
     /// specified name
     pub fn get_cte(&self, cte_name: &str) -> Option<&LogicalPlan> {
-        self.ctes.get(cte_name).map(|cte| cte.as_ref())
+        self.ctes.get(cte_name)
     }
 
     /// Remove the plan of CTE / Subquery for the specified name
@@ -1337,11 +1345,11 @@ impl<'a> SqlToRel<'a> {
     }
 
     /// Name the columns of a relation a statement creates from a query: a
-    /// view, a table created `AS` a query, or a `SELECT INTO` target. The
-    /// `declared` names come first. Each remaining column keeps its alias or
-    /// the name of the column it references, and an unaliased expression
-    /// takes the name the provider's dialect gives it; `items` is the select
-    /// list naming the columns, `None` when it is not one item per column.
+    /// view, or a table created `AS` a query. The `declared` names come first.
+    /// Each remaining column keeps its alias or the name of the column it
+    /// references, and an unaliased expression takes the name the provider's
+    /// dialect gives it; `items` is the select list naming the columns,
+    /// `None` when it is not one item per column.
     /// A relation cannot have two columns of one name.
     pub(crate) fn name_created_relation_columns(
         &self,
@@ -1383,7 +1391,7 @@ impl<'a> SqlToRel<'a> {
             .map(|index| match declared.get(index) {
                 Some(ident) => self.ident_normalizer.normalize(ident.clone()),
                 None => implicit_name(index)
-                    .unwrap_or_else(|| schema.field(index).name().clone()),
+                    .unwrap_or_else(|| projection_output_name(schema.field(index)).to_owned()),
             })
             .collect::<Vec<_>>();
         let mut seen = HashSet::with_capacity(num_fields);

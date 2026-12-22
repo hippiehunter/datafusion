@@ -18,11 +18,10 @@
 //! [`OptimizeUnions`]: removes `Union` nodes in the logical plan.
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
-use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
+use datafusion_common::{DFSchema, DFSchemaRef, Result};
 use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
-use datafusion_expr::{Distinct, LogicalPlan, Projection, Union};
-use itertools::Itertools;
+use datafusion_expr::{Distinct, Expr, LogicalPlan, Projection, Union};
 use std::sync::Arc;
 
 #[derive(Default, Debug)]
@@ -43,8 +42,10 @@ impl OptimizerRule for OptimizeUnions {
         "optimize_unions"
     }
 
+    /// The outermost union of a chain takes the inputs of every union below
+    /// it, so a chain is walked once however long it is.
     fn apply_order(&self) -> Option<ApplyOrder> {
-        Some(ApplyOrder::BottomUp)
+        Some(ApplyOrder::TopDown)
     }
 
     fn supports_rewrite(&self) -> bool {
@@ -57,95 +58,149 @@ impl OptimizerRule for OptimizeUnions {
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
-            LogicalPlan::Union(Union { mut inputs, .. }) if inputs.len() == 1 => Ok(
-                Transformed::yes(Arc::unwrap_or_clone(inputs.pop().unwrap())),
-            ),
-            LogicalPlan::Union(Union { inputs, schema }) => {
-                let inputs = inputs
-                    .into_iter()
-                    .flat_map(extract_plans_from_union)
-                    .map(|plan| coerce_plan_expr_for_schema(plan, &schema))
-                    .collect::<Result<Vec<_>>>()?;
-
-                Ok(Transformed::yes(LogicalPlan::Union(Union {
-                    inputs: inputs.into_iter().map(Arc::new).collect_vec(),
-                    schema,
-                })))
+            LogicalPlan::Union(union) => {
+                flatten_union(union, false).map(Transformed::yes)
             }
-            LogicalPlan::Distinct(Distinct::All(nested_plan)) => {
-                match Arc::unwrap_or_clone(nested_plan) {
-                    LogicalPlan::Union(Union { inputs, schema }) => {
-                        let inputs = inputs
-                            .into_iter()
-                            .map(extract_plan_from_distinct)
-                            .flat_map(extract_plans_from_union)
-                            .map(|plan| coerce_plan_expr_for_schema(plan, &schema))
-                            .collect::<Result<Vec<_>>>()?;
-
-                        Ok(Transformed::yes(LogicalPlan::Distinct(Distinct::All(
-                            Arc::new(LogicalPlan::Union(Union {
-                                inputs: inputs.into_iter().map(Arc::new).collect_vec(),
-                                schema: Arc::clone(&schema),
-                            })),
-                        ))))
-                    }
-                    nested_plan => Ok(Transformed::no(LogicalPlan::Distinct(
-                        Distinct::All(Arc::new(nested_plan)),
-                    ))),
-                }
+            LogicalPlan::Distinct(Distinct::All(input))
+                if matches!(input.as_ref(), LogicalPlan::Union(_)) =>
+            {
+                let input = match Arc::unwrap_or_clone(input) {
+                    LogicalPlan::Union(union) => flatten_union(union, true)?,
+                    input => input,
+                };
+                Ok(Transformed::yes(LogicalPlan::Distinct(Distinct::All(
+                    Arc::new(input),
+                ))))
             }
             _ => Ok(Transformed::no(plan)),
         }
     }
 }
 
-fn extract_plans_from_union(plan: Arc<LogicalPlan>) -> Vec<LogicalPlan> {
-    match Arc::unwrap_or_clone(plan) {
-        LogicalPlan::Union(Union { inputs, .. }) => inputs
-            .into_iter()
-            .map(Arc::unwrap_or_clone)
-            .collect::<Vec<_>>(),
-        // While unnesting, unwrap a Projection whose input is a nested Union,
-        // flatten the inner Union, and push the same Projection down onto
-        // each of the nested Union’s children.
-        //
-        // Example:
-        //   Union { Projection { Union { plan1, plan2 } }, plan3 }
-        //     => Union { Projection { plan1 }, Projection { plan2 }, plan3 }
-        LogicalPlan::Projection(Projection {
-            expr,
-            input,
-            schema,
-            ..
-        }) => match Arc::unwrap_or_clone(input) {
-            LogicalPlan::Union(Union { inputs, .. }) => inputs
-                .into_iter()
-                .map(Arc::unwrap_or_clone)
-                .map(|plan| {
-                    LogicalPlan::Projection(
-                        Projection::try_new_with_schema(
-                            expr.clone(),
-                            Arc::new(plan),
-                            Arc::clone(&schema),
-                        )
-                        .unwrap(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-
-            plan => vec![LogicalPlan::Projection(
-                Projection::try_new_with_schema(expr, Arc::new(plan), schema).unwrap(),
-            )],
-        },
-        plan => vec![plan],
-    }
+/// What is left to do for the inputs of a union.
+enum Step {
+    /// Take the plans of one input of the union that `schema` describes.
+    Input {
+        plan: Arc<LogicalPlan>,
+        schema: DFSchemaRef,
+        /// Only distinct rows of the union are kept, so an input need not
+        /// remove its own duplicates.
+        distinct: bool,
+    },
+    /// Read the plans taken since `from` under the projection that stood
+    /// above their union.
+    Project {
+        from: usize,
+        expr: Vec<Expr>,
+        schema: DFSchemaRef,
+    },
+    /// Read the plans taken since `from` in the column types of `schema`.
+    Coerce { from: usize, schema: DFSchemaRef },
 }
 
-fn extract_plan_from_distinct(plan: Arc<LogicalPlan>) -> Arc<LogicalPlan> {
-    match Arc::unwrap_or_clone(plan) {
-        LogicalPlan::Distinct(Distinct::All(plan)) => plan,
-        plan => Arc::new(plan),
+/// `union` over the inputs of the unions nested in it, or its only input.
+///
+/// A projection over a nested union moves onto each input of that union:
+///
+/// ```text
+/// Union { Projection { Union { plan1, plan2 } }, plan3 }
+///   => Union { Projection { plan1 }, Projection { plan2 }, plan3 }
+/// ```
+fn flatten_union(union: Union, distinct: bool) -> Result<LogicalPlan> {
+    let Union { inputs, schema } = union;
+    let mut plans: Vec<LogicalPlan> = Vec::with_capacity(inputs.len());
+    let mut steps = Vec::new();
+    push_inputs(&mut steps, inputs, &schema, distinct);
+    while let Some(step) = steps.pop() {
+        match step {
+            Step::Input {
+                plan,
+                schema,
+                distinct,
+            } => {
+                let plan = match Arc::unwrap_or_clone(plan) {
+                    LogicalPlan::Distinct(Distinct::All(input)) if distinct => {
+                        Arc::unwrap_or_clone(input)
+                    }
+                    plan => plan,
+                };
+                let from = plans.len();
+                match plan {
+                    LogicalPlan::Union(nested) => {
+                        if !same_types(&nested.schema, &schema) {
+                            steps.push(Step::Coerce { from, schema });
+                        }
+                        push_inputs(&mut steps, nested.inputs, &nested.schema, distinct);
+                    }
+                    LogicalPlan::Projection(Projection {
+                        expr,
+                        input,
+                        schema: projected,
+                        ..
+                    }) if matches!(input.as_ref(), LogicalPlan::Union(_)) => {
+                        if !same_types(&projected, &schema) {
+                            steps.push(Step::Coerce { from, schema });
+                        }
+                        steps.push(Step::Project {
+                            from,
+                            expr,
+                            schema: projected,
+                        });
+                        if let LogicalPlan::Union(nested) = Arc::unwrap_or_clone(input) {
+                            push_inputs(&mut steps, nested.inputs, &nested.schema, false);
+                        }
+                    }
+                    plan => plans.push(coerce_plan_expr_for_schema(plan, &schema)?),
+                }
+            }
+            Step::Project { from, expr, schema } => {
+                let nested = plans.split_off(from);
+                for plan in nested {
+                    plans.push(LogicalPlan::Projection(Projection::try_new_with_schema(
+                        expr.clone(),
+                        Arc::new(plan),
+                        Arc::clone(&schema),
+                    )?));
+                }
+            }
+            Step::Coerce { from, schema } => {
+                let nested = plans.split_off(from);
+                for plan in nested {
+                    plans.push(coerce_plan_expr_for_schema(plan, &schema)?);
+                }
+            }
+        }
     }
+    if plans.len() == 1 {
+        return Ok(plans.remove(0));
+    }
+    Ok(LogicalPlan::Union(Union {
+        inputs: plans.into_iter().map(Arc::new).collect(),
+        schema,
+    }))
+}
+
+/// Puts the inputs of a union on `steps` so that the first is taken first.
+fn push_inputs(
+    steps: &mut Vec<Step>,
+    inputs: Vec<Arc<LogicalPlan>>,
+    schema: &DFSchemaRef,
+    distinct: bool,
+) {
+    steps.extend(inputs.into_iter().rev().map(|plan| Step::Input {
+        plan,
+        schema: Arc::clone(schema),
+        distinct,
+    }));
+}
+
+fn same_types(left: &DFSchema, right: &DFSchema) -> bool {
+    left.fields().len() == right.fields().len()
+        && left
+            .fields()
+            .iter()
+            .zip(right.fields())
+            .all(|(left, right)| left.data_type() == right.data_type())
 }
 
 #[cfg(test)]
@@ -381,6 +436,37 @@ mod tests {
           Projection: id AS table_id, key, value
             TableScan: table
           TableScan: table
+        ")
+    }
+
+    /// A projection is read once for each distinct row below it, so the
+    /// distinct union under one keeps its own duplicate removal.
+    #[test]
+    fn a_distinct_union_below_a_projection_stays_distinct() -> Result<()> {
+        let plan_builder = table_scan(Some("table"), &schema(), None)?;
+
+        let distinct = plan_builder
+            .clone()
+            .union_distinct(plan_builder.clone().build()?)?
+            .build()?;
+        let plan = plan_builder
+            .clone()
+            .union(distinct)?
+            .project(vec![col("id").alias("table_id"), col("key"), col("value")])?
+            .union_distinct(plan_builder.build()?)?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Distinct:
+          Union
+            Projection: id AS table_id, key, value
+              TableScan: table
+            Projection: id AS table_id, key, value
+              Distinct:
+                Union
+                  TableScan: table
+                  TableScan: table
+            TableScan: table
         ")
     }
 

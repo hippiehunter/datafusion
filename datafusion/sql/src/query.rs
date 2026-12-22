@@ -16,7 +16,6 @@
 // under the License.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::cte::under_with_list;
@@ -25,23 +24,24 @@ use crate::planner::{PlannerContext, RowLimitingBound, RowLimitingTies, SqlToRel
 
 use crate::expr::PositionClause;
 use crate::stack::StackGuard;
+use crate::utils::convert_parser_span;
+use datafusion_common::descent::check_descent;
 use datafusion_common::error::sqlstate_datafusion_err_with_detail;
-use datafusion_common::refusal_err;
 use datafusion_common::{
-    Constraints, DFSchema, Result, ScalarValue, not_impl_err, plan_err,
+    DFSchema, DataFusionError, Diagnostic, Result, ScalarValue, not_impl_err, plan_err,
     sqlstate_datafusion_err,
 };
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use arrow::datatypes::DataType;
 use datafusion_expr::expr::{Sort, WindowFunction, WindowFunctionParams};
 
 use datafusion_expr::{
-    CreateMemoryTable, CreateMemoryTableSpec, DdlStatement, Distinct, Expr, LogicalPlan,
-    LogicalPlanBuilder, Projection, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunctionDefinition, cast, lit,
+    Distinct, Expr, LogicalPlan, LogicalPlanBuilder, Projection, WindowFrame,
+    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, cast, lit,
 };
 use sqlparser::ast::{
     Expr as SQLExpr, Fetch, Ident, LimitClause, LimitValue, OrderBy, OrderByExpr,
-    OrderByKind, Query, SelectInto, SelectItem, SetExpr,
+    ObjectName, OrderByKind, Query, SetExpr, Spanned,
 };
 use sqlparser::tokenizer::Span;
 
@@ -106,6 +106,8 @@ impl SqlToRel<'_> {
         query: &Query,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        check_descent()?;
+        self.refuse_select_into(&query.body, true)?;
         // Whether this query's body resolves its select list's untyped
         // values; the queries of its WITH clause each resolve their own.
         let resolve_unknowns = outer_planner_context.take_resolve_unknowns();
@@ -147,9 +149,7 @@ impl SqlToRel<'_> {
                     planner_context,
                 )?;
                 let plan = self.apply_query_locks(plan, query, planner_context)?;
-                let plan = self.plan_locking_level(plan, query)?;
-                // Process the `SELECT INTO` after `LIMIT`.
-                self.select_into_ref(plan, &select.projection, select.into.as_ref())
+                self.plan_locking_level(plan, query)
             }
             other => {
                 // The functions called from `set_expr_to_plan_ref()` need more than 128KB
@@ -642,39 +642,58 @@ impl SqlToRel<'_> {
         }
     }
 
-    /// A `SELECT INTO` creates a table from the query `projection` names.
-    fn select_into_ref(
-        &self,
-        plan: LogicalPlan,
-        projection: &[SelectItem],
-        select_into: Option<&SelectInto>,
-    ) -> Result<LogicalPlan> {
-        match select_into {
-            Some(into) => Ok(LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(
-                CreateMemoryTable::new(
-                    CreateMemoryTableSpec {
-                        name: self.object_name_to_table_reference(into.name.clone())?,
-                        constraints: Constraints::default(),
-                        if_not_exists: false,
-                        or_replace: false,
-                        temporary: false,
-                        column_defaults: vec![],
-                        generated_expressions: vec![],
-                        storage_parameters: BTreeMap::new(),
-                        partitioning: None,
-                        partition_of: None,
-                        inherits: Vec::new(),
-                    },
-                    Arc::new(self.name_created_relation_columns(
-                        plan,
-                        Some(projection),
-                        &[],
-                    )?),
-                ),
-            ))),
-            _ => Ok(plan),
-        }
+    /// Refuse an `INTO` that names a table in a SELECT block of `body`. The
+    /// one that creates a table belongs to a whole statement, whose first
+    /// block it is written in, and the parser reads it as part of the
+    /// statement ([`sqlparser::ast::CreateTable::select_into`]); one that is
+    /// still in a block is in a query inside a statement, or in a block of a
+    /// set operation after the `first`.
+    fn refuse_select_into(&self, mut body: &SetExpr, first: bool) -> Result<()> {
+        // A chain of set operations nests to the left, as deep as it is long.
+        let mut later_blocks = Vec::new();
+        let into = loop {
+            match body {
+                SetExpr::Select(select) | SetExpr::OracleModel { select, .. } => {
+                    break select.into.as_ref();
+                }
+                SetExpr::Query(query) => body = &query.body,
+                SetExpr::SetOperation { left, right, .. } => {
+                    later_blocks.push(right);
+                    body = left;
+                }
+                _ => break None,
+            }
+        };
+        let Some(into) = into else {
+            return later_blocks
+                .into_iter()
+                .rev()
+                .try_for_each(|block| self.refuse_select_into(block, false));
+        };
+        Err(if self.context_provider.oracle_select_list_positions() {
+            refusal_at(&into.name, "ORA-01744: inappropriate INTO")
+        } else if first {
+            select_into_refusal(&into.name)
+        } else {
+            refusal_at(
+                &into.name,
+                "INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT",
+            )
+        })
     }
+}
+
+/// PostgreSQL's refusal of a `SELECT ... INTO` the table `name` written where
+/// no table may be created: in a query inside a statement, or as a statement
+/// of a rule or of a `BEGIN ATOMIC` body.
+pub fn select_into_refusal(name: &ObjectName) -> DataFusionError {
+    refusal_at(name, "SELECT ... INTO is not allowed here")
+}
+
+/// The syntax error `refusal`, at `name`.
+fn refusal_at(name: &ObjectName, refusal: &str) -> DataFusionError {
+    let diagnostic = Diagnostic::new_error(refusal, convert_parser_span(name.span()));
+    refusal_datafusion_err!("42601", "{refusal}"; diagnostic = diagnostic)
 }
 
 /// The sort keys of an ORDER BY with each key whose expression an earlier key

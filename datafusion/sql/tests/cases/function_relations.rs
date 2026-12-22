@@ -234,6 +234,51 @@ fn unnest_reads_an_earlier_from_item_in_every_join_position() {
     }
 }
 
+/// `JSON_TABLE` reads the FROM items before it as any function in FROM does.
+#[test]
+fn json_table_reads_an_earlier_from_item_in_every_join_position() {
+    let columns = "'$[*]' COLUMNS (v INT PATH '$')";
+    for (from, join) in [
+        (format!("j1, JSON_TABLE(j1.j1_string, {columns}) AS x"), JoinType::Inner),
+        (format!("j1, LATERAL JSON_TABLE(j1_string, {columns}) AS x"), JoinType::Inner),
+        (format!("j1 CROSS JOIN JSON_TABLE(j1.j1_string, {columns}) AS x"), JoinType::Inner),
+        (
+            format!("j1 AS t JOIN JSON_TABLE(t.j1_string, {columns}) AS x ON x.v > t.j1_id"),
+            JoinType::Inner,
+        ),
+        (
+            format!("j1 LEFT JOIN JSON_TABLE(j1.j1_string, {columns}) AS x ON true"),
+            JoinType::Left,
+        ),
+    ] {
+        let sql = format!("SELECT x.v FROM {from}");
+        let planned = plan(&sql);
+        assert!(reads_earlier_item(&planned), "{sql}:\n{}", planned.display_indent());
+        assert_eq!(join_types(&planned), vec![join], "{sql}");
+        assert_eq!(column_names(&planned), vec!["v"], "{sql}");
+    }
+    // Without a reference it is a relation of its own.
+    let sql = format!("SELECT x.v FROM j1, JSON_TABLE('[1]', {columns}) AS x");
+    assert!(!reads_earlier_item(&plan(&sql)), "{sql}");
+    // The right item of a RIGHT or FULL join may not read the left one.
+    for join in ["RIGHT", "FULL"] {
+        let sql = format!(
+            "SELECT x.v FROM j1 {join} JOIN JSON_TABLE(j1.j1_string, {columns}) AS x ON true"
+        );
+        let error = try_plan(&sql).expect_err(&sql);
+        assert_eq!(sqlstate(&error).as_deref(), Some("42P10"), "{sql}: {error}");
+    }
+}
+
+fn sqlstate(error: &DataFusionError) -> Option<String> {
+    match error.find_root() {
+        DataFusionError::External(external) => external
+            .downcast_ref::<DataFusionSqlStateError>()
+            .map(|error| error.sqlstate.clone()),
+        _ => None,
+    }
+}
+
 #[test]
 fn an_earlier_item_is_read_through_its_alias() {
     for sql in [

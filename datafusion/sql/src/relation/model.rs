@@ -862,7 +862,6 @@ impl SqlToRel<'_> {
             })
             .collect();
         source_select.distinct = None;
-        source_select.into = None;
         let source = self.select_to_plan_ref(&source_select, None, planner_context)?;
         let block_relations = from_item_range_variables(&source)?;
         let block_columns = from_item_column_names(&source)?;

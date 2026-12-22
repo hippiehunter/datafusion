@@ -33,6 +33,7 @@ use datafusion_common::{
     DFSchema, Result, ScalarValue, Span, internal_datafusion_err, internal_err,
     not_impl_err, plan_datafusion_err, plan_err, sqlstate_datafusion_err,
 };
+use datafusion_common::descent::check_descent;
 use datafusion_common::refusal_err;
 
 use datafusion_common::Diagnostic;
@@ -42,6 +43,7 @@ use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::expr::{
     AllExpr, AnyExpr, InList, Placeholder, QuantifiedSource, WildcardOptions,
 };
+use datafusion_expr::expr_rewriter::{HeldOperands, TypedOperand};
 use datafusion_expr::row_pattern::RowPatternFunction;
 use datafusion_expr::{
     BinaryExpr, Cast, Expr, ExprSchemable, GetFieldAccess, Like, Operator, lit,
@@ -97,6 +99,9 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         enum StackEntry<'a> {
             SQLExpr(&'a SQLExpr),
+            /// The last planned operand is a group of conditions
+            /// ([`is_condition_group`]).
+            ConditionGroup,
             Operator(BinaryOperator, sqlparser::tokenizer::Span),
         }
 
@@ -105,30 +110,52 @@ impl SqlToRel<'_> {
         // produces expressions in postfix notations, i.e. `a + b` => `a b +`.
         // See https://github.com/apache/datafusion/issues/1444
         let mut stack = vec![StackEntry::SQLExpr(sql.borrow())];
-        let mut eval_stack = vec![];
+        let mut eval_stack: Vec<TypedOperand> = vec![];
 
         while let Some(entry) = stack.pop() {
+            check_descent()?;
             match entry {
                 StackEntry::SQLExpr(sql_expr) => {
                     match sql_expr {
+                        // The operands of a parenthesized operator are those
+                        // of the operator: a chain is one however it is
+                        // parenthesized.
+                        SQLExpr::Nested(inner, _)
+                            if matches!(
+                                inner.as_ref(),
+                                SQLExpr::BinaryOp { .. } | SQLExpr::Nested(..)
+                            ) =>
+                        {
+                            stack.push(StackEntry::SQLExpr(inner.as_ref()));
+                        }
                         SQLExpr::BinaryOp {
                             left,
                             op,
                             right,
                             op_token,
                         } => {
-                            if matches!(op, BinaryOperator::Overlaps) {
+                            // `SQL%ROWCOUNT` is read as a modulo of two names
+                            // and is the bind of the statement's PL unit as a
+                            // whole.
+                            if let Some(expr) =
+                                self.context_provider.pl_unit_expression(sql_expr)?
+                            {
+                                eval_stack.push(TypedOperand::new(expr));
+                            } else if matches!(op, BinaryOperator::Overlaps) {
                                 let expr = self.plan_pg_overlaps_expr(
                                     left,
                                     right,
                                     schema,
                                     planner_context,
                                 )?;
-                                eval_stack.push(expr);
+                                eval_stack.push(TypedOperand::new(expr));
                             } else {
                                 // Note the order that we push the entries to the stack
                                 // is important. We want to visit the left node first.
                                 stack.push(StackEntry::Operator(op.clone(), op_token.0));
+                                if is_condition_group(op, right) {
+                                    stack.push(StackEntry::ConditionGroup);
+                                }
                                 stack.push(StackEntry::SQLExpr(right.as_ref()));
                                 stack.push(StackEntry::SQLExpr(left.as_ref()));
                             }
@@ -139,9 +166,14 @@ impl SqlToRel<'_> {
                                 schema,
                                 planner_context,
                             )?;
-                            eval_stack.push(expr);
+                            eval_stack.push(TypedOperand::new(expr));
                         }
                     }
+                }
+                StackEntry::ConditionGroup => {
+                    let group = eval_stack.pop().unwrap().into_expr();
+                    let group = self.plan_condition_group(group)?;
+                    eval_stack.push(TypedOperand::new(group));
                 }
                 StackEntry::Operator(op, op_span) => {
                     let right = eval_stack.pop().unwrap();
@@ -149,8 +181,8 @@ impl SqlToRel<'_> {
                     // The operands are planned; what fails here is applying
                     // the operator to them, which PostgreSQL reports at the
                     // operator.
-                    let expr = self.build_logical_expr(op, left, right, schema).map_err(
-                        |error| {
+                    let operand =
+                        self.apply_operator(op, left, right, schema).map_err(|error| {
                             if error.diagnostic().is_some() {
                                 return error;
                             }
@@ -159,16 +191,66 @@ impl SqlToRel<'_> {
                                 message,
                                 convert_parser_span(op_span),
                             ))
-                        },
-                    )?;
-                    eval_stack.push(expr);
+                        })?;
+                    eval_stack.push(operand);
                 }
             }
         }
 
         assert_eq!(1, eval_stack.len());
-        let expr = eval_stack.pop().unwrap();
-        Ok(expr)
+        Ok(eval_stack.pop().unwrap().into_expr())
+    }
+
+    /// `group`, conditions the SQL wrote in parentheses on the right of the
+    /// operator that joins them, as the registered planners plan it.
+    fn plan_condition_group(&self, mut group: Expr) -> Result<Expr> {
+        for planner in self.context_provider.get_expr_planners() {
+            match planner.plan_condition_group(group)? {
+                PlannerResult::Planned(planned) => return Ok(planned),
+                PlannerResult::Original(original) => group = original,
+            }
+        }
+        Ok(group)
+    }
+
+    /// `left op right`, each operand planned. The planners are shown a deep
+    /// operand of an arithmetic, bit or concatenation operator by its type:
+    /// they ask for it several times, and in a long chain the left operand is
+    /// all of the chain before the operator.
+    fn apply_operator(
+        &self,
+        op: BinaryOperator,
+        left: TypedOperand,
+        right: TypedOperand,
+        schema: &DFSchema,
+    ) -> Result<TypedOperand> {
+        let mut operands = HeldOperands::default();
+        if !is_planned_by_type(&op) {
+            let expr = self.build_logical_expr(
+                op,
+                left.into_expr(),
+                right.into_expr(),
+                schema,
+            )?;
+            return operands.finish(expr, schema);
+        }
+        let left = operands.show(left, schema);
+        let right = operands.show(right, schema);
+        if operands.is_empty() {
+            let expr = self.build_logical_expr(op, left, right, schema)?;
+            return operands.finish(expr, schema);
+        }
+        match self.build_logical_expr(op.clone(), left.clone(), right.clone(), schema) {
+            Ok(expr) => operands.finish(expr, schema),
+            // An error may name an operand, so it is the one that the
+            // operands themselves give.
+            Err(_) => {
+                let left = operands.put_back(left)?;
+                let right = operands.put_back(right)?;
+                let expr = self.build_logical_expr(op, left, right, schema)?;
+                operands.finish(expr, schema)
+            }
+        }
     }
 
     fn plan_pg_overlaps_expr(
@@ -788,6 +870,7 @@ impl SqlToRel<'_> {
         //       Follow the common pattern of extracting into a separate function for
         //       non-trivial arms. See https://github.com/apache/datafusion/pull/12384 for
         //       more context.
+        check_descent()?;
         if let Some(expr) = self.model_rule_expr(sql, planner_context)? {
             return Ok(expr);
         }
@@ -3099,6 +3182,43 @@ fn subscript_field_access(subscript: SubscriptStep) -> GetFieldAccess {
             stride: Box::new(lit(1i64)),
         },
     }
+}
+
+/// Whether `right`, the right operand of `op`, is conditions in parentheses
+/// that `op` joins too: `b AND c` of `a AND (b AND c)`.
+fn is_condition_group(op: &BinaryOperator, right: &SQLExpr) -> bool {
+    if !matches!(op, BinaryOperator::And | BinaryOperator::Or) {
+        return false;
+    }
+    let mut written = right;
+    while let SQLExpr::Nested(inner, _) = written {
+        written = inner.as_ref();
+    }
+    matches!(right, SQLExpr::Nested(..))
+        && matches!(written, SQLExpr::BinaryOp { op: inner, .. } if inner == op)
+}
+
+/// Whether the planners need no more of an operand of `op` than its type: an
+/// operator that computes a value from two others. The operands of a
+/// comparison are looked into (a row's fields, a character value's
+/// collation), and those of AND and OR lie in shallow trees.
+fn is_planned_by_type(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo
+            | BinaryOperator::StringConcat
+            | BinaryOperator::BitwiseOr
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseXor
+            | BinaryOperator::PGBitwiseXor
+            | BinaryOperator::PGBitwiseShiftLeft
+            | BinaryOperator::PGBitwiseShiftRight
+            | BinaryOperator::PGExp
+    )
 }
 
 /// Whether `expr` is an array value in `schema`.

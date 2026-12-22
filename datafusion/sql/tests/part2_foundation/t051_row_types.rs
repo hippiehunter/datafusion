@@ -147,12 +147,15 @@ fn t051_row_constructor_empty() {
 
 // ============================================================================
 // T051: Row types in CREATE TABLE
+//
+// PostgreSQL has no anonymous row type: a column takes a composite type, which
+// CREATE TYPE names, and ROW(...) there is a syntax error (42601).
 // ============================================================================
 
 /// T051: CREATE TABLE with ROW type column
 #[test]
 fn t051_create_table_with_row_type() {
-    assert_feature_supported!(
+    crate::assert_not_implemented!(
         "CREATE TABLE t (r ROW(x INT, y VARCHAR))",
         "T051",
         "CREATE TABLE with ROW type"
@@ -162,7 +165,7 @@ fn t051_create_table_with_row_type() {
 /// T051: CREATE TABLE with named ROW fields
 #[test]
 fn t051_create_table_with_named_row_fields() {
-    assert_feature_supported!(
+    crate::assert_not_implemented!(
         "CREATE TABLE t (id INT, location ROW(lat DOUBLE, lon DOUBLE, alt DOUBLE))",
         "T051",
         "CREATE TABLE with named ROW fields"
@@ -172,7 +175,7 @@ fn t051_create_table_with_named_row_fields() {
 /// T051: CREATE TABLE with multiple ROW columns
 #[test]
 fn t051_create_table_multiple_row_columns() {
-    assert_feature_supported!(
+    crate::assert_not_implemented!(
         "CREATE TABLE t (point1 ROW(x INT, y INT), point2 ROW(x INT, y INT))",
         "T051",
         "CREATE TABLE with multiple ROW columns"

@@ -2217,7 +2217,7 @@ impl Expr {
     /// - `rand()` returns `true`,
     /// - `a + rand()` returns `false`
     pub fn is_volatile_node(&self) -> bool {
-        matches!(self, Expr::ScalarFunction(func) if func.func.signature().volatility == Volatility::Volatile)
+        matches!(self, Expr::ScalarFunction(func) if func.func.volatility() == Volatility::Volatile)
     }
 
     /// Returns true if the expression is volatile, i.e. whether it can return different

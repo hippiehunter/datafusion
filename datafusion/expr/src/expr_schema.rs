@@ -18,7 +18,7 @@
 use super::{Between, Expr, Like, predicate_bounds};
 use crate::expr::{
     AggregateFunction, AggregateFunctionParams, Alias, AllExpr, AnyExpr, BinaryExpr,
-    Cast, InList, InSubquery, Placeholder, QuantifiedSource, ScalarFunction, TryCast,
+    Case, Cast, InList, InSubquery, Placeholder, QuantifiedSource, ScalarFunction, TryCast,
     Unnest, WindowFunction, WindowFunctionParams,
 };
 use crate::type_coercion::functions::{
@@ -34,6 +34,7 @@ use arrow::compute::can_cast_types;
 use arrow::datatypes::{DataType, Field, FieldRef};
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::FieldExt;
+use datafusion_common::descent::check_descent;
 use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
@@ -42,6 +43,7 @@ use datafusion_common::{
 };
 use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Trait to allow expr to typable with respect to a schema
@@ -120,6 +122,7 @@ impl ExprSchemable for Expr {
     /// (e.g. `[utf8] + [bool]`).
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn get_type(&self, schema: &dyn ExprSchema) -> Result<DataType> {
+        check_descent()?;
         match self {
             Expr::Alias(Alias { expr, name, .. }) => match &**expr {
                 Expr::Placeholder(Placeholder { field, .. }) => match &field {
@@ -165,8 +168,7 @@ impl ExprSchemable for Expr {
                 }
             }
             Expr::ScalarFunction(_func) => {
-                let return_type = self.to_field(schema)?.1.data_type().clone();
-                Ok(return_type)
+                Ok(self.value_field(schema)?.data_type().clone())
             }
             Expr::WindowFunction(window_function) => self
                 .window_function_field(schema, window_function)
@@ -177,7 +179,7 @@ impl ExprSchemable for Expr {
             }) => {
                 let fields = args
                     .iter()
-                    .map(|e| e.to_field(schema).map(|(_, f)| f))
+                    .map(|e| e.value_field(schema))
                     .collect::<Result<Vec<_>>>()?;
                 let new_fields = fields_with_aggregate_udf(&fields, func)
                     .map_err(|err| {
@@ -254,6 +256,7 @@ impl ExprSchemable for Expr {
     /// nullability.  This happens when the expression refers to a
     /// column that does not exist in the schema.
     fn nullable(&self, input_schema: &dyn ExprSchema) -> Result<bool> {
+        check_descent()?;
         match self {
             Expr::Alias(Alias { expr, .. }) | Expr::Not(expr) | Expr::Negative(expr) => {
                 expr.nullable(input_schema)
@@ -293,78 +296,11 @@ impl ExprSchemable for Expr {
             Expr::QuantifiedOperand(field) => Ok(field.is_nullable()),
             Expr::Literal(value, _) => Ok(value.is_null()),
             Expr::Case(case) => {
-                let nullable_then = case
-                    .when_then_expr
-                    .iter()
-                    .filter_map(|(w, t)| {
-                        let is_nullable = match t.nullable(input_schema) {
-                            Err(e) => return Some(Err(e)),
-                            Ok(n) => n,
-                        };
-
-                        // Branches with a then expression that is not nullable do not impact the
-                        // nullability of the case expression.
-                        if !is_nullable {
-                            return None;
-                        }
-
-                        // For case-with-expression assume all 'then' expressions are reachable
-                        if case.expr.is_some() {
-                            return Some(Ok(()));
-                        }
-
-                        // For branches with a nullable 'then' expression, try to determine
-                        // if the 'then' expression is ever reachable in the situation where
-                        // it would evaluate to null.
-                        let bounds = match predicate_bounds::evaluate_bounds(
-                            w,
-                            Some(unwrap_certainly_null_expr(t)),
-                            input_schema,
-                        ) {
-                            Err(e) => return Some(Err(e)),
-                            Ok(b) => b,
-                        };
-
-                        let can_be_true = match bounds
-                            .contains_value(ScalarValue::Boolean(Some(true)))
-                        {
-                            Err(e) => return Some(Err(e)),
-                            Ok(b) => b,
-                        };
-
-                        if !can_be_true {
-                            // If the derived 'when' expression can never evaluate to true, the
-                            // 'then' expression is not reachable when it would evaluate to NULL.
-                            // The most common pattern for this is `WHEN x IS NOT NULL THEN x`.
-                            None
-                        } else {
-                            // The branch might be taken
-                            Some(Ok(()))
-                        }
-                    })
-                    .next();
-
-                if let Some(nullable_then) = nullable_then {
-                    // There is at least one reachable nullable 'then' expression, so the case
-                    // expression itself is nullable.
-                    // Use `Result::map` to propagate the error from `nullable_then` if there is one.
-                    nullable_then.map(|_| true)
-                } else if let Some(e) = &case.else_expr {
-                    // There are no reachable nullable 'then' expressions, so all we still need to
-                    // check is the 'else' expression's nullability.
-                    e.nullable(input_schema)
-                } else {
-                    // CASE produces NULL if there is no `else` expr
-                    // (aka when none of the `when_then_exprs` match)
-                    Ok(true)
-                }
+                case_nullable(case, input_schema, |_, result| result.nullable(input_schema))
             }
             Expr::Cast(Cast { expr, .. }) => expr.nullable(input_schema),
             Expr::ScalarFunction(_func) => {
-                let field = self.to_field(input_schema)?.1;
-
-                let nullable = field.is_nullable();
-                Ok(nullable)
+                Ok(self.value_field(input_schema)?.is_nullable())
             }
             Expr::AggregateFunction(AggregateFunction { func, .. }) => {
                 Ok(func.is_nullable())
@@ -444,8 +380,8 @@ impl ExprSchemable for Expr {
     }
 
     fn metadata(&self, schema: &dyn ExprSchema) -> Result<FieldMetadata> {
-        self.to_field(schema)
-            .map(|(_, field)| FieldMetadata::from(field.metadata()))
+        self.value_field(schema)
+            .map(|field| FieldMetadata::from(field.metadata()))
     }
 
     /// Returns the datatype and nullability of the expression based on [ExprSchema].
@@ -462,7 +398,7 @@ impl ExprSchemable for Expr {
         &self,
         schema: &dyn ExprSchema,
     ) -> Result<(DataType, bool)> {
-        let field = self.to_field(schema)?.1;
+        let field = self.value_field(schema)?;
 
         Ok((field.data_type().clone(), field.is_nullable()))
     }
@@ -523,9 +459,62 @@ impl ExprSchemable for Expr {
         &self,
         schema: &dyn ExprSchema,
     ) -> Result<(Option<TableReference>, Arc<Field>)> {
-        let (relation, schema_name) = self.qualified_name();
-        #[expect(deprecated)]
-        let field = match self {
+        let field = self.value_field(schema)?;
+        let (relation, name) = self.qualified_name();
+        Ok((relation, field.renamed(&name)))
+    }
+
+    /// Wraps this expression in a cast to a target [arrow::datatypes::DataType].
+    ///
+    /// # Errors
+    ///
+    /// This function errors when it is impossible to cast the
+    /// expression to the target [arrow::datatypes::DataType].
+    fn cast_to(self, cast_to_type: &DataType, schema: &dyn ExprSchema) -> Result<Expr> {
+        let this_type = self.get_type(schema)?;
+        if this_type == *cast_to_type {
+            return Ok(self);
+        }
+
+        // TODO(kszucs): Most of the operations do not validate the type correctness
+        // like all of the binary expressions below. Perhaps Expr should track the
+        // type of the expression?
+
+        // A value the target type's own input function reads (see
+        // `value_reads_into`) is cast nominally; the dialect's analysis
+        // replaces the cast with that read. An array cast between shapes
+        // converts only the elements (see `array_cast_target`).
+        if can_cast_types(&this_type, cast_to_type)
+            || crate::logical_plan::builder::value_reads_into(&this_type, cast_to_type)
+            || crate::type_coercion::binary::array_cast_target(&this_type, cast_to_type)
+                .is_some()
+        {
+            match self {
+                Expr::ScalarSubquery(subquery) => {
+                    Ok(Expr::ScalarSubquery(cast_subquery(subquery, cast_to_type)?))
+                }
+                _ => Ok(Expr::Cast(Cast::new(Box::new(self), cast_to_type.clone()))),
+            }
+        } else {
+            refusal_err!("42846", "Cannot automatically convert {this_type} to {cast_to_type}")
+        }
+    }
+}
+
+/// The name of a computed value's field, inside the expression that reads it.
+/// An expression's own name is the text of all it holds, so it is made once,
+/// for the field [`ExprSchemable::to_field`] returns, and not for every value
+/// on the way.
+const COMPUTED_VALUE_NAME: &str = "";
+
+impl Expr {
+    /// The field of this expression's value: its type, nullability and
+    /// metadata. A value read from a column or a parameter has the name of
+    /// that; a computed one has [`COMPUTED_VALUE_NAME`].
+    #[expect(deprecated)]
+    fn value_field(&self, schema: &dyn ExprSchema) -> Result<FieldRef> {
+        check_descent()?;
+        match self {
             Expr::Alias(Alias {
                 expr,
                 name: _,
@@ -535,7 +524,7 @@ impl ExprSchemable for Expr {
                 // The aliased expression's field is derived once: deriving
                 // it again for its metadata doubles the work at every alias
                 // of a nested expression.
-                let mut field = expr.to_field(schema).map(|(_, f)| f)?;
+                let mut field = expr.value_field(schema)?;
                 // A new alias owns its result label, even an authored alias
                 // spelled exactly like its input's internal disambiguator.
                 if field.metadata().contains_key(DEDUPLICATED_OUTPUT_NAME_METADATA_KEY) {
@@ -550,14 +539,15 @@ impl ExprSchemable for Expr {
 
                 Ok(field.with_field_metadata(&combined_metadata))
             }
-            Expr::Negative(expr) => expr.to_field(schema).map(|(_, f)| f),
-            Expr::Column(c) => schema.field_from_column(c).map(Arc::clone),
-            Expr::OuterReferenceColumn(field, _) | Expr::QuantifiedOperand(field) => {
-                Ok(Arc::clone(field).renamed(&schema_name))
+            Expr::Negative(expr) => {
+                expr.value_field(schema).map(computed_result_field)
             }
-            Expr::ScalarVariable(field, _) => Ok(Arc::clone(field).renamed(&schema_name)),
+            Expr::Column(c) => schema.field_from_column(c).map(Arc::clone),
+            Expr::OuterReferenceColumn(field, _)
+            | Expr::QuantifiedOperand(field)
+            | Expr::ScalarVariable(field, _) => Ok(Arc::clone(field)),
             Expr::Literal(l, metadata) => Ok(Arc::new(
-                Field::new(&schema_name, l.data_type(), l.is_null())
+                Field::new(COMPUTED_VALUE_NAME, l.data_type(), l.is_null())
                     .with_field_metadata_opt(metadata.as_ref()),
             )),
             Expr::IsNull(_)
@@ -569,7 +559,11 @@ impl ExprSchemable for Expr {
             | Expr::IsNotFalse(_)
             | Expr::IsNotUnknown(_)
             | Expr::Exists { .. } => {
-                Ok(Arc::new(Field::new(&schema_name, DataType::Boolean, false)))
+                Ok(Arc::new(Field::new(
+                    COMPUTED_VALUE_NAME,
+                    DataType::Boolean,
+                    false,
+                )))
             }
             // ANY/ALL return Boolean, nullable due to three-valued logic
             Expr::AnyExpr(AnyExpr { expr, source, .. })
@@ -580,14 +574,22 @@ impl ExprSchemable for Expr {
                         &expr.get_type(schema)?,
                     )?;
                 }
-                Ok(Arc::new(Field::new(&schema_name, DataType::Boolean, true)))
+                Ok(Arc::new(Field::new(
+                    COMPUTED_VALUE_NAME,
+                    DataType::Boolean,
+                    true,
+                )))
             }
-            Expr::ScalarSubquery(subquery) => {
-                Ok(Arc::clone(&subquery.subquery.schema().fields()[0]))
-            }
+            // No row is NULL here as in `nullable`.
+            Expr::ScalarSubquery(subquery) => Ok(Arc::new(
+                Arc::unwrap_or_clone(subquery_value_field(
+                    &subquery.subquery.schema().fields()[0],
+                ))
+                .with_nullable(true),
+            )),
             Expr::BinaryExpr(BinaryExpr { left, right, op }) => {
-                let (left_field, right_field) =
-                    (left.to_field(schema)?.1, right.to_field(schema)?.1);
+                let left_field = left.value_field(schema)?;
+                let right_field = right.value_field(schema)?;
 
                 let (lhs_type, lhs_nullable) =
                     (left_field.data_type(), left_field.is_nullable());
@@ -597,7 +599,7 @@ impl ExprSchemable for Expr {
                 coercer.set_lhs_spans(left.spans().cloned().unwrap_or_default());
                 coercer.set_rhs_spans(right.spans().cloned().unwrap_or_default());
                 let field = Field::new(
-                    &schema_name,
+                    COMPUTED_VALUE_NAME,
                     coercer.get_result_type()?,
                     lhs_nullable || rhs_nullable,
                 );
@@ -609,10 +611,10 @@ impl ExprSchemable for Expr {
                 }))
             }
             // The field the function declares, its metadata included, as a
-            // computed value's, named as the expression.
+            // computed value's.
             Expr::WindowFunction(window_function) => self
                 .window_function_field(schema, window_function)
-                .map(|field| computed_result_field(field).renamed(&schema_name)),
+                .map(computed_result_field),
             Expr::AggregateFunction(aggregate_function) => {
                 let AggregateFunction {
                     func,
@@ -622,7 +624,7 @@ impl ExprSchemable for Expr {
 
                 let fields = args
                     .iter()
-                    .map(|e| e.to_field(schema).map(|(_, f)| f))
+                    .map(|e| e.value_field(schema))
                     .collect::<Result<Vec<_>>>()?;
                 // Verify that function is invoked with correct number and type of arguments as defined in `TypeSignature`
                 let new_fields = fields_with_aggregate_udf(&fields, func)
@@ -642,7 +644,7 @@ impl ExprSchemable for Expr {
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
                 let (arg_types, fields): (Vec<DataType>, Vec<Arc<Field>>) = args
                     .iter()
-                    .map(|e| e.to_field(schema).map(|(_, f)| f))
+                    .map(|e| e.value_field(schema))
                     .collect::<Result<Vec<_>>>()?
                     .into_iter()
                     .map(|f| (f.data_type().clone(), f))
@@ -672,14 +674,14 @@ impl ExprSchemable for Expr {
             }
             // _ => Ok((self.get_type(schema)?, self.nullable(schema)?)),
             Expr::Cast(Cast { expr, field }) => expr
-                .to_field(schema)
-                .map(|(_, source)| cast_output_field(&source, field, false)),
+                .value_field(schema)
+                .map(|source| cast_output_field(&source, field, false)),
             Expr::TryCast(TryCast { expr, field }) => expr
-                .to_field(schema)
-                .map(|(_, source)| cast_output_field(&source, field, true)),
+                .value_field(schema)
+                .map(|source| cast_output_field(&source, field, true)),
             Expr::Placeholder(Placeholder {
                 field: Some(field), ..
-            }) => Ok(placeholder_value_field(field).renamed(&schema_name)),
+            }) => Ok(placeholder_value_field(field)),
             Expr::Case(case) => {
                 // CASE unifies its branch types, and extension typing (e.g.
                 // PostgreSQL's pg_type tag) rides field metadata here, so the
@@ -691,7 +693,9 @@ impl ExprSchemable for Expr {
                 // has no type modifier, though, and the result has one only
                 // when every branch has the same, as PostgreSQL's
                 // `select_common_typmod` decides: `CASE WHEN .. THEN
-                // varchar30 ELSE NULL END` is an unconstrained `varchar`.
+                // varchar30 ELSE NULL END` is an unconstrained `varchar`. A
+                // CASE without an ELSE has a NULL result as well. Whichever
+                // column its results are read from, the value is the CASE's.
                 // A NULL the statement cast to a type is of that type, as
                 // any other typed branch is: `ELSE NULL::text` beside a
                 // `varchar` branch makes the result `text`. A NULL constant is
@@ -732,6 +736,16 @@ impl ExprSchemable for Expr {
                     match metadata {
                         None => *metadata = Some(branch.inner().clone()),
                         Some(existing) => {
+                            // A character length states a modifier only
+                            // without a -1 beside it, so the keys are not
+                            // compared one by one alone.
+                            if states_modifier(|key| existing.get(key))
+                                != states_modifier(|key| branch.inner().get(key))
+                            {
+                                for key in TYPE_MODIFIER_METADATA_KEYS {
+                                    existing.remove(key);
+                                }
+                            }
                             existing.retain(|k, v| branch.inner().get(k) == Some(v));
                         }
                     }
@@ -739,9 +753,12 @@ impl ExprSchemable for Expr {
                 let mut metadata: Option<std::collections::BTreeMap<String, String>> =
                     None;
                 let mut null_metadata = None;
-                let mut null_branch = false;
+                let mut null_branch = case.else_expr.is_none();
+                let mut results = Vec::with_capacity(case.when_then_expr.len() + 1);
                 for branch in branches {
-                    let branch_metadata = branch.metadata(schema)?;
+                    let result = branch.value_field(schema)?;
+                    let branch_metadata = FieldMetadata::from(result.metadata());
+                    results.push(result);
                     if !is_bare_null(branch) {
                         agree(&mut metadata, &branch_metadata);
                     } else {
@@ -751,19 +768,30 @@ impl ExprSchemable for Expr {
                         }
                     }
                 }
-                if null_branch {
-                    if let Some(metadata) = &mut metadata {
+                if let Some(metadata) = &mut metadata {
+                    for key in COLUMN_PROVENANCE_METADATA_KEYS {
+                        metadata.remove(key);
+                    }
+                    if null_branch {
                         for key in TYPE_MODIFIER_METADATA_KEYS {
                             metadata.remove(key);
                         }
                     }
                 }
                 let metadata = metadata.or(null_metadata);
-                let field = Field::new(
-                    &schema_name,
-                    self.get_type(schema)?,
-                    self.nullable(schema)?,
-                );
+                // The type and the nullability that `get_type` and `nullable`
+                // find, from the fields at hand: asking the branches again
+                // multiplies the work at every CASE of a nested one.
+                let data_type = results
+                    .iter()
+                    .map(|result| result.data_type())
+                    .find(|data_type| !data_type.is_null())
+                    .cloned()
+                    .unwrap_or(DataType::Null);
+                let nullable = case_nullable(case, schema, |branch, _| {
+                    Ok(results[branch].is_nullable())
+                })?;
+                let field = Field::new(COMPUTED_VALUE_NAME, data_type, nullable);
                 Ok(Arc::new(match metadata {
                     Some(metadata) if !metadata.is_empty() => {
                         field.with_field_metadata(&FieldMetadata::new(metadata))
@@ -780,16 +808,16 @@ impl ExprSchemable for Expr {
             | Expr::Wildcard { .. }
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_) => Ok(Arc::new(Field::new(
-                &schema_name,
+                COMPUTED_VALUE_NAME,
                 self.get_type(schema)?,
                 self.nullable(schema)?,
             ))),
             // An unnested list element keeps the logical identity of the
             // list's items, as the Unnest plan node's columns do.
             Expr::Unnest(Unnest { expr }) => {
-                let (_, list) = expr.to_field(schema)?;
+                let list = expr.value_field(schema)?;
                 let field = Field::new(
-                    &schema_name,
+                    COMPUTED_VALUE_NAME,
                     self.get_type(schema)?,
                     self.nullable(schema)?,
                 );
@@ -802,48 +830,6 @@ impl ExprSchemable for Expr {
                     _ => field,
                 }))
             }
-        }?;
-
-        Ok((
-            relation,
-            // todo avoid this rename / use the name above
-            field.renamed(&schema_name),
-        ))
-    }
-
-    /// Wraps this expression in a cast to a target [arrow::datatypes::DataType].
-    ///
-    /// # Errors
-    ///
-    /// This function errors when it is impossible to cast the
-    /// expression to the target [arrow::datatypes::DataType].
-    fn cast_to(self, cast_to_type: &DataType, schema: &dyn ExprSchema) -> Result<Expr> {
-        let this_type = self.get_type(schema)?;
-        if this_type == *cast_to_type {
-            return Ok(self);
-        }
-
-        // TODO(kszucs): Most of the operations do not validate the type correctness
-        // like all of the binary expressions below. Perhaps Expr should track the
-        // type of the expression?
-
-        // A value the target type's own input function reads (see
-        // `value_reads_into`) is cast nominally; the dialect's analysis
-        // replaces the cast with that read. An array cast between shapes
-        // converts only the elements (see `array_cast_target`).
-        if can_cast_types(&this_type, cast_to_type)
-            || crate::logical_plan::builder::value_reads_into(&this_type, cast_to_type)
-            || crate::type_coercion::binary::array_cast_target(&this_type, cast_to_type)
-                .is_some()
-        {
-            match self {
-                Expr::ScalarSubquery(subquery) => {
-                    Ok(Expr::ScalarSubquery(cast_subquery(subquery, cast_to_type)?))
-                }
-                _ => Ok(Expr::Cast(Cast::new(Box::new(self), cast_to_type.clone()))),
-            }
-        } else {
-            refusal_err!("42846", "Cannot automatically convert {this_type} to {cast_to_type}")
         }
     }
 }
@@ -902,6 +888,45 @@ pub fn is_type_only_cast_target(target_field: &Field) -> bool {
         && target_field.metadata().is_empty()
 }
 
+/// The nullability of `case`. `result_nullable` answers for one of its
+/// results, given with its position: the THEN results in order, then ELSE's.
+fn case_nullable(
+    case: &Case,
+    schema: &dyn ExprSchema,
+    mut result_nullable: impl FnMut(usize, &Expr) -> Result<bool>,
+) -> Result<bool> {
+    for (branch, (when, then)) in case.when_then_expr.iter().enumerate() {
+        // Branches with a then expression that is not nullable do not impact the
+        // nullability of the case expression.
+        if !result_nullable(branch, then)? {
+            continue;
+        }
+        // For case-with-expression assume all 'then' expressions are reachable
+        if case.expr.is_some() {
+            return Ok(true);
+        }
+        // For branches with a nullable 'then' expression, try to determine
+        // if the 'then' expression is ever reachable in the situation where
+        // it would evaluate to null. If the derived 'when' expression can
+        // never evaluate to true, it is not. The most common pattern for
+        // this is `WHEN x IS NOT NULL THEN x`.
+        let bounds = predicate_bounds::evaluate_bounds(
+            when,
+            Some(unwrap_certainly_null_expr(then)),
+            schema,
+        )?;
+        if bounds.contains_value(ScalarValue::Boolean(Some(true)))? {
+            return Ok(true);
+        }
+    }
+    match &case.else_expr {
+        Some(result) => result_nullable(case.when_then_expr.len(), result),
+        // CASE produces NULL if there is no `else` expr
+        // (aka when none of the `when_then_exprs` match)
+        None => Ok(true),
+    }
+}
+
 /// Returns the innermost [Expr] that is provably null if `expr` is null.
 fn unwrap_certainly_null_expr(expr: &Expr) -> &Expr {
     match expr {
@@ -939,7 +964,7 @@ impl Expr {
 
         let fields = args
             .iter()
-            .map(|e| e.to_field(schema).map(|(_, f)| f))
+            .map(|e| e.value_field(schema))
             .collect::<Result<Vec<_>>>()?;
         match fun {
             WindowFunctionDefinition::AggregateUDF(udaf) => {
@@ -1043,33 +1068,64 @@ fn coercion_error(
 /// number.
 const COLUMN_PROVENANCE_METADATA_KEYS: [&str; 2] = ["pg_table_oid", "pg_column_id"];
 
-/// The field of an aggregate's or a window function's result, from `field`,
-/// the one the function declares. The value is computed over a group or a
-/// frame: it is no table column's, even where it is one of the argument's
-/// values, and it has no type modifier, as PostgreSQL's `exprTypmod` of an
-/// `Aggref` or a `WindowFunc` is -1 (`lag` of a `varchar(5)` column is a
-/// `varchar` without a length). The modifier is stated as -1, which a
-/// character length beside it does not override.
-fn computed_result_field(field: FieldRef) -> FieldRef {
+/// Whether `metadata` names a table column its value was read from.
+fn names_a_column(metadata: &HashMap<String, String>) -> bool {
+    COLUMN_PROVENANCE_METADATA_KEYS
+        .iter()
+        .any(|key| metadata.contains_key(*key))
+}
+
+/// Whether field metadata, read by key through `stated`, states a type
+/// modifier. One stated as -1 is none, whatever character length is beside
+/// it.
+fn states_modifier<'a>(stated: impl Fn(&str) -> Option<&'a String>) -> bool {
     let [char_len, type_modifier] = TYPE_MODIFIER_METADATA_KEYS;
-    let metadata = field.metadata();
-    let declares_modifier = metadata.contains_key(char_len)
-        || metadata
-            .get(type_modifier)
-            .is_some_and(|modifier| modifier != "-1");
-    if !declares_modifier
-        && !COLUMN_PROVENANCE_METADATA_KEYS
-            .iter()
-            .any(|key| metadata.contains_key(*key))
-    {
-        return field;
+    match stated(type_modifier) {
+        Some(modifier) => modifier != "-1",
+        None => stated(char_len).is_some(),
     }
-    let mut metadata = metadata.clone();
+}
+
+/// Make `metadata`, a field's, that of a value computed from the field's: the
+/// value is no table column's, and it has no type modifier. The modifier is
+/// stated as -1, which a character length beside it does not override.
+pub(crate) fn describe_computed_value(metadata: &mut HashMap<String, String>) {
     for key in COLUMN_PROVENANCE_METADATA_KEYS {
         metadata.remove(key);
     }
-    if declares_modifier {
+    if states_modifier(|key| metadata.get(key)) {
+        let [_, type_modifier] = TYPE_MODIFIER_METADATA_KEYS;
         metadata.insert(type_modifier.to_string(), "-1".to_string());
+    }
+}
+
+/// The field of the result of a negation, an aggregate or a window function,
+/// from `field`, its operand's or the one the function declares. The value is
+/// no table column's, even where it is one of the argument's values, and it
+/// has no type modifier, as PostgreSQL's `exprTypmod` of an `OpExpr`, an
+/// `Aggref` or a `WindowFunc` is -1 (`lag` of a `varchar(5)` column is a
+/// `varchar` without a length).
+fn computed_result_field(field: FieldRef) -> FieldRef {
+    let metadata = field.metadata();
+    if !names_a_column(metadata) && !states_modifier(|key| metadata.get(key)) {
+        return field;
+    }
+    let mut metadata = metadata.clone();
+    describe_computed_value(&mut metadata);
+    Arc::new(field.as_ref().clone().with_metadata(metadata))
+}
+
+/// The field of a scalar subquery's value, from `field`, its column's. As in
+/// PostgreSQL the value keeps the column's type modifier and is no table
+/// column's. A plan that computes the value in another form than the
+/// expression describes it by this field too.
+pub fn subquery_value_field(field: &FieldRef) -> FieldRef {
+    if !names_a_column(field.metadata()) {
+        return Arc::clone(field);
+    }
+    let mut metadata = field.metadata().clone();
+    for key in COLUMN_PROVENANCE_METADATA_KEYS {
+        metadata.remove(key);
     }
     Arc::new(field.as_ref().clone().with_metadata(metadata))
 }
@@ -1086,27 +1142,25 @@ const PG_ENCODING_METADATA_KEY: &str = "pg_encoding";
 fn concatenated_text_identity(
     left: &Field,
     right: &Field,
-) -> std::collections::HashMap<String, String> {
+) -> HashMap<String, String> {
     match (
         left.metadata().get(PG_ENCODING_METADATA_KEY),
         right.metadata().get(PG_ENCODING_METADATA_KEY),
     ) {
-        (Some(left), Some(right)) if left == right => std::collections::HashMap::from([
+        (Some(left), Some(right)) if left == right => HashMap::from([
             ("pg_type".to_string(), "text".to_string()),
             (PG_ENCODING_METADATA_KEY.to_string(), left.clone()),
         ]),
-        _ => std::collections::HashMap::new(),
+        _ => HashMap::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use std::any::Any;
 
     use super::*;
-    use crate::expr_fn::{in_subquery, not_in_subquery};
+    use crate::expr_fn::{in_subquery, not_in_subquery, scalar_subquery};
     use crate::logical_plan::table_scan;
     use crate::planning_values::{BoundValue, PlanningValues};
     use crate::{
@@ -1450,7 +1504,9 @@ mod tests {
     }
 
     /// A CASE whose every result is NULL is of the type its typed NULLs
-    /// agree on; a NULL beside a typed result leaves that result's type.
+    /// agree on. Beside a typed result an untyped NULL leaves that result's
+    /// type, and a NULL of another type, as any other result of one, leaves
+    /// no type they agree on.
     #[test]
     fn case_of_typed_nulls_keeps_their_type() {
         let row = FieldMetadata::from(HashMap::from([(
@@ -1469,10 +1525,97 @@ mod tests {
             "text".to_string(),
         )]));
         let schema = schema.with_metadata(text.clone());
-        let beside_value = when(col("c").is_null(), typed_null)
-            .otherwise(col("c"))
+        let beside_value = |null: Expr| {
+            when(col("c").is_null(), null)
+                .otherwise(col("c"))
+                .unwrap()
+                .metadata(&schema)
+                .unwrap()
+        };
+        assert_eq!(text, beside_value(lit(ScalarValue::Utf8(None))));
+        assert!(beside_value(typed_null).is_empty());
+    }
+
+    /// A schema whose one column is a `varchar(5)` column of a table.
+    fn stored_varchar() -> MockExprSchema {
+        MockExprSchema::new()
+            .with_data_type(DataType::Utf8)
+            .with_metadata(FieldMetadata::from(HashMap::from(
+                [
+                    ("pg_type", "varchar"),
+                    ("pg_char_len", "5"),
+                    ("pg_type_modifier", "9"),
+                    ("pg_table_oid", "16384"),
+                    ("pg_column_id", "2"),
+                ]
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+            )))
+    }
+
+    /// The type, length, modifier and table a field's metadata states.
+    fn described(expr: &Expr, schema: &dyn ExprSchema) -> [Option<String>; 4] {
+        let metadata = expr.metadata(schema).unwrap();
+        ["pg_type", "pg_char_len", "pg_type_modifier", "pg_table_oid"]
+            .map(|key| metadata.inner().get(key).cloned())
+    }
+
+    fn stated(description: [Option<&str>; 4]) -> [Option<String>; 4] {
+        description.map(|value| value.map(str::to_string))
+    }
+
+    /// Only a column names a table. A negation has its operand's type and no
+    /// modifier, as every operator's result.
+    #[test]
+    fn a_negation_has_neither_a_modifier_nor_a_column() {
+        let schema = stored_varchar();
+        assert_eq!(
+            described(&col("c"), &schema),
+            stated([Some("varchar"), Some("5"), Some("9"), Some("16384")])
+        );
+        assert_eq!(
+            described(&Expr::Negative(Box::new(col("c"))), &schema),
+            stated([Some("varchar"), Some("5"), Some("-1"), None])
+        );
+    }
+
+    /// A CASE keeps a modifier that all its results have. A NULL result has
+    /// none, and a CASE without an ELSE has one.
+    #[test]
+    fn a_case_keeps_the_modifier_its_results_share() {
+        let schema = stored_varchar();
+        let kept = stated([Some("varchar"), Some("5"), Some("9"), None]);
+        let dropped = stated([Some("varchar"), None, None, None]);
+        let results = || when(col("c").is_null(), col("c"));
+        let null = || lit(ScalarValue::Utf8(None));
+        assert_eq!(
+            described(&results().otherwise(col("c")).unwrap(), &schema),
+            kept
+        );
+        for expr in [
+            results().end().unwrap(),
+            results().otherwise(null()).unwrap(),
+            // A length beside a modifier of -1 is none.
+            results()
+                .otherwise(Expr::Negative(Box::new(col("c"))))
+                .unwrap(),
+        ] {
+            assert_eq!(described(&expr, &schema), dropped, "{expr}");
+        }
+    }
+
+    /// A scalar subquery keeps its column's modifier and names no table.
+    #[test]
+    fn a_scalar_subquery_keeps_the_modifier_of_its_column() {
+        let schema = stored_varchar();
+        let column = schema.field.as_ref().clone().with_name("c");
+        let subquery = table_scan(Some("t"), &Schema::new(vec![column]), None)
+            .unwrap()
+            .build()
             .unwrap();
-        assert_eq!(text, beside_value.metadata(&schema).unwrap());
+        assert_eq!(
+            described(&scalar_subquery(Arc::new(subquery)), &schema),
+            stated([Some("varchar"), Some("5"), Some("9"), None])
+        );
     }
 
     #[test]

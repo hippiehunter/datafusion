@@ -53,6 +53,7 @@ use std::sync::Arc;
 use crate::ExprSchemable;
 use crate::expr::{AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource};
 use crate::expr_rewriter::NamePreserver;
+use datafusion_common::descent::check_descent;
 use datafusion_common::tree_node::{
     Transformed, TreeNode, TreeNodeContainer, TreeNodeIterator, TreeNodeRecursion,
     TreeNodeRewriter, TreeNodeVisitor,
@@ -475,6 +476,7 @@ fn transform_down_with_subqueries_impl(
     node: LogicalPlan,
     f: &mut LogicalPlanTransform<'_>,
 ) -> Result<Transformed<LogicalPlan>> {
+    check_descent()?;
     f(node)?.transform_children(|node| {
         node.map_subqueries(|child| transform_down_with_subqueries_impl(child, f))?
             .transform_sibling(|node| {
@@ -489,6 +491,7 @@ fn transform_up_with_subqueries_impl(
     node: LogicalPlan,
     f: &mut LogicalPlanTransform<'_>,
 ) -> Result<Transformed<LogicalPlan>> {
+    check_descent()?;
     node.map_subqueries(|child| transform_up_with_subqueries_impl(child, f))?
         .transform_sibling(|node| {
             node.map_children(|child| transform_up_with_subqueries_impl(child, f))
@@ -503,6 +506,7 @@ fn transform_down_up_with_subqueries_impl(
     f_down: &mut LogicalPlanTransform<'_>,
     f_up: &mut LogicalPlanTransform<'_>,
 ) -> Result<Transformed<LogicalPlan>> {
+    check_descent()?;
     handle_transform_recursion!(
         f_down(node),
         |child| transform_down_up_with_subqueries_impl(child, f_down, f_up),
@@ -1018,6 +1022,7 @@ impl LogicalPlan {
         &self,
         visitor: &mut V,
     ) -> Result<TreeNodeRecursion> {
+        check_descent()?;
         visitor
             .f_down(self)?
             .visit_children(|| {
@@ -1037,6 +1042,7 @@ impl LogicalPlan {
         self,
         rewriter: &mut R,
     ) -> Result<Transformed<Self>> {
+        check_descent()?;
         handle_transform_recursion!(
             rewriter.f_down(self),
             |c| c.rewrite_with_subqueries(rewriter),

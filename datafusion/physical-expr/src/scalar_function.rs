@@ -388,7 +388,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
     }
 
     fn is_volatile_node(&self) -> bool {
-        self.fun.signature().volatility == Volatility::Volatile
+        self.fun.volatility() == Volatility::Volatile
     }
 }
 

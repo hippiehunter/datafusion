@@ -41,6 +41,7 @@ use arrow::datatypes::{
     DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, DecimalType,
 };
 use arrow::util::display::array_value_to_string;
+use datafusion_common::descent::check_descent;
 use datafusion_common::{
     Column, Result, ScalarValue, assert_eq_or_internal_err, assert_or_internal_err,
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
@@ -153,6 +154,7 @@ impl Unparser<'_> {
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn expr_to_sql_inner(&self, expr: &Expr) -> Result<ast::Expr> {
+        check_descent()?;
         match expr {
             Expr::InList(InList {
                 expr,

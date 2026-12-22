@@ -46,7 +46,7 @@ use datafusion_expr::{Cast, TryCast, simplify::ExprSimplifyResult};
 use datafusion_expr::{expr::ScalarFunction, interval_arithmetic::NullableInterval};
 use datafusion_expr::{
     expr::{InList, InSubquery},
-    utils::{iter_conjunction, iter_conjunction_owned},
+    utils::{conjunction, disjunction, iter_conjunction, iter_conjunction_owned},
 };
 use datafusion_physical_expr::{create_physical_expr, execution_props::ExecutionProps};
 
@@ -272,8 +272,7 @@ impl<S: SimplifyInfo> ExprSimplifier<S> {
     /// See the [type coercion module](datafusion_expr::type_coercion)
     /// documentation for more details on type coercion
     pub fn coerce(&self, expr: Expr, schema: &DFSchema) -> Result<Expr> {
-        let mut expr_rewrite = TypeCoercionRewriter::new(schema);
-        expr.rewrite(&mut expr_rewrite).data()
+        TypeCoercionRewriter::new(schema).coerce_expr(expr).data()
     }
 
     /// Input guarantees about the values of columns.
@@ -654,14 +653,15 @@ impl<'a> ConstEvaluator<'a> {
             | Expr::GroupingSet(_)
             | Expr::Wildcard { .. }
             | Expr::Placeholder(_) => false,
-            // Arrow's kernels compare lists by their element encodings, in
+            // Arrow's kernels compare a record's payload by its bytes, and lists
+            // by their element encodings, in
             // floating total order and without their item fields, which is not
             // PostgreSQL's array order (`'{1.0}'::numeric[] = '{1.00}'`,
             // `-0 = 0`, arrays of different bounds are unequal); the execution
             // engine's array comparison decides these instead.
             Expr::ScalarFunction(ScalarFunction { func, args })
                 if matches!(func.name(), "nullif" | "greatest" | "least")
-                    && args.iter().any(Self::is_constant_array) =>
+                    && args.iter().any(Self::compares_by_its_type) =>
             {
                 false
             }
@@ -676,13 +676,15 @@ impl<'a> ConstEvaluator<'a> {
                         | Operator::GtEq
                         | Operator::IsDistinctFrom
                         | Operator::IsNotDistinctFrom
-                ) && Self::is_constant_array(&bin.left) =>
+                ) && [&bin.left, &bin.right]
+                    .into_iter()
+                    .any(|operand| Self::compares_by_its_type(operand)) =>
             {
                 false
             }
-            Expr::InList(in_list) if Self::is_constant_array(&in_list.expr) => false,
+            Expr::InList(in_list) if Self::compares_by_its_type(&in_list.expr) => false,
             Expr::ScalarFunction(ScalarFunction { func, .. }) => {
-                Self::volatility_ok(func.signature().volatility)
+                Self::volatility_ok(func.volatility())
             }
             Expr::BinaryExpr(bin)
                 if matches!(bin.op, Operator::Divide | Operator::Modulo)
@@ -770,12 +772,25 @@ impl<'a> ConstEvaluator<'a> {
         )
     }
 
-    /// Whether the constant expression `expr` is a list, a PostgreSQL array.
-    fn is_constant_array(expr: &Expr) -> bool {
-        matches!(
-            expr.get_type(&DFSchema::empty()),
-            Ok(DataType::List(_) | DataType::LargeList(_))
-        )
+    /// Whether the constant expression `expr` is of a type whose values compare
+    /// otherwise than Arrow compares their carrier: a list, a PostgreSQL
+    /// array, or bytes whose field names another type than `bytea`, a record's
+    /// payload among them.
+    fn compares_by_its_type(expr: &Expr) -> bool {
+        let Ok((_, field)) = expr.to_field(&DFSchema::empty()) else {
+            return false;
+        };
+        match field.data_type() {
+            DataType::List(_) | DataType::LargeList(_) => true,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+                !field.metadata().is_empty()
+                    && field
+                        .metadata()
+                        .get("pg_type")
+                        .is_none_or(|name| name != "bytea")
+            }
+            _ => false,
+        }
     }
 
     fn is_decimal_expr(expr: &Expr) -> bool {
@@ -1072,9 +1087,10 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 let (common, rhs): (Vec<_>, Vec<_>) = iter_conjunction_owned(*right)
                     .partition(|e| lhs.contains(e) && !e.is_volatile());
 
-                let new_rhs = rhs.into_iter().reduce(and);
-                let new_lhs = lhs.into_iter().filter(|e| !common.contains(e)).reduce(and);
-                let common_conjunction = common.into_iter().reduce(and).unwrap();
+                let new_rhs = conjunction(rhs);
+                let new_lhs =
+                    conjunction(lhs.into_iter().filter(|e| !common.contains(e)));
+                let common_conjunction = conjunction(common).unwrap();
 
                 let new_expr = match (new_lhs, new_rhs) {
                     (Some(lhs), Some(rhs)) => and(common_conjunction, or(lhs, rhs)),
@@ -1573,29 +1589,36 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 when_then_expr,
                 else_expr,
             }) if !when_then_expr.is_empty()
-                // The rewrite is O(n²) in general so limit to small number of when-thens that can be true
+                // The rewrite is O(n²) in general so limit to small number of when-thens that are not false
                 && (when_then_expr.len() < 3 // small number of input whens
-                    // or all thens are literal bools and a small number of them are true
+                    // or all thens are literal bools and a small number of them are true or NULL
                     || (when_then_expr.iter().all(|(_, then)| is_bool_lit(then))
-                        && when_then_expr.iter().filter(|(_, then)| is_true(then)).count() < 3))
+                        && when_then_expr.iter().filter(|(_, then)| !is_false(then)).count() < 3))
                 && info.is_boolean_type(&when_then_expr[0].1)? =>
             {
-                // String disjunction of all the when predicates encountered so far. Not nullable.
-                let mut filter_expr = lit(false);
+                // The when predicates encountered so far. Not nullable.
+                let mut earlier: Vec<Expr> = Vec::with_capacity(when_then_expr.len());
+                let none_of = |earlier: &[Expr]| {
+                    disjunction(earlier.iter().cloned())
+                        .unwrap_or_else(|| lit(false))
+                        .not()
+                };
                 // The disjunction of all the cases
                 let mut out_expr = lit(false);
 
                 for (when, then) in when_then_expr {
                     let when = is_exactly_true(*when, info)?;
-                    let case_expr =
-                        when.clone().and(filter_expr.clone().not()).and(*then);
-
-                    out_expr = out_expr.or(case_expr);
-                    filter_expr = filter_expr.or(when);
+                    // A then of false adds no case, and copies no predicate:
+                    // there can be any number of them.
+                    if !is_false(&then) {
+                        let case_expr = when.clone().and(none_of(&earlier)).and(*then);
+                        out_expr = out_expr.or(case_expr);
+                    }
+                    earlier.push(when);
                 }
 
                 let else_expr = else_expr.map(|b| *b).unwrap_or_else(lit_bool_null);
-                let case_expr = filter_expr.not().and(else_expr);
+                let case_expr = none_of(&earlier).and(else_expr);
                 out_expr = out_expr.or(case_expr);
 
                 // Do a first pass at simplification
@@ -1629,10 +1652,11 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 && when_then_expr
                     .iter()
                     .all(|(_, then)| is_bool_lit(then)) // all thens are literal bools
-                // This simplification is only helpful if we end up with a small number of true thens
+                // This simplification is only helpful if the rewrite above takes its
+                // result: a small number of thens that are not false once negated
                 && when_then_expr
                     .iter()
-                    .filter(|(_, then)| is_false(then))
+                    .filter(|(_, then)| !is_true(then))
                     .count()
                     < 3
                 && else_expr.as_deref().is_none_or(is_bool_lit) =>
@@ -2067,9 +2091,19 @@ fn to_string_scalar(data_type: &DataType, value: Option<String>) -> Expr {
     }
 }
 
+/// Below this many terms on one side two conjunctions are compared term by
+/// term. A comparison ends at the first difference where a hash reads the whole
+/// term, and in a chain of ORs the left term is the whole chain so far.
+const MAX_PAIRWISE_TERMS: usize = 8;
+
 fn has_common_conjunction(lhs: &Expr, rhs: &Expr) -> bool {
-    let lhs_set: HashSet<&Expr> = iter_conjunction(lhs).collect();
-    iter_conjunction(rhs).any(|e| lhs_set.contains(&e) && !e.is_volatile())
+    let lhs: Vec<&Expr> = iter_conjunction(lhs).collect();
+    let rhs: Vec<&Expr> = iter_conjunction(rhs).collect();
+    if lhs.len().min(rhs.len()) <= MAX_PAIRWISE_TERMS {
+        return rhs.iter().any(|e| lhs.contains(e) && !e.is_volatile());
+    }
+    let lhs: HashSet<&Expr> = lhs.into_iter().collect();
+    rhs.iter().any(|e| lhs.contains(e) && !e.is_volatile())
 }
 
 // TODO: We might not need this after defer pattern for Box is stabilized. https://github.com/rust-lang/rust/issues/87121

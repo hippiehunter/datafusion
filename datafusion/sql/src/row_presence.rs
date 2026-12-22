@@ -35,11 +35,11 @@ use datafusion_expr::utils::SYSTEM_COLUMN_METADATA_KEY;
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use sqlparser::ast::{
     Expr as SQLExpr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    JoinOperator, ObjectName, OrderBy, Select, TableFactor, TableWithJoins,
-    visit_expressions,
+    JoinOperator, ObjectName, OrderBy, Select, TableFactor, TableWithJoins, Visit,
+    Visitor,
 };
 
-use crate::planner::{PlannerContext, SqlToRel};
+use crate::planner::{IdentNormalizer, PlannerContext, SqlToRel};
 
 /// The name of the hidden column that is true on each row of `relation`.
 fn row_presence_column(relation: &TableReference) -> String {
@@ -86,6 +86,71 @@ fn has_outer_join(table: &TableWithJoins) -> bool {
         })
 }
 
+/// Collects the names a statement may read as the whole row of a range
+/// variable, normalized.
+struct WholeRowReads<'a> {
+    normalizer: &'a IdentNormalizer,
+    relations: HashSet<String>,
+}
+
+impl WholeRowReads<'_> {
+    fn note(&mut self, ident: Option<&Ident>) {
+        if let Some(ident) = ident {
+            self.relations
+                .insert(self.normalizer.normalize(ident.clone()));
+        }
+    }
+
+    /// The `name.*` among the arguments of a call.
+    fn note_arguments(&mut self, arguments: &[FunctionArg]) {
+        for argument in arguments {
+            if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name))
+            | FunctionArg::Variadic(FunctionArgExpr::QualifiedWildcard(name))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::QualifiedWildcard(name),
+                ..
+            }
+            | FunctionArg::ExprNamed {
+                arg: FunctionArgExpr::QualifiedWildcard(name),
+                ..
+            } = argument
+            {
+                self.note(range_variable(name));
+            }
+        }
+    }
+}
+
+impl Visitor for WholeRowReads<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<()> {
+        match expr {
+            SQLExpr::Identifier(ident) => self.note(Some(ident)),
+            SQLExpr::QualifiedWildcard(name, _) => self.note(range_variable(name)),
+            SQLExpr::Function(function) => {
+                if let FunctionArguments::List(list) = &function.args {
+                    self.note_arguments(&list.args);
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// A function in FROM is no expression of the syntax tree.
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table {
+                args: Some(call), ..
+            } => self.note_arguments(&call.args),
+            TableFactor::Function { args, .. } => self.note_arguments(args),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 impl SqlToRel<'_> {
     /// The names an expression of `select`, or of a query nested in it, may
     /// read as the whole row of a range variable: a bare name, or `name.*`
@@ -106,37 +171,15 @@ impl SqlToRel<'_> {
         if !select.from.iter().any(has_outer_join) {
             return Vec::new();
         }
-        let mut read_whole: HashSet<String> = HashSet::new();
-        let mut note = |ident: Option<&Ident>| {
-            if let Some(ident) = ident {
-                read_whole.insert(self.ident_normalizer.normalize(ident.clone()));
-            }
+        let mut reads = WholeRowReads {
+            normalizer: &self.ident_normalizer,
+            relations: HashSet::new(),
         };
-        let mut visit = |expr: &SQLExpr| -> ControlFlow<()> {
-            match expr {
-                SQLExpr::Identifier(ident) => note(Some(ident)),
-                SQLExpr::QualifiedWildcard(name, _) => note(range_variable(name)),
-                SQLExpr::Function(function) => {
-                    if let FunctionArguments::List(list) = &function.args {
-                        for argument in &list.args {
-                            if let FunctionArg::Unnamed(
-                                FunctionArgExpr::QualifiedWildcard(name),
-                            ) = argument
-                            {
-                                note(range_variable(name));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        };
-        let _ = visit_expressions(select, &mut visit);
+        let _ = select.visit(&mut reads);
         if let Some(order_by) = order_by {
-            let _ = visit_expressions(order_by, &mut visit);
+            let _ = order_by.visit(&mut reads);
         }
-        read_whole.into_iter().collect()
+        reads.relations.into_iter().collect()
     }
 
     /// `plan`, one range variable of a FROM clause of any kind (a table, a

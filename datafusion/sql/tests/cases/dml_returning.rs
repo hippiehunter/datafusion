@@ -30,7 +30,8 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, DataFusionError, DataFusionSqlStateError, Result, internal_err,
+    Column, DFSchema, DataFusionError, DataFusionSqlStateError, Result, SchemaError,
+    internal_err,
 };
 use datafusion_expr::dml::ReturningContext;
 use datafusion_expr::{
@@ -244,8 +245,27 @@ fn with_clause_renames_the_rows() {
     // Renaming one row keeps the other's keyword and retires its own.
     let sql = "UPDATE j1 SET j1_id = 1 RETURNING WITH (OLD AS o) o.j1_id, new.j1_id";
     assert_evaluable(&returning(sql), sql);
-    let refusal = refused("UPDATE j1 SET j1_id = 1 RETURNING WITH (OLD AS o) old.j1_id");
-    assert_eq!(refusal.sqlstate, "42P01");
+    // No relation answers to the retired keyword: the column stays unbound,
+    // which a host reports as a missing FROM entry (42P01).
+    let sql = "UPDATE j1 SET j1_id = 1 RETURNING WITH (OLD AS o) old.j1_id";
+    let error = plan(sql).expect_err(sql);
+    let DataFusionError::SchemaError(unbound, _) = error.find_root() else {
+        panic!("{sql}: {error}");
+    };
+    let SchemaError::FieldNotFound {
+        field,
+        valid_fields,
+    } = unbound.as_ref()
+    else {
+        panic!("{sql}: {error}");
+    };
+    assert_eq!(field.flat_name(), "old.j1_id");
+    assert!(
+        valid_fields
+            .iter()
+            .all(|column| column.relation.as_ref().is_none_or(|item| item.table() != "old")),
+        "{valid_fields:?}"
+    );
 
     // A WITH clause evaluates the list over both rows even when it reads
     // neither.

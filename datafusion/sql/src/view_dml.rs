@@ -167,9 +167,10 @@ pub(crate) fn view_reference_qualifiers(
 pub(crate) struct RewrittenInsert {
     pub table: ObjectName,
     pub columns: Vec<Ident>,
-    /// View-level defaults for omitted columns, already mapped onto the final
-    /// base relation. The INSERT planner applies these semantic expressions
-    /// at the same projection boundary as ordinary table defaults.
+    /// The view's own defaults, already mapped onto the final base relation.
+    /// The INSERT planner applies these semantic expressions wherever a
+    /// column takes a default: the statement leaves it out, or writes
+    /// `DEFAULT` for it.
     pub column_defaults: Vec<(String, BoundSqlExpression)>,
     pub returning: Option<Vec<SelectItem>>,
 }
@@ -196,29 +197,7 @@ pub(crate) fn rewrite_insert(
         .unwrap_or(target.columns.len());
     let rewritten_columns = base_insert_columns(target, columns, width, "insert into")?;
 
-    // Defaults attached to the view itself override the base relation's, but
-    // only for view columns this statement omitted. Keep them semantic and
-    // map their names onto the final base relation instead of appending AST
-    // expressions to a VALUES list (which also missed INSERT ... SELECT).
-    let mut column_defaults = Vec::new();
-    if !columns.is_empty() {
-        for (view_column, expression) in &target.column_defaults {
-            if columns
-                .iter()
-                .any(|column| column.value.eq_ignore_ascii_case(view_column))
-            {
-                continue;
-            }
-            let base_column =
-                target.base_column(view_column).flatten().ok_or_else(|| {
-                    RewriteFailure {
-                        verb: "insert into",
-                        column: view_column.clone(),
-                    }
-                })?;
-            column_defaults.push((base_column.to_string(), expression.clone()));
-        }
-    }
+    let column_defaults = base_column_defaults(target, "insert into")?;
 
     // RETURNING remains in the view namespace. After binding, the DML planner
     // substitutes the view's semantic read expressions over the base row.
@@ -229,6 +208,31 @@ pub(crate) fn rewrite_insert(
         column_defaults,
         returning,
     })
+}
+
+/// The view's own defaults, keyed by the base column each one fills. They
+/// override the base relation's for a column an INSERT leaves out or writes
+/// as `DEFAULT`. They stay semantic: no expression is appended to the
+/// statement's syntax. A default on a computed view column has no base column
+/// to fill, so an INSERT that would take it is refused.
+fn base_column_defaults(
+    target: &ViewDmlTarget,
+    verb: &'static str,
+) -> Result<Vec<(String, BoundSqlExpression)>, RewriteFailure> {
+    target
+        .column_defaults
+        .iter()
+        .map(|(view_column, expression)| {
+            let base_column =
+                target.base_column(view_column).flatten().ok_or_else(|| {
+                    RewriteFailure {
+                        verb,
+                        column: view_column.clone(),
+                    }
+                })?;
+            Ok((base_column.to_string(), expression.clone()))
+        })
+        .collect()
 }
 
 /// How many columns an INSERT without a column list assigns. Only a `VALUES`
@@ -284,9 +288,9 @@ fn base_insert_columns(
 /// Retarget a MERGE's arms onto the base relation: an UPDATE arm's `SET`
 /// targets and an INSERT arm's column list name base columns, and an INSERT
 /// arm without a column list names the view columns its row covers. Returns,
-/// per arm, the view's own defaults for the view columns an INSERT arm leaves
-/// out, keyed by the base column; they take the place of the base relation's
-/// defaults. As in PostgreSQL, every failure names the verb `merge into`.
+/// per arm, the view's own defaults for an INSERT arm, keyed by the base
+/// column; they take the place of the base relation's defaults. As in
+/// PostgreSQL, every failure names the verb `merge into`.
 pub(crate) fn rewrite_merge_clauses(
     target: &ViewDmlTarget,
     clauses: &mut [MergeClause],
@@ -309,36 +313,7 @@ pub(crate) fn rewrite_merge_clauses(
                     MergeInsertKind::DefaultValues => 0,
                     MergeInsertKind::Row => target.columns.len(),
                 };
-                let written: Vec<&str> = if insert.columns.is_empty() {
-                    target
-                        .columns
-                        .iter()
-                        .take(width)
-                        .map(|(view_column, _)| view_column.as_str())
-                        .collect()
-                } else {
-                    insert
-                        .columns
-                        .iter()
-                        .map(|column| column.value.as_str())
-                        .collect()
-                };
-                for (view_column, expression) in &target.column_defaults {
-                    if written
-                        .iter()
-                        .any(|column| column.eq_ignore_ascii_case(view_column))
-                    {
-                        continue;
-                    }
-                    let base_column =
-                        target.base_column(view_column).flatten().ok_or_else(|| {
-                            RewriteFailure {
-                                verb: VERB,
-                                column: view_column.clone(),
-                            }
-                        })?;
-                    arm_defaults.push((base_column.to_string(), expression.clone()));
-                }
+                arm_defaults = base_column_defaults(target, VERB)?;
                 insert.columns =
                     base_insert_columns(target, &insert.columns, width, VERB)?;
             }

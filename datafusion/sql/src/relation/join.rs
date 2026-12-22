@@ -402,13 +402,16 @@ fn refuse_lateral_reference(left: &LogicalPlan, right: &LogicalPlan) -> Result<(
     Ok(())
 }
 
-/// Return `true` iff the given [`TableFactor`] is lateral.
+/// Return `true` iff the given [`TableFactor`] is lateral. `UNNEST` and
+/// `JSON_TABLE` read the FROM items before them without the keyword.
 pub(crate) fn is_lateral(factor: &TableFactor) -> bool {
     match factor {
         TableFactor::Derived { lateral, .. } => *lateral,
         TableFactor::Function { lateral, .. } => *lateral,
         TableFactor::RowsFrom { lateral, .. } => *lateral,
-        TableFactor::UNNEST { .. } => true,
+        TableFactor::UNNEST { .. }
+        | TableFactor::JsonTable { .. }
+        | TableFactor::SqlJsonTable(_) => true,
         _ => false,
     }
 }

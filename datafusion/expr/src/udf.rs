@@ -23,7 +23,7 @@ use crate::session::SessionProvider;
 use crate::simplify::{ExprSimplifyResult, SimplifyInfo};
 use crate::sort_properties::{ExprProperties, SortProperties};
 use crate::udf_eq::UdfEq;
-use crate::{ColumnarValue, Documentation, Expr, Signature};
+use crate::{ColumnarValue, Documentation, Expr, Signature, Volatility};
 use arrow::array::{Array, BooleanArray};
 use arrow::buffer::NullBuffer;
 use arrow::compute::filter;
@@ -76,6 +76,9 @@ pub struct ScalarUDF {
     /// The catalog routine a binder resolved calls of this function to;
     /// `None` for a call no catalog row was found for.
     routine: Option<RoutineMark>,
+    /// The volatility a binder found for the arguments of the calls of this
+    /// ([`Self::bound_to_arguments`]); `None` where it is the signature's.
+    argument_volatility: Option<Volatility>,
 }
 
 /// The `pg_proc` row a binder resolved a call to. The function that runs is
@@ -145,6 +148,9 @@ impl Debug for ScalarUDF {
         if let Some(routine) = &self.routine {
             debug.field("routine", routine);
         }
+        // How far a call was bound is left out: readers tell expressions
+        // apart by this text, and a stored expression's call is not bound
+        // while the equal call of a statement is.
         debug.finish()
     }
 }
@@ -211,6 +217,7 @@ impl ScalarUDF {
             inserted_coercion: None,
             whole_row_of: None,
             routine: None,
+            argument_volatility: None,
         }
     }
 
@@ -222,6 +229,7 @@ impl ScalarUDF {
             inserted_coercion: Some(context),
             whole_row_of: self.whole_row_of.clone(),
             routine: self.routine,
+            argument_volatility: self.argument_volatility,
         }
     }
 
@@ -244,6 +252,7 @@ impl ScalarUDF {
             inserted_coercion: self.inserted_coercion,
             whole_row_of: Some(relation),
             routine: self.routine,
+            argument_volatility: self.argument_volatility,
         }
     }
 
@@ -261,6 +270,7 @@ impl ScalarUDF {
             inserted_coercion: self.inserted_coercion,
             whole_row_of: self.whole_row_of.clone(),
             routine: Some(routine),
+            argument_volatility: self.argument_volatility,
         }
     }
 
@@ -308,6 +318,47 @@ impl ScalarUDF {
     /// ([`ScalarUDFImpl::is_user_routine`]).
     pub fn is_user_routine(&self) -> bool {
         self.inner.is_user_routine()
+    }
+
+    /// The volatility of a call of this function: that of the arguments a
+    /// binder gave it ([`Self::bound_to_arguments`]), else the signature's.
+    /// A reader that judges a call asks this; one that judges the function
+    /// whatever it is called with (a registry of functions by name) asks the
+    /// signature.
+    ///
+    /// A binder replaces a name of several overloads by the overload a call
+    /// runs, so a signature that still says volatile, as one whose calls are
+    /// observed one by one does, says it of the call.
+    pub fn volatility(&self) -> Volatility {
+        match (self.signature().volatility, self.argument_volatility) {
+            (Volatility::Stable | Volatility::Immutable, Some(volatility)) => volatility,
+            (volatility, _) => volatility,
+        }
+    }
+
+    /// Whether [`Self::volatility_for_arguments`] is more than the signature
+    /// says ([`ScalarUDFImpl::volatility_follows_arguments`]).
+    pub fn volatility_follows_arguments(&self) -> bool {
+        self.inner.volatility_follows_arguments()
+    }
+
+    /// The volatility of a call of this function with arguments of
+    /// `arg_fields` ([`ScalarUDFImpl::volatility_for_arguments`]).
+    pub fn volatility_for_arguments(&self, arg_fields: &[FieldRef]) -> Volatility {
+        self.inner.volatility_for_arguments(arg_fields)
+    }
+
+    /// This function as a binder calls it with arguments of `arg_fields`:
+    /// [`Self::volatility`] is then the call's. The function compares and
+    /// hashes the same with or without it, since what a call computes does
+    /// not depend on how far it was bound.
+    pub fn bound_to_arguments(mut self: Arc<Self>, arg_fields: &[FieldRef]) -> Arc<Self> {
+        let volatility = Some(self.volatility_for_arguments(arg_fields))
+            .filter(|volatility| *volatility != self.signature().volatility);
+        if self.argument_volatility != volatility {
+            Arc::make_mut(&mut self).argument_volatility = volatility;
+        }
+        self
     }
 
     /// Return the underlying [`ScalarUDFImpl`] trait object for this function
@@ -1138,6 +1189,21 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     fn is_user_routine(&self) -> bool {
         false
     }
+
+    /// The volatility of a call with arguments of `arg_fields`. A function
+    /// that runs one body for some arguments and another for others has the
+    /// signature of the most volatile of them, and answers here for the one
+    /// the arguments choose.
+    fn volatility_for_arguments(&self, _arg_fields: &[FieldRef]) -> Volatility {
+        self.signature().volatility
+    }
+
+    /// Whether [`Self::volatility_for_arguments`] can differ from the
+    /// signature's volatility. A binder computes the fields of a call's
+    /// arguments for such a function only.
+    fn volatility_follows_arguments(&self) -> bool {
+        false
+    }
 }
 
 /// ScalarUDF that adds an alias to the underlying function. It is better to
@@ -1259,6 +1325,14 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn is_user_routine(&self) -> bool {
         self.inner.is_user_routine()
+    }
+
+    fn volatility_for_arguments(&self, arg_fields: &[FieldRef]) -> Volatility {
+        self.inner.volatility_for_arguments(arg_fields)
+    }
+
+    fn volatility_follows_arguments(&self) -> bool {
+        self.inner.volatility_follows_arguments()
     }
 }
 
@@ -1436,6 +1510,112 @@ mod tests {
         assert_eq!(
             replacement.inserted_coercion(),
             Some(CoercionContext::Implicit)
+        );
+    }
+
+    /// Immutable over an integer, volatile over a boolean and else what its
+    /// signature says.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct FollowsArguments {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for FollowsArguments {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "follows_arguments"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            unimplemented!()
+        }
+
+        fn volatility_for_arguments(&self, arg_fields: &[FieldRef]) -> Volatility {
+            match arg_fields.first().map(|field| field.data_type()) {
+                Some(DataType::Int64) => Volatility::Immutable,
+                Some(DataType::Boolean) => Volatility::Volatile,
+                _ => self.signature.volatility,
+            }
+        }
+
+        fn volatility_follows_arguments(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_call_is_as_volatile_as_its_arguments_make_it_and_compares_as_its_function() {
+        let field = |data_type| [Arc::new(Field::new("a", data_type, true)) as FieldRef];
+        let function = |volatility| {
+            Arc::new(ScalarUDF::new_from_impl(FollowsArguments {
+                signature: Signature::any(1, volatility),
+            }))
+        };
+        let by_name = function(Volatility::Stable);
+        assert!(by_name.volatility_follows_arguments());
+        assert_eq!(by_name.volatility(), Volatility::Stable);
+        for (data_type, volatility) in [
+            (DataType::Int64, Volatility::Immutable),
+            (DataType::Boolean, Volatility::Volatile),
+            (DataType::Utf8, Volatility::Stable),
+        ] {
+            let bound = Arc::clone(&by_name).bound_to_arguments(&field(data_type));
+            assert_eq!(bound.volatility(), volatility);
+            assert_eq!(bound.signature().volatility, Volatility::Stable);
+            assert_eq!(bound, by_name);
+            assert_eq!(hash(&bound), hash(&by_name));
+            assert_eq!(bound.partial_cmp(&by_name), Some(Ordering::Equal));
+            assert_eq!(format!("{bound:?}"), format!("{by_name:?}"));
+            assert!(bound.same_implementation(&by_name));
+            // The other marks keep it; a replacement is bound again.
+            assert_eq!(
+                bound
+                    .as_inserted_coercion(CoercionContext::Implicit)
+                    .volatility(),
+                volatility
+            );
+            assert_eq!(
+                Arc::clone(&by_name)
+                    .with_binding_marks_of(&bound)
+                    .volatility(),
+                Volatility::Stable
+            );
+        }
+        // Bound again, to arguments the signature describes, the call is the
+        // signature's; bound as it was, it is the same object.
+        let bound = Arc::clone(&by_name).bound_to_arguments(&field(DataType::Int64));
+        let again = Arc::clone(&bound).bound_to_arguments(&field(DataType::Int64));
+        assert!(Arc::ptr_eq(&bound, &again));
+        assert_eq!(
+            bound
+                .bound_to_arguments(&field(DataType::Utf8))
+                .volatility(),
+            Volatility::Stable
+        );
+        // A signature that says volatile says it of every call.
+        assert_eq!(
+            function(Volatility::Volatile)
+                .bound_to_arguments(&field(DataType::Int64))
+                .volatility(),
+            Volatility::Volatile
+        );
+        // An alias asks the function it names.
+        let aliased = by_name.as_ref().clone().with_aliases(["other"]);
+        assert!(aliased.volatility_follows_arguments());
+        assert_eq!(
+            aliased.volatility_for_arguments(&field(DataType::Int64)),
+            Volatility::Immutable
         );
     }
 

@@ -20,9 +20,10 @@ use std::sync::Arc;
 
 use crate::planner::{PlannerContext, SqlToRel};
 use datafusion_common::{
-    Column, DataFusionError, Diagnostic, JoinType, NullEquality, Result, Span,
-    not_impl_err, plan_datafusion_err, plan_err,
+    Column, DataFusionError, Diagnostic, JoinType, NullEquality, Result, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
+use datafusion_common::descent::check_descent;
 use datafusion_common::refusal_err;
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::logical_plan::builder::requalify_sides_if_needed;
@@ -43,7 +44,7 @@ impl SqlToRel<'_> {
         set_expr: &SetExpr,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
-        let set_expr_span = crate::utils::convert_parser_span(set_expr.span());
+        check_descent()?;
         match set_expr {
             SetExpr::Select(s) => {
                 self.select_to_plan_ref(s.as_ref(), None, planner_context)
@@ -55,8 +56,6 @@ impl SqlToRel<'_> {
                 right,
                 set_quantifier,
             } => {
-                let left_span = crate::utils::convert_parser_span(left.span());
-                let right_span = crate::utils::convert_parser_span(right.span());
                 let left_plan = self.set_operation_input(left, planner_context);
                 let right_plan = self.set_operation_input(right, planner_context);
                 let (left_plan, right_plan) = match (left_plan, right_plan) {
@@ -75,11 +74,9 @@ impl SqlToRel<'_> {
                 {
                     self.validate_set_expr_num_of_columns(
                         *op,
-                        left_span,
-                        right_span,
-                        &left_plan,
-                        &right_plan,
-                        set_expr_span,
+                        set_expr,
+                        (left, &left_plan),
+                        (right, &right_plan),
                     )?;
                 }
                 self.set_operation_to_plan(*op, left_plan, right_plan, *set_quantifier)
@@ -192,29 +189,30 @@ impl SqlToRel<'_> {
     fn validate_set_expr_num_of_columns(
         &self,
         op: SetOperator,
-        left_span: Option<Span>,
-        right_span: Option<Span>,
-        left_plan: &LogicalPlan,
-        right_plan: &LogicalPlan,
-        set_expr_span: Option<Span>,
+        set_expr: &SetExpr,
+        (left, left_plan): (&SetExpr, &LogicalPlan),
+        (right, right_plan): (&SetExpr, &LogicalPlan),
     ) -> Result<()> {
         if left_plan.schema().fields().len() == right_plan.schema().fields().len() {
             return Ok(());
         }
+        // A span is read from the whole subtree, so the inputs of a chain of
+        // set operations are asked for theirs only where they are reported.
+        let span = |input: &SetExpr| crate::utils::convert_parser_span(input.span());
         let diagnostic = Diagnostic::new_error(
             format!("{op} queries have different number of columns"),
-            set_expr_span,
+            span(set_expr),
         )
         .with_note(
             format!("this side has {} fields", left_plan.schema().fields().len()),
-            left_span,
+            span(left),
         )
         .with_note(
             format!(
                 "this side has {} fields",
                 right_plan.schema().fields().len()
             ),
-            right_span,
+            span(right),
         );
         refusal_err!(
             "42601",

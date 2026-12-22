@@ -21,7 +21,6 @@
 //! `CREATE EXTERNAL TABLE`
 
 use datafusion_common::DataFusionError;
-use datafusion_common::config::SqlParserOptions;
 use datafusion_common::{Diagnostic, sql_err};
 use sqlparser::ast::AttachedToken;
 use sqlparser::ast::{AstBox as SQLBox, ExprWithAlias, Ident, OrderByOptions};
@@ -408,11 +407,8 @@ fn ensure_not_set<T>(field: &Option<T>, name: &str) -> Result<(), DataFusionErro
 /// [`Statement`] for a list of this special syntax
 pub struct DFParser<'a> {
     pub parser: Parser<'a>,
-    options: SqlParserOptions,
 }
 
-/// Same as `sqlparser`
-const DEFAULT_RECURSION_LIMIT: usize = 50;
 const DEFAULT_DIALECT: PostgreSqlDialect = PostgreSqlDialect {};
 
 /// Builder for [`DFParser`]
@@ -452,8 +448,6 @@ pub struct DFParserBuilder<'a> {
     sql: &'a str,
     /// The Dialect to use (defaults to [`PostgreSqlDialect`]
     dialect: &'a dyn Dialect,
-    /// The recursion limit while parsing
-    recursion_limit: usize,
 }
 
 impl<'a> DFParserBuilder<'a> {
@@ -463,19 +457,12 @@ impl<'a> DFParserBuilder<'a> {
         Self {
             sql,
             dialect: &DEFAULT_DIALECT,
-            recursion_limit: DEFAULT_RECURSION_LIMIT,
         }
     }
 
     /// Adjust the parser builder's dialect. Defaults to [`PostgreSqlDialect`]
     pub fn with_dialect(mut self, dialect: &'a dyn Dialect) -> Self {
         self.dialect = dialect;
-        self
-    }
-
-    /// Adjust the recursion limit of sql parsing.  Defaults to 50
-    pub fn with_recursion_limit(mut self, recursion_limit: usize) -> Self {
-        self.recursion_limit = recursion_limit;
         self
     }
 
@@ -488,13 +475,7 @@ impl<'a> DFParserBuilder<'a> {
             .map_parser_err()?;
 
         Ok(DFParser {
-            parser: Parser::new(self.dialect)
-                .with_tokens_with_locations(tokens)
-                .with_recursion_limit(self.recursion_limit),
-            options: SqlParserOptions {
-                recursion_limit: self.recursion_limit,
-                ..Default::default()
-            },
+            parser: Parser::new(self.dialect).with_tokens_with_locations(tokens),
         })
     }
 }
@@ -667,21 +648,12 @@ impl<'a> DFParser<'a> {
         Ok(expr)
     }
 
-    /// Helper method to parse a statement and handle errors consistently, especially for recursion limits
+    /// Helper method to parse a statement and handle errors consistently
     fn parse_and_handle_statement(&mut self) -> Result<Statement, DataFusionError> {
         self.parser
             .parse_statement()
             .map(|stmt| Statement::Statement(Box::from(stmt)))
-            .map_err(|e| match e {
-                ParserError::RecursionLimitExceeded => DataFusionError::SQL(
-                    format!("{:?}", ParserError::RecursionLimitExceeded).into_boxed_str(),
-                    Some(format!(
-                        " (current limit: {})",
-                        self.options.recursion_limit
-                    )),
-                ),
-                other => parser_error(&other),
-            })
+            .map_parser_err()
     }
 
     /// Parse a SQL `COPY TO` or `COPY FROM` statement
@@ -2278,32 +2250,6 @@ mod tests {
     /// string (is not modified after a serialization round-trip).
     fn verified_stmt(sql: &str) -> Statement {
         one_statement_parses_to(sql, sql)
-    }
-
-    #[test]
-    /// Checks the recursion limit works for sql queries
-    /// Recursion can happen easily with binary exprs (i.e, AND or OR)
-    fn test_recursion_limit() {
-        let sql = "SELECT 1 OR 2";
-
-        // Expect parse to succeed
-        DFParserBuilder::new(sql)
-            .build()
-            .unwrap()
-            .parse_statements()
-            .unwrap();
-
-        let err = DFParserBuilder::new(sql)
-            .with_recursion_limit(1)
-            .build()
-            .unwrap()
-            .parse_statements()
-            .unwrap_err();
-
-        assert_contains!(
-            err.to_string(),
-            "SQL error: RecursionLimitExceeded (current limit: 1)"
-        );
     }
 
     fn expect_parse_expr_ok(sql: &str, expected: ExprWithAlias) {

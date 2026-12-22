@@ -159,7 +159,7 @@ fn a_block_that_reads_rownum_numbers_its_rows_once() {
     // numbered rows.
     let plan = planned("SELECT ROWNUM, j1_id FROM j1 WHERE j1_id <= 4 ORDER BY j1_id DESC");
     assert_eq!(counters(&plan), vec![(None, None)]);
-    assert_eq!(filters_below_counters(&plan), vec!["j1.j1_id <= Int64(4)"]);
+    assert_eq!(filters_below_counters(&plan), vec!["j1.j1_id <= Int32(4)"]);
     assert_eq!(output_names(&plan), vec!["rownum", "j1_id"]);
     // ORDER BY ROWNUM, HAVING over it, GROUP BY of it, an analytic
     // function over it.
@@ -178,30 +178,30 @@ fn the_conjuncts_reading_rownum_decide_the_numbering_and_the_others_filter_first
     let plan = planned("SELECT j1_id FROM j1 WHERE j1_id > 1 AND ROWNUM <= 2 AND j1_string = 'x'");
     assert_eq!(
         filters_below_counters(&plan),
-        vec!["j1.j1_id > Int64(1) AND j1.j1_string = Utf8(\"x\")"]
+        vec!["j1.j1_id > Int32(1) AND j1.j1_string = Utf8(\"x\")"]
     );
     let counter: [(Option<String>, Option<String>); 1] =
         counters(&plan).try_into().expect("one counter");
     let [(Some(predicate), None)] = counter else {
         panic!("the bound is the counter's condition");
     };
-    assert_eq!(predicate, "rownum <= Int64(2)");
+    assert_eq!(predicate, "rownum <= Int32(2)");
     // A disjunction with a column is one condition of the counter,
     // however it is nested.
     for (sql, condition) in [
         (
             "SELECT j1_id FROM j1 WHERE ROWNUM <= 2 OR j1_id = 3",
-            "rownum <= Int64(2) OR j1.j1_id = Int64(3)",
+            "rownum <= Int32(2) OR j1.j1_id = Int32(3)",
         ),
         (
             "SELECT j1_id FROM j1 WHERE ((ROWNUM > 1) OR j1_id = 3)",
-            "rownum > Int64(1) OR j1.j1_id = Int64(3)",
+            "rownum > Int32(1) OR j1.j1_id = Int32(3)",
         ),
-        ("SELECT j1_id FROM j1 WHERE NOT ROWNUM > 1", "NOT rownum > Int64(1)"),
-        ("SELECT j1_id FROM j1 WHERE ROWNUM IN (1, 3)", "rownum IN ([Int64(1), Int64(3)])"),
+        ("SELECT j1_id FROM j1 WHERE NOT ROWNUM > 1", "NOT rownum > Int32(1)"),
+        ("SELECT j1_id FROM j1 WHERE ROWNUM IN (1, 3)", "rownum IN ([Int32(1), Int32(3)])"),
         (
             "SELECT j1_id FROM j1 WHERE ROWNUM BETWEEN 2 AND 4",
-            "rownum BETWEEN Int64(2) AND Int64(4)",
+            "rownum BETWEEN Int32(2) AND Int32(4)",
         ),
     ] {
         let found = counters(&planned(sql));
@@ -273,7 +273,7 @@ fn a_correlated_conjunct_filters_beneath_the_counter() {
         filters_below_counters(&plan),
         vec!["i.j2_id = outer_ref(o.j1_id) AND i.j2_string = Utf8(\"x\")"]
     );
-    assert_eq!(counters(&plan), vec![(Some("rownum = Int64(1)".to_string()), None)]);
+    assert_eq!(counters(&plan), vec![(Some("rownum = Int32(1)".to_string()), None)]);
     // A conjunct reading the number and the outer row is the counter's.
     let plan = planned(
         "SELECT j1_id FROM j1 o WHERE EXISTS (SELECT 1 FROM j2 i WHERE i.j2_id = o.j1_id AND ROWNUM <= o.j1_id)",
@@ -310,7 +310,7 @@ fn a_subquery_in_a_rownum_condition_is_computed_beneath_the_counter() {
     let [(Some(predicate), None)] = counter else {
         panic!("the disjunction is the counter's condition");
     };
-    assert!(predicate.starts_with("rownum <= Int64(2) OR __row_counter_operand0"), "{predicate}");
+    assert!(predicate.starts_with("rownum <= Int32(2) OR __row_counter_operand0"), "{predicate}");
     assert!(!predicate.contains("EXISTS"), "{predicate}");
     assert_eq!(output_names(&plan), vec!["j1_id"]);
     let refused = oracle("SELECT j1_id FROM j1 WHERE ROWNUM IN (SELECT j2_id FROM j2)")
@@ -339,9 +339,8 @@ fn only_an_unquoted_unqualified_rownum_is_the_pseudocolumn() {
     for sql in ["SELECT \"rownum\" FROM j1", "SELECT t.rownum FROM j1 t"] {
         assert!(oracle(sql).is_err(), "{sql}");
     }
-    // A FROM clause that provides a column of that name keeps it.
-    let plan = planned("SELECT rownum FROM (SELECT j1_id AS rownum FROM j1) d WHERE rownum > 1");
-    assert!(counters(&plan).is_empty());
+    // Unquoted, it is a reserved word and no alias: ORA-00923.
+    assert!(oracle("SELECT j1_id AS rownum FROM j1").is_err());
     // A dialect without the pseudocolumn reads an ordinary name.
     let context = mock();
     assert!(plan_with("SELECT rownum FROM j1", &OracleDialect {}, &context).is_err());

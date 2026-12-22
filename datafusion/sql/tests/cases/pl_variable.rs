@@ -313,7 +313,7 @@ fn a_block_label_or_routine_name_qualifies_a_variable() {
     );
     assert_eq!(
         planned(
-            "SELECT j1_id FROM j1 WHERE j1.j1_id > proc.j1_id",
+            "SELECT j1.j1_id FROM j1 WHERE j1.j1_id > proc.j1_id",
             &PostgreSqlDialect {},
             vec![variable("j1_id"), labeled("proc", "j1_id")],
             PlVariablePrecedence::Ambiguous,
@@ -688,8 +688,9 @@ fn a_named_placeholder_is_a_bind_variable_the_unit_declares() {
     ] {
         assert_eq!(oracle(sql, unit()), ["$1"], "{sql}");
     }
-    // A placeholder no variable answers to stays a placeholder of its own.
-    assert_eq!(oracle("SELECT :other FROM j1", unit()), [":other"]);
+    // A placeholder no variable answers to stays a placeholder of its own,
+    // folded as Oracle folds an unquoted name.
+    assert_eq!(oracle("SELECT :other FROM j1", unit()), [":OTHER"]);
 }
 
 /// An array or collection variable `a` and an OBJECT-like row `o`: each is

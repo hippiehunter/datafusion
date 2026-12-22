@@ -44,7 +44,8 @@ use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 use crate::{MockContextProvider, MockSessionState};
 
 /// The mock provider, whose XMLTABLE row source is one row of NULL path
-/// results numbered 1, and which keeps the last descriptor it was given.
+/// results numbered 1 where every expression of the clause has a value, and
+/// which keeps the last descriptor it was given.
 struct XmlProvider {
     inner: MockContextProvider,
     planned: RefCell<Option<XmlTable>>,
@@ -73,8 +74,16 @@ impl ContextProvider for XmlProvider {
                 }
             }
         }
+        // A row source reads every expression of the clause.
+        let read = table
+            .written_expressions()
+            .into_iter()
+            .map(Expr::is_not_null)
+            .reduce(Expr::and)
+            .expect("a row expression");
         self.planned.replace(Some(table));
         LogicalPlanBuilder::empty(true)
+            .filter(read)?
             .project(raw)?
             .project(output)?
             .build()
@@ -230,9 +239,9 @@ fn columns_are_typed_as_declared_and_named_by_the_identifier_folding() {
         [
             ("n".to_string(), DataType::Int32),
             ("v".to_string(), DataType::Int32),
-            ("w".to_string(), DataType::Utf8),
+            ("w".to_string(), DataType::Utf8View),
             ("d".to_string(), DataType::Int32),
-            ("Name".to_string(), DataType::Utf8),
+            ("Name".to_string(), DataType::Utf8View),
         ]
     );
     let table = provider.planned.borrow().clone().expect("a descriptor");

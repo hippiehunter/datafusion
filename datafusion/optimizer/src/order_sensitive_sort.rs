@@ -49,6 +49,7 @@
 
 use std::sync::Arc;
 
+use datafusion_common::descent::check_descent;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::logical_plan::{
@@ -191,6 +192,7 @@ fn keep_observed_sorts(
     plan: LogicalPlan,
     observed: bool,
 ) -> Result<Transformed<LogicalPlan>> {
+    check_descent()?;
     let plan = match plan {
         LogicalPlan::Sort(sort) if !observed && sort.fetch.is_none() => {
             let input = Arc::unwrap_or_clone(sort.input);

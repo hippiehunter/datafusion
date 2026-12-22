@@ -191,7 +191,7 @@ fn prior_binds_to_the_parent_row_by_scope_on_either_side() {
     assert!(reads_prior(&parent_left.spec().condition));
     assert_eq!(
         parent_left.spec().start_with.as_ref().map(ToString::to_string),
-        Some("j1.j1_id = Int64(1)".to_string())
+        Some("j1.j1_id = Int32(1)".to_string())
     );
     // PRIOR on the right side, through an alias, in a non-equality, and
     // over an expression: the same scope rule.
@@ -215,7 +215,7 @@ fn a_condition_without_prior_generates_rows() {
     // LEVEL is one value wherever it is written: the hierarchy's
     // column in WHERE, ORDER BY and the select list.
     let plan = planned("SELECT LEVEL * 2 FROM j1 WHERE LEVEL > 1 CONNECT BY LEVEL <= 4 ORDER BY LEVEL DESC");
-    assert_eq!(filters(&plan, true), vec!["__connect_by_level > Int64(1)"]);
+    assert_eq!(filters(&plan, true), vec!["__connect_by_level > Int32(1)"]);
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn where_conjuncts_joining_two_relations_filter_the_rows_before_the_hierarchy() 
     );
     assert_eq!(
         filters(&plan, false),
-        vec!["j1.j1_id = j2.j2_id AND j1.j1_id <= j2.j2_id + Int64(5)"]
+        vec!["j1.j1_id = j2.j2_id AND j1.j1_id <= j2.j2_id + Int32(5)"]
     );
     assert_eq!(filters(&plan, true), vec!["j2.j2_string = Utf8(\"x\")"]);
 }
@@ -262,7 +262,7 @@ fn rownum_in_connect_by_makes_the_hierarchy_number_its_rows() {
     let numbering = found.spec().numbering.clone().expect("numbered");
     assert_eq!(
         numbering.admit.map(|admit| admit.to_string()),
-        Some("j1.j1_id > Int64(1)".to_string())
+        Some("j1.j1_id > Int32(1)".to_string())
     );
     let mut counters = 0;
     plan.apply_with_subqueries(|node| {

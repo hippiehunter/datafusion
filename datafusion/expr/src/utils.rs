@@ -24,7 +24,7 @@ use std::sync::Arc;
 use crate::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
 use crate::expr_rewriter::strip_outer_reference;
 use crate::{
-    BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator, and,
+    BinaryExpr, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, Operator,
 };
 use datafusion_expr_common::signature::{Signature, TypeSignature};
 
@@ -1153,8 +1153,50 @@ fn split_binary_impl<'a>(
 /// // use conjunction to join them together with `AND`
 /// assert_eq!(conjunction(split), Some(expr));
 /// ```
+///
+/// Long lists are joined as [`LEFT_DEEP_CONDITIONS`] says.
 pub fn conjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
-    filters.into_iter().reduce(Expr::and)
+    join_conditions(filters, Expr::and)
+}
+
+/// The conditions [`conjunction`] and [`disjunction`] join one after the
+/// other. What follows them is joined as a balanced tree that keeps their
+/// order, the shape the parser gives a written chain: a walk over ten thousand
+/// conditions descends as far as one over forty.
+pub const LEFT_DEEP_CONDITIONS: usize = 32;
+
+fn join_conditions(
+    conditions: impl IntoIterator<Item = Expr>,
+    join: fn(Expr, Expr) -> Expr,
+) -> Option<Expr> {
+    fn balanced(
+        first: Expr,
+        later: &mut impl Iterator<Item = Expr>,
+        conditions: usize,
+        join: fn(Expr, Expr) -> Expr,
+    ) -> Expr {
+        if conditions < 2 {
+            return first;
+        }
+        let left_conditions = conditions.div_ceil(2);
+        let left = balanced(first, later, left_conditions, join);
+        match later.next() {
+            Some(next) => {
+                let right = balanced(next, later, conditions - left_conditions, join);
+                join(left, right)
+            }
+            None => left,
+        }
+    }
+
+    let mut conditions = conditions.into_iter();
+    let chain = conditions
+        .by_ref()
+        .take(LEFT_DEEP_CONDITIONS)
+        .reduce(join)?;
+    let later: Vec<Expr> = conditions.collect();
+    let conditions = later.len() + 1;
+    Some(balanced(chain, &mut later.into_iter(), conditions, join))
 }
 
 /// Combines an array of filter expressions into a single filter
@@ -1176,8 +1218,10 @@ pub fn conjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
 /// // use disjunction to join them together with `OR`
 /// assert_eq!(disjunction(split), Some(expr));
 /// ```
+///
+/// Long lists are joined as [`LEFT_DEEP_CONDITIONS`] says.
 pub fn disjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
-    filters.into_iter().reduce(Expr::or)
+    join_conditions(filters, Expr::or)
 }
 
 /// Returns a new [LogicalPlan] that filters the output of  `plan` with a
@@ -1195,13 +1239,9 @@ pub fn disjunction(filters: impl IntoIterator<Item = Expr>) -> Option<Expr> {
 ///   plan
 /// ```
 pub fn add_filter(plan: LogicalPlan, predicates: &[&Expr]) -> Result<LogicalPlan> {
-    // reduce filters to a single filter with an AND
-    let predicate = predicates
-        .iter()
-        .skip(1)
-        .fold(predicates[0].clone(), |acc, predicate| {
-            and(acc, (*predicate).to_owned())
-        });
+    let Some(predicate) = conjunction(predicates.iter().copied().cloned()) else {
+        return Ok(plan);
+    };
 
     Ok(LogicalPlan::Filter(Filter::try_new(
         predicate,
@@ -1227,7 +1267,7 @@ pub fn find_join_exprs(exprs: Vec<&Expr>) -> Result<(Vec<Expr>, Vec<Expr>)> {
         if filter.contains_outer() {
             if !matches!(filter, Expr::BinaryExpr(BinaryExpr{ left, op: Operator::Eq, right }) if left.eq(right))
             {
-                joins.push(strip_outer_reference((*filter).clone()));
+                joins.push(strip_outer_reference((*filter).clone())?);
             }
         } else {
             others.push((*filter).clone());
@@ -1591,6 +1631,38 @@ mod tests {
 
         Ok(())
     }
+    /// The levels of an `AND` tree.
+    fn and_levels(expr: &Expr) -> usize {
+        match expr {
+            Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::And,
+                right,
+            }) => 1 + and_levels(left).max(and_levels(right)),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn a_long_list_of_conditions_is_joined_as_a_shallow_tree_in_its_order() {
+        for count in [1, 2, 31, 32, 33, 34, 100, 4_096] {
+            let conditions: Vec<Expr> =
+                (0..count).map(|value| col("a").eq(lit(value))).collect();
+            let joined = conjunction(conditions.clone()).unwrap();
+            assert_eq!(
+                split_conjunction(&joined),
+                conditions.iter().collect::<Vec<_>>()
+            );
+            let count = count as usize;
+            if count <= LEFT_DEEP_CONDITIONS {
+                assert_eq!(Some(joined), conditions.into_iter().reduce(Expr::and));
+            } else {
+                assert!(and_levels(&joined) <= LEFT_DEEP_CONDITIONS + 11);
+            }
+        }
+        assert_eq!(disjunction(vec![]), None);
+    }
+
     #[test]
     fn test_split_conjunction() {
         let expr = col("a");

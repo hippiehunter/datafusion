@@ -36,8 +36,8 @@ use sqlparser::ast::{
 use std::sync::Arc;
 
 use crate::planner::{
-    PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult, RawCaseExpr,
-    SqlToRel,
+    ContextProvider, PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult,
+    RawCaseExpr, SqlToRel,
 };
 use crate::relation::model::column_not_allowed;
 use crate::row_presence::row_presence_field;
@@ -692,7 +692,8 @@ impl SqlToRel<'_> {
     /// names a schema as "table name not in FROM list" (ORA-00964) and one
     /// whose qualifier is a bare name as that name being an invalid
     /// identifier (ORA-00904). Both are reported at `reference_span`
-    /// ([`Self::reference_start_span`]).
+    /// ([`Self::reference_start_span`]). A `qualifier` in another database is
+    /// refused before any FROM item is looked for (0A000).
     pub(crate) fn check_wildcard_qualifier(
         &self,
         qualifier: &TableReference,
@@ -700,6 +701,17 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<()> {
+        if let TableReference::Full {
+            catalog,
+            schema: named_schema,
+            table,
+        } = qualifier
+            && !self.context_provider.names_current_catalog(catalog)
+        {
+            let written = [catalog.as_ref(), named_schema.as_ref(), table.as_ref(), "*"]
+                .map(str::to_string);
+            return Err(cross_database_reference_error(&written, reference_span));
+        }
         self.check_from_entry_reference(
             qualifier,
             None,
@@ -905,12 +917,26 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Option<Vec<String>> {
+        // A name another database's part refuses is in scope: resolving it
+        // gives the refusal.
+        let names_field = |candidate: &[String], scope: &DFSchema| {
+            !matches!(
+                search_dfschema(
+                    candidate,
+                    None,
+                    scope,
+                    planner_context,
+                    self.context_provider,
+                ),
+                Ok(None)
+            )
+        };
         let in_scope = |candidate: &[String]| {
-            search_dfschema(candidate, schema, planner_context).is_some()
+            names_field(candidate, schema)
                 || planner_context
                     .outer_query_schema_stack()
                     .iter()
-                    .any(|outer| search_dfschema(candidate, outer, planner_context).is_some())
+                    .any(|outer| names_field(candidate, outer))
         };
         // The schema is the first part of `schema.relation.column` and the
         // second of `catalog.schema.relation.column`.
@@ -949,7 +975,16 @@ impl SqlToRel<'_> {
             ids = aliased;
         }
 
-        let needs_provider_name = search_dfschema(&ids, schema, planner_context).is_none();
+        let needs_provider_name = matches!(
+            search_dfschema(
+                &ids,
+                ids_span,
+                schema,
+                planner_context,
+                self.context_provider,
+            ),
+            Ok(None)
+        );
         if needs_provider_name
             && let Some(last) = ids.last_mut()
             && let Some(provider_name) = provider_column_name
@@ -960,7 +995,13 @@ impl SqlToRel<'_> {
             let resolved = self.relation_column_in_scope(&ids, ids_span, schema, planner_context)?;
             return Ok((resolved, ids));
         }
-        let search_result = search_dfschema(&ids, schema, planner_context);
+        let search_result = search_dfschema(
+            &ids,
+            ids_span,
+            schema,
+            planner_context,
+            self.context_provider,
+        )?;
         let resolved = match search_result {
             // Found matching field with spare identifier(s) for nested field(s) in structure
             Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
@@ -970,10 +1011,16 @@ impl SqlToRel<'_> {
                 // same name as the relation: a relation ranks above a
                 // column's field.
                 if ids.len() - nested_names.len() == 1
-                    && let Some(reference) = outer_relation_reference(&ids, planner_context)
+                    && let Some(reference) = outer_relation_reference(
+                        &ids,
+                        ids_span,
+                        planner_context,
+                        self.context_provider,
+                    )?
                 {
                     return Ok((Some(reference), ids));
                 }
+                refuse_ambiguous_column(qualifier, field.name(), planner_context)?;
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 // A planner that recognizes the value but not the field
                 // names the missing field; only a planner that declines
@@ -990,6 +1037,7 @@ impl SqlToRel<'_> {
             }
             // Found matching field with no spare identifier(s)
             Some((field, qualifier, _nested_names)) => {
+                refuse_ambiguous_column(qualifier, field.name(), planner_context)?;
                 let mut column = Column::from((qualifier, field));
                 if self.options.collect_spans
                     && let Some(span) = ids_span
@@ -1008,7 +1056,13 @@ impl SqlToRel<'_> {
                 // Search from innermost to outermost ancestor
                 let mut outer_reference = None;
                 for outer in planner_context.outer_query_schema_stack().iter().rev() {
-                    match search_dfschema(&ids, outer, planner_context) {
+                    match search_dfschema(
+                        &ids,
+                        ids_span,
+                        outer,
+                        planner_context,
+                        self.context_provider,
+                    )? {
                         // Found matching field with spare identifier(s) for nested field(s) in structure
                         Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
                             // Nested outer-reference fields are rejected by the current expression carrier.
@@ -1019,6 +1073,11 @@ impl SqlToRel<'_> {
                         }
                         // Found matching field with no spare identifier(s)
                         Some((field, qualifier, _nested_names)) => {
+                            refuse_ambiguous_column(
+                                qualifier,
+                                field.name(),
+                                planner_context,
+                            )?;
                             // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
                             outer_reference = Some(Expr::OuterReferenceColumn(
                                 Arc::clone(field),
@@ -1055,25 +1114,19 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<Option<Expr>> {
-        let refused = |sqlstate: &str, message: &str| {
-            let message = format!("{message}: {}", ids.join("."));
-            let diagnostic = Diagnostic::new_error(message.clone(), ids_span);
-            datafusion_common::sqlstate_datafusion_err(sqlstate, message)
-                .with_diagnostic(diagnostic)
-        };
         match ids {
             [catalog, _, _, _] if !self.context_provider.names_current_catalog(catalog) => {
-                return Err(refused(
-                    "0A000",
-                    "cross-database references are not implemented",
-                ));
+                return Err(cross_database_reference_error(ids, ids_span));
             }
             [_, _] | [_, _, _] | [_, _, _, _] => {}
             _ => {
-                return Err(refused(
-                    "42601",
-                    "improper qualified name (too many dotted names)",
-                ));
+                let message = format!(
+                    "improper qualified name (too many dotted names): {}",
+                    ids.join(".")
+                );
+                let diagnostic = Diagnostic::new_error(message.clone(), ids_span);
+                return Err(datafusion_common::sqlstate_datafusion_err("42601", message)
+                    .with_diagnostic(diagnostic));
             }
         }
         let (Some(relation), column) = form_identifier(ids)? else {
@@ -1304,50 +1357,105 @@ fn missing_record_field_error(record: &str, field: &str, span: Option<Span>) -> 
 /// The outer reference `ids` names when an enclosing query's schema holds the
 /// column it spells as `relation.column`, searched from the innermost query
 /// outward. A match that reads a nested field of a column does not count.
+///
+/// # Errors
+/// As [`search_dfschema`].
 fn outer_relation_reference(
     ids: &[String],
+    ids_span: Option<Span>,
     planner_context: &PlannerContext,
-) -> Option<Expr> {
-    planner_context
-        .outer_query_schema_stack()
-        .iter()
-        .rev()
-        .find_map(|outer| match search_dfschema(ids, outer, planner_context) {
-            Some((field, Some(qualifier), nested_names)) if nested_names.is_empty() => {
-                Some(Expr::OuterReferenceColumn(
-                    Arc::clone(field),
-                    Column::from((Some(qualifier), field)),
-                ))
-            }
-            _ => None,
-        })
+    provider: &dyn ContextProvider,
+) -> Result<Option<Expr>> {
+    for outer in planner_context.outer_query_schema_stack().iter().rev() {
+        if let Some((field, Some(qualifier), nested_names)) =
+            search_dfschema(ids, ids_span, outer, planner_context, provider)?
+            && nested_names.is_empty()
+        {
+            refuse_ambiguous_column(Some(qualifier), field.name(), planner_context)?;
+            return Ok(Some(Expr::OuterReferenceColumn(
+                Arc::clone(field),
+                Column::from((Some(qualifier), field)),
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The field of `schema` the identifiers `ids` name, with its qualifier and
 /// the nested field names that follow it. A schema-qualified reference
 /// (`schema.table.column`) names only a FROM item that the relation's own
 /// name stands for, never an alias, a CTE or a derived table, whatever its
-/// name ([`PlannerContext::names_relation_by_its_name`]).
+/// name ([`PlannerContext::names_relation_by_its_name`]). A catalog written
+/// before the schema names the database the statement runs in, in whichever
+/// spelling `provider` admits
+/// ([`ContextProvider::names_current_catalog`]).
+///
+/// # Errors
+/// 0A000 when `ids`, written at `ids_span`, reach a FROM item only as another
+/// database's.
 fn search_dfschema<'ids, 'schema>(
     ids: &'ids [String],
+    ids_span: Option<Span>,
     schema: &'schema DFSchema,
     planner_context: &PlannerContext,
-) -> Option<(
-    &'schema FieldRef,
-    Option<&'schema TableReference>,
-    &'ids [String],
-)> {
-    generate_schema_search_terms(ids).find_map(|(qualifier, column, nested_names)| {
-        let (found, field) = schema
-            .qualified_field_with_name(qualifier.as_ref(), column)
-            .ok()?;
-        if qualifier.as_ref().is_some_and(|written| written.schema().is_some())
-            && found.is_some_and(|found| !planner_context.names_relation_by_its_name(found))
-        {
-            return None;
-        }
-        Some((field, found, nested_names))
-    })
+    provider: &dyn ContextProvider,
+) -> Result<
+    Option<(
+        &'schema FieldRef,
+        Option<&'schema TableReference>,
+        &'ids [String],
+    )>,
+> {
+    let mut names_other_database = false;
+    let found = generate_schema_search_terms(ids).find_map(
+        |(qualifier, column, nested_names)| {
+            let (catalog, qualifier) = match qualifier {
+                Some(TableReference::Full {
+                    catalog,
+                    schema,
+                    table,
+                }) => (
+                    Some(catalog),
+                    Some(TableReference::Partial { schema, table }),
+                ),
+                other => (None, other),
+            };
+            let (found, field) = schema
+                .qualified_field_with_name(qualifier.as_ref(), column)
+                .ok()?;
+            if qualifier.as_ref().is_some_and(|written| written.schema().is_some())
+                && found.is_some_and(|found| {
+                    !planner_context.names_relation_by_its_name(found)
+                })
+            {
+                return None;
+            }
+            if catalog.is_some_and(|catalog| !provider.names_current_catalog(&catalog)) {
+                names_other_database = true;
+                return None;
+            }
+            Some((field, found, nested_names))
+        },
+    );
+    if found.is_none() && names_other_database {
+        return Err(cross_database_reference_error(ids, ids_span));
+    }
+    Ok(found)
+}
+
+/// PostgreSQL's refusal (0A000) of the column reference `ids`, written at
+/// `ids_span`, whose first part names another database.
+fn cross_database_reference_error(
+    ids: &[String],
+    ids_span: Option<Span>,
+) -> DataFusionError {
+    let message = format!(
+        "cross-database references are not implemented: {}",
+        ids.join(".")
+    );
+    let diagnostic = Diagnostic::new_error(message.clone(), ids_span);
+    datafusion_common::sqlstate_datafusion_err("0A000", message)
+        .with_diagnostic(diagnostic)
 }
 
 /// PostgreSQL's `errorMissingRTE` (42P01) for a reference qualified by

@@ -27,11 +27,17 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::file_options::file_type::FileType;
 use datafusion_common::{
     Constraint, Constraints, GetExt, NullsDistinct, Result, ScalarValue, TableReference,
-    plan_err,
+    internal_err, plan_err,
 };
+use datafusion_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion_expr::{
-    AggregateUDF, BoundSqlExpression, Expr, ScalarUDF, TableSource, WindowUDF, col,
+    AggregateUDF, BoundSqlExpression, Expr, PartitionEvaluator, ScalarUDF, Signature,
+    TableSource, UniqueIndexArbiter, Volatility, WindowUDF, WindowUDFImpl, col, lit,
 };
+use datafusion_functions_aggregate::average::avg_udaf;
+use datafusion_functions_aggregate::count::count_udaf;
+use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
+use datafusion_functions_aggregate::sum::sum_udaf;
 use datafusion_sql::planner::{
     ContextProvider, CreateTableLikeOptions, CreateTableLikeSource, DmlGeneratedColumns,
     DmlViewEvent, ExprPlanner, LockOfNames, OnNullDefault, SqlJsonAggregate,
@@ -79,7 +85,6 @@ pub(crate) struct MockSessionState {
     sql_json_keyword_calls: HashMap<(SqlJsonKeyword, bool), SqlJsonKeywordCall>,
     expr_planners: Vec<Arc<dyn ExprPlanner>>,
     type_planner: Option<Arc<dyn TypePlanner>>,
-    window_functions: HashMap<String, Arc<WindowUDF>>,
     pub config_options: ConfigOptions,
     pub values_coercion: Option<ValuesCoercion>,
     pub literal_planner: Option<fn(Expr, sqlparser::tokenizer::Span) -> Result<Expr>>,
@@ -161,13 +166,6 @@ impl MockSessionState {
 
     pub fn with_expr_planner(mut self, expr_planner: Arc<dyn ExprPlanner>) -> Self {
         self.expr_planners.push(expr_planner);
-        self
-    }
-
-    #[allow(dead_code)] // Window function crate was pruned but keep method for potential future use
-    pub fn with_window_function(mut self, window_function: Arc<WindowUDF>) -> Self {
-        self.window_functions
-            .insert(window_function.name().to_string(), window_function);
         self
     }
 }
@@ -573,7 +571,8 @@ impl ContextProvider for MockContextProvider {
         match schema {
             Ok(t) => Ok(Arc::new(
                 EmptyTable::new(Arc::new(t))
-                    .with_column_defaults(column_defaults(name.table())),
+                    .with_column_defaults(column_defaults(name.table()))
+                    .with_unique_indexes(unique_indexes(name.table())),
             )),
             Err(e) => Err(e),
         }
@@ -664,7 +663,11 @@ impl ContextProvider for MockContextProvider {
     }
 
     fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
-        self.state.aggregate_functions.get(name).cloned()
+        self.state
+            .aggregate_functions
+            .get(name)
+            .cloned()
+            .or_else(|| standard_aggregate(name))
     }
 
     fn get_sql_json_function(&self, function: SqlJsonFunction) -> Option<Arc<ScalarUDF>> {
@@ -707,7 +710,7 @@ impl ContextProvider for MockContextProvider {
     }
 
     fn get_window_meta(&self, name: &str) -> Option<Arc<WindowUDF>> {
-        self.state.window_functions.get(name).cloned()
+        standard_window_function(name)
     }
 
     fn options(&self) -> &ConfigOptions {
@@ -751,6 +754,64 @@ impl ContextProvider for MockContextProvider {
     }
 }
 
+/// The aggregates every host has, which the planner may name itself: a test
+/// registers one only to replace it.
+fn standard_aggregate(name: &str) -> Option<Arc<AggregateUDF>> {
+    match name {
+        "avg" => Some(avg_udaf()),
+        "count" => Some(count_udaf()),
+        "max" => Some(max_udaf()),
+        "min" => Some(min_udaf()),
+        "sum" => Some(sum_udaf()),
+        _ => None,
+    }
+}
+
+/// The ranking window functions every host has.
+fn standard_window_function(name: &str) -> Option<Arc<WindowUDF>> {
+    let name = match name {
+        "rank" => "rank",
+        "row_number" => "row_number",
+        _ => return None,
+    };
+    Some(Arc::new(WindowUDF::new_from_impl(Ranking {
+        name,
+        signature: Signature::nullary(Volatility::Immutable),
+    })))
+}
+
+/// A ranking window function the planner binds and never runs.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Ranking {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl WindowUDFImpl for Ranking {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn partition_evaluator(
+        &self,
+        _: PartitionEvaluatorArgs,
+    ) -> Result<Box<dyn PartitionEvaluator>> {
+        internal_err!("{} is only planned in these tests", self.name)
+    }
+
+    fn field(&self, _: WindowUDFFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::new(Field::new(self.name, DataType::UInt64, false)))
+    }
+}
+
 /// Declared column defaults the planner resolves `DEFAULT` against, for the
 /// tables whose tests need one.
 fn column_defaults(table: &str) -> HashMap<String, Expr> {
@@ -763,9 +824,44 @@ fn column_defaults(table: &str) -> HashMap<String, Expr> {
     }
 }
 
+/// The unique indexes an `ON CONFLICT` clause may infer, for the tables
+/// whose tests write one. `person` has two over `id` and a partial one.
+fn unique_indexes(table: &str) -> Vec<UniqueIndexArbiter> {
+    let index = |id, name: &str, key_exprs, predicate| UniqueIndexArbiter {
+        id,
+        name: name.to_string(),
+        key_exprs,
+        predicate,
+        deferrable: false,
+    };
+    match table {
+        "person" => vec![
+            index(1, "person_pkey", vec![col("id")], None),
+            index(2, "person_id", vec![col("id")], None),
+            index(
+                3,
+                "person_name",
+                vec![col("first_name"), col("last_name")],
+                None,
+            ),
+            index(
+                4,
+                "person_age",
+                vec![col("age")],
+                Some(col("age").gt(lit(20_i32))),
+            ),
+        ],
+        "generated_rows" | "virtual_rows" => {
+            vec![index(5, "rows_pkey", vec![col("a")], None)]
+        }
+        _ => Vec::new(),
+    }
+}
+
 struct EmptyTable {
     table_schema: SchemaRef,
     column_defaults: HashMap<String, Expr>,
+    unique_indexes: Vec<UniqueIndexArbiter>,
 }
 
 impl EmptyTable {
@@ -773,7 +869,13 @@ impl EmptyTable {
         Self {
             table_schema,
             column_defaults: HashMap::new(),
+            unique_indexes: Vec::new(),
         }
+    }
+
+    fn with_unique_indexes(mut self, unique_indexes: Vec<UniqueIndexArbiter>) -> Self {
+        self.unique_indexes = unique_indexes;
+        self
     }
 
     fn with_column_defaults(mut self, column_defaults: HashMap<String, Expr>) -> Self {
@@ -793,5 +895,9 @@ impl TableSource for EmptyTable {
 
     fn get_column_default(&self, column: &str) -> Option<&Expr> {
         self.column_defaults.get(column)
+    }
+
+    fn unique_index_arbiters(&self) -> &[UniqueIndexArbiter] {
+        &self.unique_indexes
     }
 }

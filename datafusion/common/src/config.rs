@@ -290,9 +290,6 @@ config_namespace! {
         /// and recorded in the logical plan nodes.
         pub collect_spans: bool, default = false
 
-        /// Specifies the recursion depth limit when parsing complex SQL Queries
-        pub recursion_limit: usize, default = 50
-
         /// Specifies the default null ordering for query results. There are 4 options:
         /// - `nulls_max`: Nulls appear last in ascending order.
         /// - `nulls_min`: Nulls appear first in ascending order.

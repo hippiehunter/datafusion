@@ -305,7 +305,7 @@ impl SqlToRel<'_> {
                         planner_context,
                     )?;
                     items.push(WithEntry::Written(item, write));
-                    planner_context.insert_cte(cte_name, reference);
+                    planner_context.insert_cte(cte_name, reference)?;
                     continue;
                 }
                 let write = self.plan_data_modifying_item(
@@ -316,7 +316,7 @@ impl SqlToRel<'_> {
                     planner_context,
                 )?;
                 items.push(WithEntry::Write(write.clone()));
-                planner_context.insert_cte(cte_name, write);
+                planner_context.insert_cte(cte_name, write)?;
                 continue;
             }
 
@@ -339,7 +339,7 @@ impl SqlToRel<'_> {
                 let final_plan =
                     self.apply_table_alias(planned.plan, cte.alias.clone())?;
                 // Export the CTE to the outer query
-                planner_context.insert_cte(cte_name, final_plan);
+                planner_context.insert_cte(cte_name, final_plan)?;
                 continue;
             }
             let read = planned.read_as.unwrap_or_else(|| planned.plan.clone());
@@ -348,7 +348,7 @@ impl SqlToRel<'_> {
                 CteReference::new(cte_name.clone(), Arc::clone(read.schema()));
             let item = self.written_cte_item(cte, cte_name.clone(), planner_context)?;
             items.push(WithEntry::Written(item, planned.plan));
-            planner_context.insert_cte(cte_name, reference.into_plan());
+            planner_context.insert_cte(cte_name, reference.into_plan())?;
         }
         Ok(items)
     }
@@ -710,7 +710,7 @@ impl SqlToRel<'_> {
             // with the temporary relation we created above by temporarily registering
             // it as a CTE. This temporary relation in the planning context will be
             // replaced by the actual CTE plan once we're done with the planning.
-            planner_context.insert_cte(cte_name.to_string(), work_table_plan.clone());
+            planner_context.insert_cte(cte_name.to_string(), work_table_plan.clone())?;
 
             // ---------- Step 3: Compile the recursive term ------------------
             // this uses the named_relation we inserted above to resolve the

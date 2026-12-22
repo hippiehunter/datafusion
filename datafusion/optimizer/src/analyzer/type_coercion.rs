@@ -31,8 +31,9 @@ use datafusion_common::{refusal_datafusion_err, refusal_err};
 use crate::analyzer::AnalyzerRule;
 use crate::utils::NamePreserver;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::descent::check_descent;
 use datafusion_common::error::sqlstate_datafusion_err;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
     internal_datafusion_err, internal_err, not_impl_err, 
@@ -43,7 +44,7 @@ use datafusion_expr::expr::{
     Exists, InList, InSubquery, Like, QuantifiedSource, ScalarFunction, Sort,
     WindowFunction,
 };
-use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
+use datafusion_expr::expr_rewriter::{coerce_plan_expr_for_schema, transform_up_by_type};
 use datafusion_expr::expr_schema::cast_subquery;
 use datafusion_expr::logical_plan::Subquery;
 use datafusion_expr::type_coercion::binary::{comparison_coercion, like_coercion};
@@ -183,7 +184,8 @@ fn analyze_internal(
     // apply coercion rewrite all expressions in the plan individually
     plan.map_expressions(|expr| {
         let original_name = name_preserver.save(&expr);
-        expr.rewrite(&mut expr_rewrite)
+        expr_rewrite
+            .coerce_expr(expr)
             .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
     })?
     // some plans need extra coercion after their expressions are coerced
@@ -231,6 +233,7 @@ fn with_current_outer_types(
     outer: &DFSchema,
     nearer: &mut Vec<DFSchema>,
 ) -> Result<Transformed<LogicalPlan>> {
+    check_descent()?;
     let inputs_typed = match plan {
         LogicalPlan::Join(mut join) => {
             let left =
@@ -496,10 +499,15 @@ impl<'a> TypeCoercionRewriter<'a> {
     }
 }
 
-impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
-    type Node = Expr;
+impl TypeCoercionRewriter<'_> {
+    /// Coerce `expr` and every expression it holds.
+    pub fn coerce_expr(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+        let schema = self.schema;
+        transform_up_by_type(expr, schema, &mut |node| self.coerce_node(node))
+    }
 
-    fn f_up(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
+    /// Coerce the operands of `expr`, which are coerced themselves.
+    fn coerce_node(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         match expr {
             Expr::Unnest(_) => not_impl_err!(
                 "Unnest should be rewritten to LogicalPlan::Unnest before type coercion"
@@ -2954,7 +2962,7 @@ mod test {
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).gt(lit(13i64)));
         let expected = is_true(cast(lit(12i32), DataType::Int64).gt(lit(13i64)));
-        let result = expr.rewrite(&mut rewriter).data()?;
+        let result = rewriter.coerce_expr(expr).data()?;
         assert_eq!(expected, result);
 
         // eq
@@ -2965,7 +2973,7 @@ mod test {
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).eq(lit(13i64)));
         let expected = is_true(cast(lit(12i32), DataType::Int64).eq(lit(13i64)));
-        let result = expr.rewrite(&mut rewriter).data()?;
+        let result = rewriter.coerce_expr(expr).data()?;
         assert_eq!(expected, result);
 
         // lt
@@ -2976,7 +2984,7 @@ mod test {
         let mut rewriter = TypeCoercionRewriter::new(&schema);
         let expr = is_true(lit(12i32).lt(lit(13i64)));
         let expected = is_true(cast(lit(12i32), DataType::Int64).lt(lit(13i64)));
-        let result = expr.rewrite(&mut rewriter).data()?;
+        let result = rewriter.coerce_expr(expr).data()?;
         assert_eq!(expected, result);
 
         Ok(())

@@ -38,6 +38,9 @@ mod order_by;
 
 pub use order_by::rewrite_sort_cols_by_aggs;
 
+mod typed_operands;
+pub use typed_operands::{HeldOperands, TypedOperand, transform_up_by_type};
+
 /// Trait for rewriting [`Expr`]s into function calls.
 ///
 /// This trait is used with `FunctionRegistry::register_function_rewrite` to
@@ -166,7 +169,7 @@ pub fn replace_col(expr: Expr, replace_map: &HashMap<&Column, &Column>) -> Resul
 ///
 /// For example, if there were expressions like `foo.bar` this would
 /// rewrite it to just `bar`.
-pub fn unnormalize_col(expr: Expr) -> Expr {
+pub fn unnormalize_col(expr: Expr) -> Result<Expr> {
     expr.transform(|expr| {
         Ok({
             if let Expr::Column(c) = expr {
@@ -178,7 +181,6 @@ pub fn unnormalize_col(expr: Expr) -> Expr {
         })
     })
     .data()
-    .expect("Unnormalize is infallible")
 }
 
 /// Create a Column from the Scalar Expr
@@ -204,13 +206,13 @@ pub fn create_col_from_scalar_expr(
 
 /// Recursively un-normalize all [`Column`] expressions in a list of expression trees
 #[inline]
-pub fn unnormalize_cols(exprs: impl IntoIterator<Item = Expr>) -> Vec<Expr> {
+pub fn unnormalize_cols(exprs: impl IntoIterator<Item = Expr>) -> Result<Vec<Expr>> {
     exprs.into_iter().map(unnormalize_col).collect()
 }
 
 /// Recursively remove all the ['OuterReferenceColumn'] and return the inside Column
 /// in the expression tree.
-pub fn strip_outer_reference(expr: Expr) -> Expr {
+pub fn strip_outer_reference(expr: Expr) -> Result<Expr> {
     expr.transform(|expr| {
         Ok({
             if let Expr::OuterReferenceColumn(_, col) = expr {
@@ -221,7 +223,6 @@ pub fn strip_outer_reference(expr: Expr) -> Expr {
         })
     })
     .data()
-    .expect("strip_outer_reference is infallible")
 }
 
 /// Returns plan with expressions coerced to types compatible with
@@ -483,7 +484,7 @@ mod test {
     #[test]
     fn unnormalize_cols() {
         let expr = col("tableA.a") + col("tableB.b");
-        let unnormalized_expr = unnormalize_col(expr);
+        let unnormalized_expr = unnormalize_col(expr).unwrap();
         assert_eq!(unnormalized_expr, col("a") + col("b"));
     }
 

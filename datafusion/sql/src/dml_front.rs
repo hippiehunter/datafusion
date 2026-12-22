@@ -445,15 +445,16 @@ pub(crate) fn refuse_dupkey_hint(
 /// `indexes` names is: ORA-38912 when they name none, ORA-38913 when one
 /// names no unique index of the target (no such index, a non-unique one, or
 /// columns that are no unique index's key in that order), ORA-38915 when
-/// they name more than one.
+/// they name more than one. The answer is the index's identity.
 pub(crate) fn dupkey_hint_arbiter(
     indexes: &[DupkeyIndex],
     arbiters: &[UniqueIndexArbiter],
-) -> Result<String> {
+) -> Result<u64> {
     let mut named = Vec::with_capacity(indexes.len());
     for index in indexes {
         let arbiter = arbiters
             .iter()
+            .filter(|arbiter| !arbiter.deferrable)
             .find(|arbiter| match index {
                 DupkeyIndex::Named(name) => &arbiter.name == name,
                 DupkeyIndex::Keyed(columns) => {
@@ -471,8 +472,8 @@ pub(crate) fn dupkey_hint_arbiter(
                     "ORA-38913: Index specified in the index hint is invalid",
                 )
             })?;
-        if !named.contains(&arbiter.name) {
-            named.push(arbiter.name.clone());
+        if !named.contains(&arbiter.id) {
+            named.push(arbiter.id);
         }
     }
     match named.as_slice() {
@@ -480,7 +481,7 @@ pub(crate) fn dupkey_hint_arbiter(
             "42601",
             "ORA-38912: An index must be specified in the index hint",
         )),
-        [index] => Ok(index.clone()),
+        [index] => Ok(*index),
         _ => Err(sqlstate_datafusion_err(
             "42601",
             "ORA-38915: Multiple indexes in change or ignore duplicate key hint",
