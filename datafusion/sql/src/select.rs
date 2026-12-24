@@ -1402,7 +1402,10 @@ impl SqlToRel<'_> {
     /// expressions the engine planned over `input` (an input row's identity),
     /// lead the output, beside each output row the input row it came from.
     /// This is how an engine plans expressions written as SQL over rows it
-    /// supplies itself, with no SQL text of its own around them.
+    /// supplies itself, with no SQL text of its own around them. The list
+    /// resolves its untyped values as a query level's does, unless
+    /// `planner_context` leaves them to their consumer
+    /// ([`PlannerContext::leaving_unknowns_to_consumer`]).
     ///
     /// A select list over its input's rows produces its rows from each input
     /// row alone: an aggregate or a window function, which reads many rows
@@ -1435,6 +1438,7 @@ impl SqlToRel<'_> {
         selection: Option<&SQLExpr>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        let resolve_unknowns = planner_context.take_resolve_unknowns();
         let plan = self.plan_selection_ref(selection, input, planner_context)?;
         let prepared = self.prepare_select_exprs_ref(&plan, items, false, planner_context)?;
         let select_exprs = carried
@@ -1464,6 +1468,7 @@ impl SqlToRel<'_> {
                 "window functions are not allowed in a select list over supplied rows",
             ));
         }
+        let select_exprs = self.target_list(select_exprs, plan.schema(), resolve_unknowns)?;
         self.try_process_unnest(plan, select_exprs)
     }
 

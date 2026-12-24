@@ -58,9 +58,9 @@ use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, Constraint, Constraints, DFSchema, DFSchemaRef, DataFusionError, Diagnostic,
-    MatchType, NullsDistinct, ReferentialAction, Result, ScalarValue, SchemaError, Span,
+    MatchType, NullsDistinct, ReferentialAction, Result, ScalarValue, Span,
     TableReference, ToDFSchema, internal_err, not_impl_err, plan_datafusion_err,
-    plan_err, schema_err,
+    plan_err,
 };
 use datafusion_expr::bound_row::{RowReads, reads_bound_row, rewrite_row_reads};
 use datafusion_expr::dml::{
@@ -4397,11 +4397,7 @@ impl SqlToRel<'_> {
                             return Err(unknown_target_column(column, &table_ref, span));
                         }
                         if named_columns[..index].contains(column) {
-                            let message =
-                                format!("column \"{column}\" specified more than once");
-                            let diagnostic = Diagnostic::new_error(message.clone(), span);
-                            return Err(sqlstate_datafusion_err("42701", message)
-                                .with_diagnostic(diagnostic));
+                            return Err(repeated_target_column(column, span));
                         }
                     }
                     let written_columns: Vec<String> = if named_columns.is_empty() {
@@ -5874,6 +5870,30 @@ impl SqlToRel<'_> {
         }))
     }
 
+    /// How many columns the rows of an INSERT's `source` have. A query whose
+    /// syntax does not tell is planned for it.
+    fn insert_source_width(
+        &self,
+        source: InsertSource<'_>,
+        rule: DmlRulePlanning<'_>,
+        outer_planner_context: &PlannerContext,
+    ) -> Result<usize> {
+        let query = match source {
+            InsertSource::Rows(rows) => return Ok(rows.schema().fields().len()),
+            InsertSource::Query(query) => query,
+        };
+        if let Some(width) = crate::view_dml::written_width(&query.body) {
+            return Ok(width);
+        }
+        let mut planner_context = outer_planner_context.clone();
+        planner_context.set_resolve_unknowns(false);
+        let rows = match rule.scope {
+            Some(scope) => self.plan_rule_action_source(query, scope, &mut planner_context)?,
+            None => self.query_to_plan_ref(query, &mut planner_context)?,
+        };
+        Ok(rows.schema().fields().len())
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn insert_to_plan_ref(
         &self,
@@ -5931,13 +5951,21 @@ impl SqlToRel<'_> {
                 written_columns,
             )?
         {
+            // A host whose INSERT targets every column writes every view
+            // column, and the width check refuses a narrower source.
+            let source_width = if columns.is_empty()
+                && !self.context_provider.insert_targets_every_column()
+            {
+                Some(self.insert_source_width(source, rule, outer_planner_context)?)
+            } else {
+                None
+            };
             let rewritten = crate::view_dml::rewrite_insert(
                 &view_target,
                 table_name,
                 columns,
-                written_query,
+                source_width,
                 returning.map(|returning| returning.items),
-                !self.context_provider.insert_targets_every_column(),
             )
             .map_err(|failure| {
                 self.context_provider
@@ -6215,9 +6243,7 @@ impl SqlToRel<'_> {
                         if path.is_empty() && !sources.is_empty()
                             || sources.iter().any(|(_, p)| p.is_empty())
                         {
-                            return schema_err!(SchemaError::DuplicateUnqualifiedField {
-                                name: c,
-                            });
+                            return Err(repeated_target_column(&c, reference_span));
                         }
                         sources.push((i, path));
                         let field = table_schema.field(column_index);
@@ -7659,6 +7685,14 @@ fn unknown_target_column(
     );
     let diagnostic = Diagnostic::new_error(message.clone(), reference_span);
     sqlstate_datafusion_err("42703", message).with_diagnostic(diagnostic)
+}
+
+/// PostgreSQL's refusal of a target column an INSERT lists again
+/// (`checkInsertTargets`), reported where it is repeated.
+fn repeated_target_column(column: &str, reference_span: Option<Span>) -> DataFusionError {
+    let message = format!("column \"{column}\" specified more than once");
+    let diagnostic = Diagnostic::new_error(message.clone(), reference_span);
+    sqlstate_datafusion_err("42701", message).with_diagnostic(diagnostic)
 }
 
 /// The refusal of an INSERT whose source row, `source_width` wide, does not

@@ -291,6 +291,13 @@ impl ScalarUDF {
         self.routine.is_some_and(|routine| routine.strict)
     }
 
+    /// Whether a call is NULL wherever one of its arguments is: the routine
+    /// is strict, or the implementation says so of itself
+    /// ([`ScalarUDFImpl::is_null_on_null`]).
+    pub fn is_null_on_null(&self) -> bool {
+        self.is_strict() || self.inner.is_null_on_null()
+    }
+
     /// Replacing a call's implementation does not change how the binder wrote it.
     pub fn with_binding_marks_of(mut self: Arc<Self>, source: &Self) -> Arc<Self> {
         if source
@@ -1042,6 +1049,13 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
         false
     }
 
+    /// Whether the function answers NULL whenever one of its arguments is
+    /// NULL, whatever the others are. A function that does not say so may
+    /// have a value for a NULL argument.
+    fn is_null_on_null(&self) -> bool {
+        false
+    }
+
     /// Determines which of the arguments passed to this function are evaluated eagerly
     /// and which may be evaluated lazily.
     ///
@@ -1293,6 +1307,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn short_circuits(&self) -> bool {
         self.inner.short_circuits()
+    }
+
+    fn is_null_on_null(&self) -> bool {
+        self.inner.is_null_on_null()
     }
 
     fn evaluate_bounds(&self, input: &[&Interval]) -> Result<Interval> {

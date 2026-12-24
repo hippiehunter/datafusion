@@ -227,13 +227,8 @@ fn extract_non_nullable_columns(
             non_nullable_cols.push(col.clone());
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
-            // If one of the inputs are null for these operators, the results should be false.
-            Operator::Eq
-            | Operator::NotEq
-            | Operator::Lt
-            | Operator::LtEq
-            | Operator::Gt
-            | Operator::GtEq => {
+            // If one of the inputs is null for these operators, so is the result.
+            op if op.returns_null_on_null() => {
                 extract_non_nullable_columns(
                     left,
                     non_nullable_cols,
@@ -313,13 +308,26 @@ fn extract_non_nullable_columns(
             }
             _ => {}
         },
-        Expr::Not(arg) => extract_non_nullable_columns(
+        Expr::Not(arg) | Expr::Negative(arg) => extract_non_nullable_columns(
             arg,
             non_nullable_cols,
             left_schema,
             right_schema,
             false,
         ),
+        // A call that is null where one of its arguments is, as a comparison
+        // is where one of its sides is.
+        Expr::ScalarFunction(call) if call.func.is_null_on_null() => {
+            for arg in &call.args {
+                extract_non_nullable_columns(
+                    arg,
+                    non_nullable_cols,
+                    left_schema,
+                    right_schema,
+                    false,
+                )
+            }
+        }
         Expr::IsNotNull(arg) => {
             if !top_level {
                 return;
@@ -351,9 +359,14 @@ mod tests {
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::test::*;
     use arrow::datatypes::DataType;
-    use datafusion_common::NullEquality;
+    use datafusion_common::{NullEquality, internal_err};
     use datafusion_expr::JoinConstraint;
     use datafusion_expr::test::function_stub::max;
+    use datafusion_expr::{
+        ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+        Volatility,
+    };
+    use std::any::Any;
     use datafusion_expr::{
         Operator::{And, Or},
         binary_expr, cast, col, lit,
@@ -534,6 +547,74 @@ mod tests {
         assert_optimized_plan_equal!(plan, @r"
         Filter: t1.b > UInt32(10) AND t2.c < UInt32(20)
           Inner Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+        ")
+    }
+
+    /// A function of one `UInt32` that says whether a NULL argument makes it
+    /// NULL.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Keyed {
+        signature: Signature,
+        null_on_null: bool,
+    }
+
+    impl ScalarUDFImpl for Keyed {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn name(&self) -> &str {
+            "keyed"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+            Ok(DataType::UInt32)
+        }
+
+        fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            internal_err!("the test plans the call only")
+        }
+
+        fn is_null_on_null(&self) -> bool {
+            self.null_on_null
+        }
+    }
+
+    fn filtered_by_a_call(null_on_null: bool) -> Result<LogicalPlan> {
+        let keyed = ScalarUDF::new_from_impl(Keyed {
+            signature: Signature::any(1, Volatility::Immutable),
+            null_on_null,
+        });
+        LogicalPlanBuilder::from(test_table_scan_with_name("t1")?)
+            .join(
+                test_table_scan_with_name("t2")?,
+                JoinType::Left,
+                (vec![Column::from_name("a")], vec![Column::from_name("a")]),
+                None,
+            )?
+            .filter(lit(10u32).lt(keyed.call(vec![col("t2.b")]) + lit(1u32)))?
+            .build()
+    }
+
+    /// A comparison of a call is null for a padded row only where the call
+    /// is null for a null argument.
+    #[test]
+    fn eliminate_left_beneath_a_call_that_is_null_on_null() -> Result<()> {
+        assert_optimized_plan_equal!(filtered_by_a_call(true)?, @r"
+        Filter: UInt32(10) < keyed(t2.b) + UInt32(1)
+          Inner Join: t1.a = t2.a
+            TableScan: t1
+            TableScan: t2
+        ")?;
+        assert_optimized_plan_equal!(filtered_by_a_call(false)?, @r"
+        Filter: UInt32(10) < keyed(t2.b) + UInt32(1)
+          Left Join: t1.a = t2.a
             TableScan: t1
             TableScan: t2
         ")

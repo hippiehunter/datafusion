@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use common::{MockContextProvider, MockSessionState};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DFSchema, Result, ScalarValue, TableReference, plan_err};
@@ -37,9 +37,11 @@ use datafusion_expr::{
 };
 use datafusion_sql::parser::{DFParser, Statement as DfStatement};
 use datafusion_sql::planner::{
-    ContextProvider, ExprPlanner, PlannedRelation, PlannerResult, RelationPlanner,
-    RelationPlannerContext, RelationPlanning, SqlToRel,
+    ContextProvider, ExprPlanner, FUNCTION_ROW_TYPE_METADATA_KEY, PlannedRelation,
+    PlannerResult, RelationPlanner, RelationPlannerContext, RelationPlanning,
+    SetReturningColumns, SqlToRel, WholeRowSource,
 };
+use datafusion_sql::definition_plan::FunctionRelationCall;
 use sqlparser::ast::{SetExpr, Statement as SqlStatement, TableFactor};
 use sqlparser::dialect::PostgreSqlDialect;
 
@@ -201,26 +203,71 @@ impl ContextProvider for OwnerContext {
     fn get_relation_planners(&self) -> &[Arc<dyn RelationPlanner>] {
         &self.relation_planners
     }
+    fn is_set_returning_function(&self, name_parts: &[String]) -> bool {
+        matches!(name_parts, [name] if name == "unnest")
+    }
+    /// `pairs()` and `unnest` return a set of the composite type 7, and
+    /// `records()` one of no declared type.
+    fn plan_set_returning_function(
+        &self,
+        name_parts: &[String],
+        _args: &[Expr],
+        _variadic: bool,
+        _schema: &DFSchema,
+        _column_definitions: Option<&[FieldRef]>,
+        _definition: Option<&mut FunctionRelationCall>,
+    ) -> Result<Option<SetReturningColumns>> {
+        let row_type = match name_parts {
+            [name] if name == "pairs" || name == "unnest" => Some("7"),
+            [name] if name == "records" => None,
+            _ => return Ok(None),
+        };
+        let pair = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        let rows = Expr::Literal(
+            ScalarValue::try_from(&DataType::new_list(pair, true))?,
+            None,
+        );
+        Ok(Some(SetReturningColumns::Rows(match row_type {
+            Some(identity) => rows.alias_with_metadata(
+                "pairs",
+                Some(FieldMetadata::from(HashMap::from([(
+                    FUNCTION_ROW_TYPE_METADATA_KEY.to_string(),
+                    identity.to_string(),
+                )]))),
+            ),
+            None => rows,
+        })))
+    }
     fn plan_whole_row_reference(
         &self,
         relation: &TableReference,
-        source: Option<&TableReference>,
+        source: Option<&WholeRowSource>,
         record: Expr,
         schema: &DFSchema,
     ) -> Result<Expr> {
         if self.reject {
             return plan_err!("owned whole-row rejection");
         }
+        let source = source.map(|source| match source {
+            WholeRowSource::Relation(relation) => relation.to_string(),
+            WholeRowSource::FunctionResult(identity) => format!("type {identity}"),
+        });
         self.calls
             .borrow_mut()
-            .push((relation.to_string(), source.map(ToString::to_string)));
+            .push((relation.to_string(), source.clone()));
         let (_, field) = record.to_field(schema)?;
         let name = field.name().clone();
         Ok(record.alias_with_metadata(
             name,
             Some(FieldMetadata::from(HashMap::from([(
                 "owner".to_string(),
-                source.map_or_else(|| "anonymous".to_string(), ToString::to_string),
+                source.unwrap_or_else(|| "anonymous".to_string()),
             )]))),
         ))
     }
@@ -261,6 +308,34 @@ fn whole_row_derived_cte_and_join_aliases_have_no_base_owner() {
             .plan(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         assert_eq!(*context.calls.borrow(), vec![("r".into(), None)], "{sql}");
+    }
+}
+
+/// The range variable of a function that returns a declared composite type is
+/// of that type; a query over the function has rows of its own.
+#[test]
+fn whole_row_of_a_function_has_the_type_the_function_returns() {
+    for (sql, source) in [
+        ("SELECT r FROM pairs() r", Some("type 7")),
+        ("SELECT r FROM pairs() AS r(x, y)", Some("type 7")),
+        ("SELECT pairs FROM pairs()", Some("type 7")),
+        ("SELECT r FROM ROWS FROM (pairs()) r", Some("type 7")),
+        ("SELECT r FROM unnest(CAST('{1}' AS int[])) r", Some("type 7")),
+        ("SELECT r FROM records() r", None),
+        ("SELECT r FROM (SELECT * FROM pairs()) r", None),
+        ("SELECT r FROM (SELECT * FROM typed_columns) r, pairs() p", None),
+    ] {
+        let context = OwnerContext::new();
+        context
+            .plan(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let sources: Vec<Option<String>> = context
+            .calls
+            .borrow()
+            .iter()
+            .map(|(_, source)| source.clone())
+            .collect();
+        assert_eq!(sources, vec![source.map(str::to_owned)], "{sql}");
     }
 }
 

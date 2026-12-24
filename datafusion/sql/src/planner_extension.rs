@@ -61,6 +61,24 @@ use crate::planner::{PlannerContext, SqlToRel};
 /// a FROM item, read as a value, is that column.
 pub const FUNCTION_SCALAR_COLUMN_METADATA_KEY: &str = "pg_function_scalar_column";
 
+/// Field metadata key on the first column of a function in FROM that returns
+/// a declared composite type: the identity of that type, as the embedding
+/// writes it. The columns are the type's attributes, and the range variable of
+/// the FROM item, read as a value, is of the type. A provider that returns the
+/// function's rows as a list states the type by an alias of the list
+/// ([`SetReturningColumns::Rows`]).
+pub const FUNCTION_ROW_TYPE_METADATA_KEY: &str = "pg_function_row_type";
+
+/// What gives a range variable, read as a value, its row type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WholeRowSource {
+    /// The bound base relation the range variable reads.
+    Relation(TableReference),
+    /// The composite type the function it reads returns, by the identity
+    /// [`FUNCTION_ROW_TYPE_METADATA_KEY`] states.
+    FunctionResult(String),
+}
+
 /// What a routine call is, as [`ContextProvider::bind_routine_call`] bound it.
 #[derive(Debug, Clone)]
 pub enum BoundCall {
@@ -103,6 +121,8 @@ pub enum SetReturningColumns {
     /// One list expression per named output column. Short lists pad with NULL.
     Lists(Vec<(String, Expr)>),
     /// One list expression whose element is a Struct with named output fields.
+    /// Where the function returns a declared composite type, an alias of the
+    /// list carries [`FUNCTION_ROW_TYPE_METADATA_KEY`].
     Rows(Expr),
 }
 
@@ -462,14 +482,17 @@ pub trait ContextProvider {
     }
 
     /// Attach embedding-owned identity to an explicit whole-row reference.
-    /// `relation` is its range-table qualifier and `source` is the bound base
-    /// relation before aliasing. Derived queries, CTEs, functions and joined
-    /// aliases have no base source. Explicit ROW constructors do not call this
+    /// `relation` is its range-table qualifier and `source` is what the range
+    /// variable reads, before aliasing: a bound base relation, or a function
+    /// that returns a declared composite type. Derived queries, CTEs, other
+    /// functions and joined aliases have none. The columns of a FROM item of
+    /// several functions, or with an ordinality column, are more than the
+    /// type's attributes. Explicit ROW constructors do not call this
     /// hook, even when their fields match a relation's row shape.
     fn plan_whole_row_reference(
         &self,
         _relation: &TableReference,
-        _source: Option<&TableReference>,
+        _source: Option<&WholeRowSource>,
         record: Expr,
         _schema: &DFSchema,
     ) -> Result<Expr> {

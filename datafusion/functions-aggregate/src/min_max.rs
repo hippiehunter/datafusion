@@ -62,6 +62,11 @@ use std::sync::Arc;
 /// names a domain over the field's type.
 const DOMAIN_METADATA_KEY_PREFIX: &str = "pg_domain_";
 
+/// The field metadata key through which a PostgreSQL host counts the
+/// dimensions of an array. The type the other keys name, a domain included, is
+/// then that of the array's elements.
+const ARRAY_DIMENSIONS_METADATA_KEY: &str = "pg_array_dims";
+
 /// The field metadata key through which a PostgreSQL host names the type a
 /// field's values have, and the keys that carry that type's modifier.
 const PG_TYPE_METADATA_KEY: &str = "pg_type";
@@ -71,6 +76,7 @@ const PG_TYPE_MODIFIER_METADATA_KEYS: [&str; 2] = ["pg_type_modifier", "pg_char_
 /// its metadata, which carries an identity such as `money` that the Arrow
 /// type alone does not. A domain is not part of that identity: PostgreSQL
 /// resolves `min(d)` over the domain's base type, which is the result type.
+/// An array of a domain is a type of its own, which the result keeps.
 /// Neither is a type modifier: an aggregate's result has its declared
 /// result type, which carries none (`-1`), so `max` over `numeric(12,2)` is
 /// a `numeric`, over `timestamp(2)` a `timestamp` and over `char(3)` a
@@ -83,10 +89,14 @@ fn min_max_return_field(name: &str, arg_fields: &[FieldRef]) -> Result<FieldRef>
     let [input] = arg_fields else {
         return internal_err!("{name} takes one argument, got {}", arg_fields.len());
     };
+    let is_array = input
+        .metadata()
+        .get(ARRAY_DIMENSIONS_METADATA_KEY)
+        .is_some_and(|dimensions| dimensions != "0");
     let mut metadata: HashMap<String, String> = input
         .metadata()
         .iter()
-        .filter(|(key, _)| !key.starts_with(DOMAIN_METADATA_KEY_PREFIX))
+        .filter(|(key, _)| is_array || !key.starts_with(DOMAIN_METADATA_KEY_PREFIX))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let [type_modifier, char_len] = PG_TYPE_MODIFIER_METADATA_KEYS;
@@ -1088,10 +1098,11 @@ mod tests {
 
     #[test]
     fn min_max_return_the_input_field_identity() {
-        let metadata = HashMap::from([("pg_type".to_string(), "money".to_string())]);
+        let mut metadata = HashMap::from([("pg_type".to_string(), "money".to_string())]);
         let input: FieldRef = Arc::new(
             Field::new("cash", DataType::Int64, false).with_metadata(metadata.clone()),
         );
+        metadata.insert("pg_type_modifier".to_string(), "-1".to_string());
         for (udaf, name) in [
             (&Max::new() as &dyn AggregateUDFImpl, "max"),
             (&Min::new() as &dyn AggregateUDFImpl, "min"),
@@ -1121,6 +1132,28 @@ mod tests {
         ] {
             let field = udaf.return_field(&[Arc::clone(&input)]).unwrap();
             assert_eq!(field.metadata(), &base);
+        }
+    }
+
+    #[test]
+    fn min_max_over_an_array_of_a_domain_return_an_array_of_the_domain() {
+        let mut array = HashMap::from([
+            ("pg_type".to_string(), "money".to_string()),
+            ("pg_array_dims".to_string(), "1".to_string()),
+            ("pg_domain_name".to_string(), "cash".to_string()),
+            ("pg_domain_type_oid".to_string(), "16384".to_string()),
+        ]);
+        let input: FieldRef = Arc::new(
+            Field::new("cash", DataType::new_list(DataType::Int64, true), true)
+                .with_metadata(array.clone()),
+        );
+        array.insert("pg_type_modifier".to_string(), "-1".to_string());
+        for udaf in [
+            &Max::new() as &dyn AggregateUDFImpl,
+            &Min::new() as &dyn AggregateUDFImpl,
+        ] {
+            let field = udaf.return_field(&[Arc::clone(&input)]).unwrap();
+            assert_eq!(field.metadata(), &array);
         }
     }
 

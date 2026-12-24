@@ -318,9 +318,9 @@ pub struct PlannerContext {
     /// The range variables an outer join can null-extend that a query reads
     /// as a whole row; each carries a hidden row-presence column.
     null_extended_whole_rows: HashSet<String>,
-    /// Original base sources for the range variables in this query scope.
-    /// None marks an explicitly anonymous source that shadows an outer name.
-    whole_row_sources: HashMap<TableReference, Option<TableReference>>,
+    /// What gives each range variable in this query scope its row type. None
+    /// marks an explicitly anonymous source that shadows an outer name.
+    whole_row_sources: HashMap<TableReference, Option<WholeRowSource>>,
     /// The range variables of base relations that their FROM item names by
     /// an alias, which hides the relation's own name.
     aliased_relations: HashSet<TableReference>,
@@ -382,8 +382,10 @@ pub struct PlannerContext {
     /// Whether the query about to be planned at this level resolves the
     /// untyped values of its select list, as PostgreSQL's
     /// `resolveTargetListUnknowns` does. Every query does except an input of
-    /// a set operation and the source of INSERT ... SELECT, whose untyped
-    /// values take the type their consumer gives them.
+    /// a set operation, the source of INSERT ... SELECT, and a list an engine
+    /// plans for a consumer of its own
+    /// ([`Self::leaving_unknowns_to_consumer`]), whose untyped values take
+    /// the type their consumer gives them.
     resolve_unknowns: bool,
     /// The columns the WHERE conjunct being planned marks with Oracle's
     /// outer-join operator `(+)`, in the order they are planned. `None`
@@ -636,7 +638,7 @@ impl PlannerContext {
     pub(super) fn set_whole_row_source(
         &mut self,
         relation: TableReference,
-        source: Option<TableReference>,
+        source: Option<WholeRowSource>,
     ) {
         self.whole_row_sources.insert(relation, source);
     }
@@ -707,7 +709,7 @@ impl PlannerContext {
     pub(super) fn whole_row_source(
         &self,
         relation: &TableReference,
-    ) -> Option<&TableReference> {
+    ) -> Option<&WholeRowSource> {
         self.whole_row_sources
             .get(relation)
             .and_then(Option::as_ref)
@@ -730,7 +732,10 @@ impl PlannerContext {
     /// context recorded nothing about is taken as a relation's name.
     pub(crate) fn names_relation_by_its_name(&self, relation: &TableReference) -> bool {
         !self.aliased_relations.contains(relation)
-            && !matches!(self.whole_row_sources.get(relation), Some(None))
+            && matches!(
+                self.whole_row_sources.get(relation),
+                None | Some(Some(WholeRowSource::Relation(_)))
+            )
     }
 
     /// Whether the FROM clause wrote `relation` as an alias of a base relation.
@@ -783,6 +788,14 @@ impl PlannerContext {
     pub fn with_fixed_parameter_list(mut self, parameters: Vec<FieldRef>) -> Self {
         self.prepare_param_data_types = parameters.into();
         self.parameter_list_fixed = true;
+        self
+    }
+
+    /// Leave the untyped values of the select list planned next as they are
+    /// written, for the consumer of its values to give them a type: a value
+    /// assigned to a column or a variable is read by that target's input.
+    pub fn leaving_unknowns_to_consumer(mut self) -> Self {
+        self.resolve_unknowns = false;
         self
     }
 

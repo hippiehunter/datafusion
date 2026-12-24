@@ -65,6 +65,7 @@ mod order_by;
 pub(crate) use order_by::PositionClause;
 mod sql_json;
 mod subquery;
+use subquery::row_constructor_elements;
 mod substring;
 mod unary_op;
 mod value;
@@ -99,6 +100,8 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         enum StackEntry<'a> {
             SQLExpr(&'a SQLExpr),
+            /// A condition that follows others of its chain, which `op` joins.
+            LaterCondition(&'a SQLExpr, BinaryOperator),
             /// The last planned operand is a group of conditions
             /// ([`is_condition_group`]).
             ConditionGroup,
@@ -153,10 +156,13 @@ impl SqlToRel<'_> {
                                 // Note the order that we push the entries to the stack
                                 // is important. We want to visit the left node first.
                                 stack.push(StackEntry::Operator(op.clone(), op_token.0));
-                                if is_condition_group(op, right) {
-                                    stack.push(StackEntry::ConditionGroup);
-                                }
-                                stack.push(StackEntry::SQLExpr(right.as_ref()));
+                                let joins_conditions =
+                                    matches!(op, BinaryOperator::And | BinaryOperator::Or);
+                                stack.push(if joins_conditions {
+                                    StackEntry::LaterCondition(right.as_ref(), op.clone())
+                                } else {
+                                    StackEntry::SQLExpr(right.as_ref())
+                                });
                                 stack.push(StackEntry::SQLExpr(left.as_ref()));
                             }
                         }
@@ -170,6 +176,27 @@ impl SqlToRel<'_> {
                         }
                     }
                 }
+                StackEntry::LaterCondition(condition, op) => match condition {
+                    // The parser joins the later conditions of a long chain
+                    // as a tree of their own.
+                    SQLExpr::BinaryOp {
+                        left,
+                        op: joining,
+                        right,
+                        op_token,
+                    } if *joining == op => {
+                        stack.push(StackEntry::Operator(op.clone(), op_token.0));
+                        stack
+                            .push(StackEntry::LaterCondition(right.as_ref(), op.clone()));
+                        stack.push(StackEntry::LaterCondition(left.as_ref(), op));
+                    }
+                    condition => {
+                        if is_condition_group(&op, condition) {
+                            stack.push(StackEntry::ConditionGroup);
+                        }
+                        stack.push(StackEntry::SQLExpr(condition));
+                    }
+                },
                 StackEntry::ConditionGroup => {
                     let group = eval_stack.pop().unwrap().into_expr();
                     let group = self.plan_condition_group(group)?;
@@ -492,6 +519,36 @@ impl SqlToRel<'_> {
             vector_distance,
             args,
         )))
+    }
+
+    /// `left op ANY (right)` or `left op ALL (right)`, `right` being a
+    /// subquery or an array.
+    fn sql_quantified_to_expr(
+        &self,
+        left: &SQLExpr,
+        compare_op: &BinaryOperator,
+        right: &SQLExpr,
+        quantifier: &QuantifiedPredicateKind,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let all = matches!(quantifier, QuantifiedPredicateKind::All);
+        if let SQLExpr::Subquery(subquery, _) = right {
+            return if all {
+                self.parse_all_subquery(left, compare_op, subquery, schema, planner_context)
+            } else {
+                self.parse_any_subquery(left, compare_op, subquery, schema, planner_context)
+            };
+        }
+        let left = self.sql_expr_to_logical_expr(left, schema, planner_context)?;
+        let array = self.sql_expr_to_logical_expr(right, schema, planner_context)?;
+        self.plan_scalar_quantified(
+            compare_op,
+            left,
+            QuantifiedSource::Array(Box::new(array)),
+            all,
+            schema,
+        )
     }
 
     /// Bind a scalar comparison over a subquery's rows or an array's elements.
@@ -1742,79 +1799,28 @@ impl SqlToRel<'_> {
                 left,
                 compare_op,
                 right,
-                // ANY/SOME are equivalent, this field specifies which the user
-                // specified but it doesn't affect the plan so ignore the field
-                is_some: _,
                 ..
-            } => {
-                // Check if right side is a subquery
-                match right.as_ref() {
-                    SQLExpr::Subquery(subquery, _) => self.parse_any_subquery(
-                        left.as_ref(),
-                        compare_op,
-                        subquery.as_ref(),
-                        schema,
-                        planner_context,
-                    ),
-                    right => {
-                        // Right side is an array expression
-                        let left_expr = self.sql_expr_to_logical_expr(
-                            left.as_ref(),
-                            schema,
-                            planner_context,
-                        )?;
-                        let right_expr = self.sql_expr_to_logical_expr(
-                            right,
-                            schema,
-                            planner_context,
-                        )?;
-                        self.plan_scalar_quantified(
-                            compare_op,
-                            left_expr,
-                            QuantifiedSource::Array(Box::new(right_expr)),
-                            false,
-                            schema,
-                        )
-                    }
-                }
-            }
+            } => self.sql_quantified_to_expr(
+                left.as_ref(),
+                compare_op,
+                right.as_ref(),
+                &QuantifiedPredicateKind::Any,
+                schema,
+                planner_context,
+            ),
             SQLExpr::AllOp {
                 left,
                 compare_op,
                 right,
                 ..
-            } => {
-                // Check if right side is a subquery
-                match right.as_ref() {
-                    SQLExpr::Subquery(subquery, _) => self.parse_all_subquery(
-                        left.as_ref(),
-                        compare_op,
-                        subquery.as_ref(),
-                        schema,
-                        planner_context,
-                    ),
-                    right => {
-                        // Right side is an array expression
-                        let left_expr = self.sql_expr_to_logical_expr(
-                            left.as_ref(),
-                            schema,
-                            planner_context,
-                        )?;
-                        let right_expr = self.sql_expr_to_logical_expr(
-                            right,
-                            schema,
-                            planner_context,
-                        )?;
-                        self.plan_scalar_quantified(
-                            compare_op,
-                            left_expr,
-                            QuantifiedSource::Array(Box::new(right_expr)),
-                            true,
-                            schema,
-                        )
-                    }
-                }
-            }
+            } => self.sql_quantified_to_expr(
+                left.as_ref(),
+                compare_op,
+                right.as_ref(),
+                &QuantifiedPredicateKind::All,
+                schema,
+                planner_context,
+            ),
             SQLExpr::QuantifiedList {
                 left,
                 compare_op,
@@ -2277,11 +2283,38 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         // The tested value is planned before the list, so an error in it is
         // reported first, as PostgreSQL's transformAExprIn reports it.
+        let rows = std::iter::once(expr)
+            .chain(list)
+            .all(|value| row_constructor_elements(value).is_some());
         let expr = self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
         let list_expr = list
             .iter()
             .map(|e| self.sql_expr_to_logical_expr(e, schema, planner_context))
             .collect::<Result<Vec<_>>>()?;
+
+        // Rows written in the list are compared with the tested row one by
+        // one, so the fields of each may have types of their own. As one
+        // array of records, which is how a list is printed, they could not.
+        if rows && self.context_provider.plans_definitions_as_written() {
+            let (op, joined) = if negated {
+                (BinaryOperator::NotEq, Operator::And)
+            } else {
+                (BinaryOperator::Eq, Operator::Or)
+            };
+            let compared = list_expr
+                .into_iter()
+                .map(|row| self.build_logical_expr(op.clone(), expr.clone(), row, schema))
+                .reduce(|before, next| {
+                    Ok(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(before?),
+                        joined,
+                        Box::new(next?),
+                    )))
+                });
+            return compared.unwrap_or_else(|| {
+                refusal_err!("42601", "an IN list has no element")
+            });
+        }
 
         Ok(Expr::InList(InList::new(
             Box::new(expr),
@@ -2303,32 +2336,25 @@ impl SqlToRel<'_> {
         quantifier: Option<&QuantifiedPredicateKind>,
     ) -> Result<Expr> {
         if let Some(quantifier) = quantifier {
-            // `x LIKE ANY (patterns)` is the pattern operator quantified over
-            // an array, exactly as `x = ANY (values)` is.
+            // `x LIKE ANY (patterns)` is `x ~~ ANY (patterns)`, over an array
+            // and over a subquery.
             if escape_char.is_some() {
                 return not_impl_err!("ESCAPE with a quantified LIKE pattern");
             }
             let op = match (negated, case_insensitive) {
-                (false, false) => Operator::LikeMatch,
-                (false, true) => Operator::ILikeMatch,
-                (true, false) => Operator::NotLikeMatch,
-                (true, true) => Operator::NotILikeMatch,
+                (false, false) => BinaryOperator::PGLikeMatch,
+                (false, true) => BinaryOperator::PGILikeMatch,
+                (true, false) => BinaryOperator::PGNotLikeMatch,
+                (true, true) => BinaryOperator::PGNotILikeMatch,
             };
-            let value = self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
-            let patterns =
-                self.sql_expr_to_logical_expr(pattern, schema, planner_context)?;
-            return Ok(match quantifier {
-                QuantifiedPredicateKind::Any => Expr::AnyExpr(AnyExpr::new(
-                    Box::new(value),
-                    op,
-                    QuantifiedSource::Array(Box::new(patterns)),
-                )),
-                QuantifiedPredicateKind::All => Expr::AllExpr(AllExpr::new(
-                    Box::new(value),
-                    op,
-                    QuantifiedSource::Array(Box::new(patterns)),
-                )),
-            });
+            return self.sql_quantified_to_expr(
+                expr,
+                &op,
+                pattern,
+                quantifier,
+                schema,
+                planner_context,
+            );
         }
         let pattern = self.sql_expr_to_logical_expr(pattern, schema, planner_context)?;
         // PostgreSQL's `x LIKE p ESCAPE e` is `x ~~ like_escape(p, e)`:
@@ -3184,17 +3210,14 @@ fn subscript_field_access(subscript: SubscriptStep) -> GetFieldAccess {
     }
 }
 
-/// Whether `right`, the right operand of `op`, is conditions in parentheses
-/// that `op` joins too: `b AND c` of `a AND (b AND c)`.
-fn is_condition_group(op: &BinaryOperator, right: &SQLExpr) -> bool {
-    if !matches!(op, BinaryOperator::And | BinaryOperator::Or) {
-        return false;
-    }
-    let mut written = right;
+/// Whether `condition`, which follows others of a chain of `op`, is conditions
+/// in parentheses that `op` joins too: `b AND c` of `a AND (b AND c)`.
+fn is_condition_group(op: &BinaryOperator, condition: &SQLExpr) -> bool {
+    let mut written = condition;
     while let SQLExpr::Nested(inner, _) = written {
         written = inner.as_ref();
     }
-    matches!(right, SQLExpr::Nested(..))
+    matches!(condition, SQLExpr::Nested(..))
         && matches!(written, SQLExpr::BinaryOp { op: inner, .. } if inner == op)
 }
 

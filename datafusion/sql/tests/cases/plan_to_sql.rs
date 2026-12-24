@@ -143,13 +143,13 @@ fn roundtrip_statement() -> Result<()> {
             "select id, sum(age), first_name from person group by first_name, id",
             "select id, count(*), first_name
             from person
-            where id!=3 and first_name=='test'
+            where id!=3 and first_name = 'test'
             group by first_name, id
             having count(*)>5 and count(*)<10
             order by count(*)",
             r#"select id, count("First Name") as count_first_name, "Last Name"
             from person_quoted_cols
-            where id!=3 and "First Name"=='test'
+            where id!=3 and "First Name"='test'
             group by "Last Name", id
             having count_first_name>5 and count_first_name<10
             order by count_first_name, "Last Name""#,
@@ -158,7 +158,7 @@ fn roundtrip_statement() -> Result<()> {
             from (select id, "First Name", "Last Name" from person_quoted_cols) qp
             inner join (select * from person) p
             on p.id = qp.id
-            where p.id!=3 and "First Name"=='test' and qp.id in
+            where p.id!=3 and "First Name"='test' and qp.id in
             (select id from (select id, count(*) from person group by id having count(*) > 0))
             group by "Last Name", p.id
             having count_first_name>5 and count_first_name<10

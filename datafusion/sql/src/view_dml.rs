@@ -37,7 +37,7 @@ use datafusion_common::Result;
 use datafusion_expr::{BoundSqlExpression, LogicalPlan};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
-    MergeInsertKind, ObjectName, ObjectNamePart, Query, SelectItem, SetExpr, TableAlias,
+    MergeInsertKind, ObjectName, ObjectNamePart, SelectItem, SetExpr, TableAlias,
     TableFactor, TableWithJoins, Visitor,
 };
 use std::ops::ControlFlow;
@@ -153,25 +153,19 @@ pub(crate) struct RewrittenInsert {
 }
 
 /// Retarget an INSERT's pieces onto the base relation. Without a column list
-/// the write covers the view's columns in order, as wide as the source is;
-/// naming them explicitly is what lets the base relation's own defaults fill
-/// the rest. Base column names are the catalog's resolved spellings, so the
+/// the write covers the view's columns in order, as many as `source_width`
+/// says the source has, or all of them without one; naming them explicitly is
+/// what lets the base relation's own defaults fill the rest. Base column names are the catalog's resolved spellings, so the
 /// rewritten list quotes them and identifier normalization leaves them as
 /// they are.
 pub(crate) fn rewrite_insert(
     target: &ViewDmlTarget,
     _written_table: &ObjectName,
     columns: &[Ident],
-    source: Option<&Query>,
+    source_width: Option<usize>,
     returning: Option<&[SelectItem]>,
-    pads_narrow_rows: bool,
 ) -> Result<RewrittenInsert, RewriteFailure> {
-    // A host whose INSERT targets every column writes every view column,
-    // and the width check refuses a narrower source.
-    let width = source
-        .and_then(insert_source_width)
-        .filter(|_| pads_narrow_rows)
-        .unwrap_or(target.columns.len());
+    let width = source_width.unwrap_or(target.columns.len());
     let rewritten_columns = base_insert_columns(target, columns, width, "insert into")?;
 
     let column_defaults = base_column_defaults(target, "insert into")?;
@@ -212,14 +206,25 @@ fn base_column_defaults(
         .collect()
 }
 
-/// How many columns an INSERT without a column list assigns. Only a `VALUES`
-/// source can be narrower than the relation; every other source is planned
-/// against the full column list.
-fn insert_source_width(source: &Query) -> Option<usize> {
-    let SetExpr::Values(values) = source.body.as_ref() else {
-        return None;
-    };
-    values.rows.first().map(Vec::len)
+/// How many columns the rows of `body` have, where its syntax tells: a
+/// wildcard and a `TABLE` have as many as what they read.
+pub(crate) fn written_width(body: &SetExpr) -> Option<usize> {
+    match body {
+        SetExpr::Values(values) => values.rows.first().map(Vec::len),
+        SetExpr::Select(select) => select
+            .projection
+            .iter()
+            .all(|item| {
+                matches!(
+                    item,
+                    SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                )
+            })
+            .then_some(select.projection.len()),
+        SetExpr::Query(query) => written_width(&query.body),
+        SetExpr::SetOperation { left, .. } => written_width(left),
+        _ => None,
+    }
 }
 
 /// The base columns an INSERT through the view writes, quoted so identifier

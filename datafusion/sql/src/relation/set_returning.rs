@@ -37,7 +37,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::definition_plan::{FunctionRelation, FunctionRelationCall};
-use crate::planner::{PlannerContext, SetReturningColumns, SqlToRel};
+use crate::planner::{
+    FUNCTION_ROW_TYPE_METADATA_KEY, PlannerContext, SetReturningColumns, SqlToRel,
+};
 
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::metadata::FieldMetadata;
@@ -46,7 +48,7 @@ use datafusion_common::{
     Column, DFSchema, DFSchemaRef, Result, Spans, TableReference, UnnestOptions,
     not_impl_err, plan_err, sqlstate_datafusion_err,
 };
-use datafusion_expr::expr::{Case, WindowFunction};
+use datafusion_expr::expr::{Alias, Case, WindowFunction};
 use datafusion_expr::logical_plan::xml_table::{
     XmlTable, XmlTableColumn, XmlTableColumnKind, XmlTableNamespace, XmlTablePassing,
     XmlTableRelation,
@@ -131,22 +133,24 @@ const ORDINALITY_COLUMN: &str = "ordinality";
 const TABLE_COLLECTION_RELATION: &str = "table";
 
 /// The lists a FROM item unnests side by side: each column's name and list
-/// expression, the declared-name mark of each, and the positions of the
-/// lists of records, which spread into one column per field.
+/// expression, the mark of each that states its declared name or, for a list
+/// of records, their type, and the positions of the lists of records, which
+/// spread into one column per field.
 struct UnnestedColumns {
     columns: Vec<(String, Expr)>,
     declared_names: Vec<Option<FieldMetadata>>,
     record_columns: Vec<usize>,
 }
 
-/// Split a provider's declared-name mark off the list expression it aliases.
-fn declared_result_name(list: Expr) -> (Expr, Option<FieldMetadata>) {
+/// Split a provider's mark, of a declared name or row type, off the list
+/// expression it aliases.
+fn declared_result(list: Expr) -> (Expr, Option<FieldMetadata>) {
     match list {
         Expr::Alias(alias)
             if alias.metadata.as_ref().is_some_and(|metadata| {
-                metadata
-                    .inner()
-                    .contains_key(FUNCTION_RESULT_NAME_METADATA_KEY)
+                let marks = metadata.inner();
+                marks.contains_key(FUNCTION_RESULT_NAME_METADATA_KEY)
+                    || marks.contains_key(FUNCTION_ROW_TYPE_METADATA_KEY)
             }) =>
         {
             (*alias.expr, alias.metadata)
@@ -256,7 +260,7 @@ impl SqlToRel<'_> {
             })
             .unwrap_or_default();
         let mut columns: Vec<(String, Expr)> = Vec::new();
-        // The declared-name mark of each list column, by position.
+        // The mark of each list column, by position.
         let mut declared_names: Vec<Option<FieldMetadata>> = Vec::new();
         let mut record_columns = Vec::new();
         let mut relation_name = None;
@@ -331,14 +335,15 @@ impl SqlToRel<'_> {
                 )? {
                     Some(SetReturningColumns::Lists(output)) => {
                         for (column, list) in output {
-                            let (list, declared) = declared_result_name(list);
+                            let (list, declared) = declared_result(list);
                             declared_names.push(declared);
                             columns.push((column, list));
                         }
                     }
                     Some(SetReturningColumns::Rows(rows)) => {
+                        let (rows, declared) = declared_result(rows);
                         record_columns.push(columns.len());
-                        declared_names.push(None);
+                        declared_names.push(declared);
                         columns.push((name.to_owned(), rows));
                     }
                     None if name == "unnest" => {
@@ -463,12 +468,18 @@ impl SqlToRel<'_> {
                 let DataType::Struct(fields) = field.data_type() else {
                     return plan_err!("{name} must return a list of records");
                 };
+                // The first field states the type of the records.
+                let mut row_type = declared;
                 for field in fields {
                     names.push(field.name().clone());
-                    name_marks.push(Some(FieldMetadata::from(BTreeMap::from([(
+                    let mut mark = BTreeMap::from([(
                         FUNCTION_RESULT_NAME_METADATA_KEY.to_string(),
                         FUNCTION_RESULT_FIELD.to_string(),
-                    )]))));
+                    )]);
+                    if let Some(row_type) = row_type.take() {
+                        mark.extend(row_type.inner().clone());
+                    }
+                    name_marks.push(Some(FieldMetadata::from(mark)));
                     output_columns
                         .push(Column::from_name(format!("{internal}.{}", field.name())));
                 }
@@ -520,7 +531,16 @@ impl SqlToRel<'_> {
             self.check_alias_column_count(table_alias, output.len())?;
             for (expr, column) in output.iter_mut().zip(table_alias.columns.drain(..)) {
                 let name = self.ident_normalizer.normalize(column.name);
-                *expr = expr.clone().unalias().alias(name);
+                // The marks of the column say what the function returns,
+                // which another name leaves as it is.
+                *expr = match expr.clone() {
+                    Expr::Alias(output) => Expr::Alias(Alias {
+                        relation: None,
+                        name,
+                        ..output
+                    }),
+                    other => other.alias(name),
+                };
             }
         }
         let mut plan = unnested.project(output)?.build()?;
@@ -561,7 +581,7 @@ impl SqlToRel<'_> {
                         let (columns, declared_names) = output
                             .into_iter()
                             .map(|(column, list)| {
-                                let (list, declared) = declared_result_name(list);
+                                let (list, declared) = declared_result(list);
                                 ((column, list), declared)
                             })
                             .unzip();
@@ -571,11 +591,14 @@ impl SqlToRel<'_> {
                             record_columns: Vec::new(),
                         }
                     }
-                    SetReturningColumns::Rows(rows) => UnnestedColumns {
-                        columns: vec![(TABLE_COLLECTION_RELATION.to_owned(), rows)],
-                        declared_names: vec![None],
-                        record_columns: vec![0],
-                    },
+                    SetReturningColumns::Rows(rows) => {
+                        let (rows, declared) = declared_result(rows);
+                        UnnestedColumns {
+                            columns: vec![(TABLE_COLLECTION_RELATION.to_owned(), rows)],
+                            declared_names: vec![declared],
+                            record_columns: vec![0],
+                        }
+                    }
                 };
                 self.unnest_function_columns(
                     unnested,

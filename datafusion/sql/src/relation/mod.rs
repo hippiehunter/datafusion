@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use crate::definition_plan::{AliasedRelation, SampledRelation};
 use crate::planner::{
-    ContextProvider, FUNCTION_SCALAR_COLUMN_METADATA_KEY, PlannedRelation, PlannerContext,
+    ContextProvider, FUNCTION_ROW_TYPE_METADATA_KEY, FUNCTION_SCALAR_COLUMN_METADATA_KEY,
+    PlannedRelation, PlannerContext, WholeRowSource,
     RelationPlannerContext,
     RelationPlanning, SqlToRel, TableSampleMethod as LogicalTableSampleMethod,
     columns_in_reach,
@@ -283,7 +284,7 @@ impl SqlToRel<'_> {
                 }
                 RelationPlanning::Original(original) => {
                     function_source =
-                        matches!(original.as_ref(), TableFactor::Table { args: Some(_), .. });
+                        Self::is_function_relation(&original, self.context_provider);
                     anonymous_source = !matches!(
                         original.as_ref(),
                         TableFactor::Table { args: None, .. }
@@ -350,7 +351,7 @@ impl SqlToRel<'_> {
             TableFactor::Table { args: None, .. }
                 | TableFactor::NestedJoin { alias: None, .. }
         );
-        let function_source = matches!(relation, TableFactor::Table { args: Some(_), .. });
+        let function_source = Self::is_function_relation(relation, self.context_provider);
         let planned_relation =
             self.create_default_relation_ref(relation, planner_context)?;
         let optimized_plan = planned_relation.plan;
@@ -454,7 +455,7 @@ impl SqlToRel<'_> {
                 planner_context.set_relation_alias(qualifier.clone(), alias.is_some());
                 planner_context.set_whole_row_source(
                     qualifier,
-                    (!is_cte).then(|| resolved_table_ref.clone()),
+                    (!is_cte).then(|| WholeRowSource::Relation(resolved_table_ref.clone())),
                 );
                 if let Some(sample) = sample {
                     plan = self.apply_table_sample(
@@ -852,7 +853,7 @@ impl SqlToRel<'_> {
                 planner_context.set_relation_alias(qualifier.clone(), alias.is_some());
                 planner_context.set_whole_row_source(
                     qualifier,
-                    (!is_cte).then(|| resolved_table_ref.clone()),
+                    (!is_cte).then(|| WholeRowSource::Relation(resolved_table_ref.clone())),
                 );
                 if let Some(sample) = sample.as_ref() {
                     plan = self.apply_table_sample(
@@ -1985,7 +1986,8 @@ fn register_ambiguous_columns(plan: &LogicalPlan, planner_context: &mut PlannerC
 
 /// Record the range variables of `plan`, a FROM item with no base relation
 /// behind it. A function whose result is one scalar value is also recorded
-/// as one, so its range variable read as a value is that column.
+/// as one, so its range variable read as a value is that column, and one that
+/// returns a declared composite type gives its range variable that type.
 fn register_anonymous_source(
     plan: &LogicalPlan,
     function_source: bool,
@@ -1998,9 +2000,15 @@ fn register_anonymous_source(
             .field(0)
             .metadata()
             .contains_key(FUNCTION_SCALAR_COLUMN_METADATA_KEY);
+    let row_type = schema
+        .fields()
+        .first()
+        .filter(|_| function_source)
+        .and_then(|field| field.metadata().get(FUNCTION_ROW_TYPE_METADATA_KEY))
+        .map(|identity| WholeRowSource::FunctionResult(identity.clone()));
     for (qualifier, field) in schema.iter() {
         if let Some(qualifier) = qualifier {
-            planner_context.set_whole_row_source(qualifier.clone(), None);
+            planner_context.set_whole_row_source(qualifier.clone(), row_type.clone());
             if scalar {
                 planner_context
                     .set_scalar_function_relation(qualifier.clone(), field.name().clone());

@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use crate::planner::{
     ContextProvider, PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult,
-    RawCaseExpr, SqlToRel,
+    RawCaseExpr, SqlToRel, WholeRowSource,
 };
 use crate::relation::model::column_not_allowed;
 use crate::row_presence::row_presence_field;
@@ -628,9 +628,10 @@ impl SqlToRel<'_> {
                 && planner_context
                     .whole_row_source(range_variable)
                     .is_some_and(|source| {
-                        source.schema().is_some()
-                            && source.resolved_eq(&resolved)
-                            && resolved.resolved_eq(source)
+                        matches!(source, WholeRowSource::Relation(source)
+                            if source.schema().is_some()
+                                && source.resolved_eq(&resolved)
+                                && resolved.resolved_eq(source))
                     })
         };
         let siblings = planner_context.outer_from_schema();

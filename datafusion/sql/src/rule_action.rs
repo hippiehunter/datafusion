@@ -44,7 +44,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dml_carry::{ReturningList, ReturningScope, ReturningStatement, returning_output};
-use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use crate::planner::{ContextProvider, PlannerContext, SqlToRel, WholeRowSource};
 
 use arrow::datatypes::{FieldRef, Schema};
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -101,7 +101,10 @@ impl RuleRows {
         };
         for (qualifier, _) in self.plan.schema().iter() {
             if let Some(qualifier) = qualifier {
-                planner_context.set_whole_row_source(qualifier.clone(), Some(relation.clone()));
+                planner_context.set_whole_row_source(
+                    qualifier.clone(),
+                    Some(WholeRowSource::Relation(relation.clone())),
+                );
             }
         }
     }
