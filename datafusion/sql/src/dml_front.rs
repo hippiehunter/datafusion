@@ -22,26 +22,17 @@
 //!
 //! [`ContextProvider`]: crate::planner::ContextProvider
 
-use crate::planner::{ContextProvider, DmlGeneratedColumns, IdentNormalizer};
+use crate::planner::{ContextProvider, DmlGeneratedColumns};
 use datafusion_common::Result;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_expr::{Expr, LogicalPlan, UniqueIndexArbiter};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
-    MergeInsertKind, ObjectName, OnConflict as SqlOnConflict, OverridingKind, Query,
-    SetExpr, Value,
+    Expr as SQLExpr, Ident, MergeAction, MergeClause, MergeInsertKind, ObjectName,
+    OnConflict as SqlOnConflict, OverridingKind, Query, SetExpr,
 };
 use sqlparser::optimizer_hints::{HintArgument, OptimizerHint, OptimizerHintDirective};
 
 use crate::values::is_default_identifier;
-
-/// `DEFAULT` or a bound placeholder in a value slot, the two spellings a
-/// generated column accepts.
-fn is_default_value(expr: &SQLExpr) -> bool {
-    matches!(expr, SQLExpr::Value(value) if matches!(value.value, Value::Placeholder(_)))
-        || matches!(expr, SQLExpr::Identifier(identifier)
-            if identifier.value.eq_ignore_ascii_case("default"))
-}
 
 /// Reject an INSERT that supplies a non-DEFAULT value for a generated column
 /// — the column's value is its generation expression's — or, without an
@@ -104,14 +95,12 @@ pub(crate) fn check_insert_rows(
         let written = match rows {
             Some(rows) => rows.iter().any(|row| {
                 row.get(position)
-                    .is_some_and(|value| !is_default_value(value))
+                    .is_some_and(|value| !is_default_identifier_expr(value))
             }),
             None => !columns.is_empty(),
         };
         if is_generated && (!columns.is_empty() || written) {
-            return Err(
-                provider.generated_column_write_error(&generated.table_name, column)
-            );
+            return Err(provider.generated_column_write_error(column, true));
         }
         if is_identity && written {
             return Err(provider.identity_column_write_error(
@@ -155,52 +144,27 @@ pub(crate) fn prepare_merge_insert_clauses(
     Ok(Some(generated))
 }
 
-/// Reject writes to generated columns in an UPDATE's assignment list. Default
-/// substitution happens after expression binding in the UPDATE projection,
-/// where the host's parser-free semantics can be used directly.
-pub(crate) fn validate_update_assignments(
+/// Refuse to have an update, that of an UPDATE, an `ON CONFLICT DO UPDATE` or a
+/// MERGE arm, assign `column` anything but DEFAULT (`is_default`) where the
+/// column is generated or an identity `GENERATED ALWAYS`.
+pub(crate) fn check_updated_column(
     provider: &dyn ContextProvider,
-    ident_normalizer: &IdentNormalizer,
     generated: Option<&DmlGeneratedColumns>,
-    assignments: &[Assignment],
+    column: &str,
+    is_default: bool,
 ) -> Result<()> {
-    let Some(generated) = generated else {
+    let Some(generated) = generated.filter(|_| !is_default) else {
         return Ok(());
     };
-    reject_generated_assignments(provider, ident_normalizer, generated, assignments)
-}
-
-fn reject_generated_assignments(
-    provider: &dyn ContextProvider,
-    ident_normalizer: &IdentNormalizer,
-    generated: &DmlGeneratedColumns,
-    assignments: &[Assignment],
-) -> Result<()> {
-    for assignment in assignments {
-        let AssignmentTarget::ColumnName(column) = &assignment.target else {
-            continue;
-        };
-        // The column's name, not its spelling: a quoted name is the same
-        // column as the unquoted one.
-        let Some(leaf) = column.0.last().and_then(|part| part.as_ident()) else {
-            continue;
-        };
-        let leaf = ident_normalizer.normalize(leaf.clone());
-        if is_default_value(&assignment.value) {
-            continue;
-        }
-        if generated.columns.contains(&leaf) {
-            return Err(
-                provider.generated_column_write_error(&generated.table_name, &leaf)
-            );
-        }
-        if generated.identity_always.contains(&leaf) {
-            return Err(provider.identity_column_write_error(
-                &generated.table_name,
-                &leaf,
-                false,
-            ));
-        }
+    if generated.columns.iter().any(|name| name == column) {
+        return Err(provider.generated_column_write_error(column, false));
+    }
+    if generated.identity_always.iter().any(|name| name == column) {
+        return Err(provider.identity_column_write_error(
+            &generated.table_name,
+            column,
+            false,
+        ));
     }
     Ok(())
 }
@@ -311,7 +275,8 @@ pub(crate) fn insert_written_columns(
     )
 }
 
-fn is_default_identifier_expr(expr: &SQLExpr) -> bool {
+/// Whether a value slot holds the keyword `DEFAULT`.
+pub(crate) fn is_default_identifier_expr(expr: &SQLExpr) -> bool {
     matches!(expr, SQLExpr::Identifier(ident) if is_default_identifier(ident))
 }
 

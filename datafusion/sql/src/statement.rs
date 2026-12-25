@@ -47,6 +47,7 @@ use crate::planner::{
 };
 use crate::rule_action::{DmlRuleMode, DmlRulePlanning, RuleRowValues, WriteUnderWith};
 use crate::utils::{convert_parser_span, normalize_ident};
+use crate::dml_front::{check_updated_column, is_default_identifier_expr};
 use crate::values::is_default_identifier;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
@@ -586,8 +587,7 @@ impl RowReads for ScannedRow<'_> {
 struct ViewRow<'a> {
     /// The name the statement reads the view's row under.
     qualifier: &'a str,
-    /// What each column of the view is over `base`, by its name in lower
-    /// case.
+    /// What each column of the view is over `base`, by its name.
     reads: HashMap<String, Expr>,
     /// The base relation's columns, as the statement scans them.
     base: DFSchema,
@@ -598,12 +598,12 @@ impl RowReads for ViewRow<'_> {
         column
             .relation
             .as_ref()
-            .is_none_or(|relation| relation.table().eq_ignore_ascii_case(self.qualifier))
-            && self.reads.contains_key(&column.name.to_ascii_lowercase())
+            .is_none_or(|relation| relation.table() == self.qualifier)
+            && self.reads.contains_key(&column.name)
     }
 
     fn read(&self, column: &Column) -> Result<Expr> {
-        Ok(match self.reads.get(&column.name.to_ascii_lowercase()) {
+        Ok(match self.reads.get(&column.name) {
             Some(read) if self.is_row(column) => read.clone(),
             _ => Expr::Column(column.clone()),
         })
@@ -650,7 +650,7 @@ fn substitute_bound_view_reads_under(
         .iter()
         .map(|(name, expression)| {
             normalize_bound_view_expression(expression.expression().clone(), &base)
-                .map(|expression| (name.to_ascii_lowercase(), expression))
+                .map(|expression| (name.clone(), expression))
         })
         .collect::<Result<HashMap<_, _>>>()?;
     rewrite_row_reads(
@@ -1025,7 +1025,7 @@ impl MergeInsertDefaults<'_> {
     fn column_default(&self, column: &str) -> Expr {
         self.view_defaults
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            .find(|(name, _)| name == column)
             .filter(|_| !self.discards_written_value(column))
             .map(|(_, expression)| expression.expression().clone())
             .or_else(|| self.table_source.get_column_default(column).cloned())
@@ -1052,13 +1052,7 @@ fn substitute_bound_row_columns(
             let Expr::Column(column) = &expression else {
                 return Ok(Transformed::no(expression));
             };
-            let replacement = values.get(&column.name).or_else(|| {
-                values
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
-                    .map(|(_, expression)| expression)
-            });
-            Ok(match replacement {
+            Ok(match values.get(&column.name) {
                 Some(replacement) => Transformed::yes(replacement.clone()),
                 None => Transformed::no(expression),
             })
@@ -3798,6 +3792,23 @@ impl SqlToRel<'_> {
         }
     }
 
+    /// The value `SET column = DEFAULT` assigns, bound: the default of the view
+    /// the statement writes through, else the one of a sequence-backed column,
+    /// else the column's own, or NULL when it has none.
+    fn updated_column_default(
+        &self,
+        column: &str,
+        view_default: Option<Expr>,
+        generated: Option<&DmlGeneratedColumns>,
+        table_source: &dyn TableSource,
+    ) -> Result<Expr> {
+        let default = view_default
+            .or_else(|| generated.and_then(|generated| generated.explicit_default(column)))
+            .or_else(|| table_source.get_column_default(column).cloned())
+            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
+        self.context_provider.bind_column_default(default)
+    }
+
     /// `assigned`, a value a write stores in `column` after its assignment,
     /// as the column stores it: in an Oracle `DEFAULT ON NULL` column
     /// declared for this write (an UPDATE's when `update`, else an
@@ -4488,7 +4499,37 @@ impl SqlToRel<'_> {
                         };
                         let target =
                             self.lower_merge_assignment_target(assignment.target)?;
-                        let mut value = normalize_expr(assignment.value)?;
+                        let is_default = is_default_identifier_expr(&assignment.value);
+                        if let Some(name) = target.column_name() {
+                            check_updated_column(
+                                self.context_provider,
+                                generated_columns.as_ref(),
+                                name,
+                                is_default,
+                            )?;
+                        }
+                        let mut value = match target.column_name() {
+                            Some(name) if is_default => {
+                                // DEFAULT on a generated column writes its
+                                // expression's value, which the write computes
+                                // when it assigns a column the expression
+                                // reads; otherwise the stored value stands.
+                                if generated_columns.as_ref().is_some_and(|generated| {
+                                    generated.columns.iter().any(|column| column == name)
+                                }) {
+                                    continue;
+                                }
+                                self.updated_column_default(
+                                    name,
+                                    view_target
+                                        .as_ref()
+                                        .and_then(|target| target.base_column_default(name)),
+                                    generated_columns.as_ref(),
+                                    table_source.as_ref(),
+                                )?
+                            }
+                            _ => normalize_expr(assignment.value)?,
+                        };
                         // A column's value reaches it by assignment, exactly
                         // as an UPDATE's does, and a target the relation has
                         // no column for is refused where it is written.
@@ -4868,8 +4909,8 @@ impl SqlToRel<'_> {
             let plan = crate::view_dml::stamp_check_options(plan, &view_target)?;
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
-        // Reject writes to generated columns and recompute the stored ones the
-        // statement's assignments reach as part of the statement, so the new
+        // The stored generated columns the statement's assignments reach are
+        // computed again as part of the statement, so the new
         // row the plan produces — `RETURNING new.*` included — already
         // carries their values.
         let generated_columns = if let TableFactor::Table { name, .. } = &table.relation {
@@ -4877,12 +4918,6 @@ impl SqlToRel<'_> {
         } else {
             None
         };
-        crate::dml_front::validate_update_assignments(
-            self.context_provider,
-            &self.ident_normalizer,
-            generated_columns.as_ref(),
-            assignments,
-        )?;
         let (table_name, table_alias) = match &table.relation {
             TableFactor::Table { name, alias, .. } => (name.clone(), alias.clone()),
             _ => refusal_err!("42601", "Cannot update non-table relation!")?,
@@ -5263,6 +5298,17 @@ impl SqlToRel<'_> {
             })
             .cloned()
             .collect::<Vec<_>>();
+        for column in &assigned_columns {
+            let is_default = assign_map
+                .get(column)
+                .is_some_and(|value| is_default_identifier_expr(value));
+            check_updated_column(
+                self.context_provider,
+                generated_columns.as_ref(),
+                column,
+                is_default,
+            )?;
+        }
 
         // Build updated values for each column, using the previous value if not modified
         let mut projected_exprs = table_schema
@@ -5335,27 +5381,16 @@ impl SqlToRel<'_> {
                     // the written view's before the base relation's, or NULL
                     // when it has none — the same resolution an omitted
                     // INSERT value takes.
-                    Some(new_value)
-                        if matches!(
-                            new_value.as_ref(),
-                            SQLExpr::Identifier(ident) if is_default_identifier(ident)
-                        ) =>
-                    {
-                        let default = view_target
-                            .and_then(|target| target.base_column_default(field.name()))
-                            .or_else(|| {
-                                generated_columns.as_ref().and_then(|generated| {
-                                    generated.explicit_default(field.name())
-                                })
-                            })
-                            .or_else(|| {
-                                table_source.get_column_default(field.name()).cloned()
-                            })
-                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
-                        self.context_provider
-                            .bind_column_default(default)?
-                            .cast_to(field.data_type(), &DFSchema::empty())?
-                    }
+                    Some(new_value) if is_default_identifier_expr(&new_value) => self
+                        .updated_column_default(
+                            field.name(),
+                            view_target.and_then(|target| {
+                                target.base_column_default(field.name())
+                            }),
+                            generated_columns.as_ref(),
+                            table_source.as_ref(),
+                        )?
+                        .cast_to(field.data_type(), &DFSchema::empty())?,
                     Some(new_value) => {
                         let mut expr = read_rule_rows(self.sql_to_expr_ref(
                             new_value.as_ref(),
@@ -5415,7 +5450,7 @@ impl SqlToRel<'_> {
                     .fields()
                     .iter()
                     .enumerate()
-                    .find(|(_, field)| field.name().eq_ignore_ascii_case(column))
+                    .find(|(_, field)| field.name() == column)
                 else {
                     return plan_err!(
                         "stored generated expression targets unknown column {column}"
@@ -6109,7 +6144,7 @@ impl SqlToRel<'_> {
         let view_default = |name: &str| {
             view_column_defaults
                 .iter()
-                .find(|(column, _)| column.eq_ignore_ascii_case(name))
+                .find(|(column, _)| column == name)
                 .map(|(_, expression)| expression.expression().clone())
         };
         let column_default = |name: &str| {
@@ -6165,7 +6200,7 @@ impl SqlToRel<'_> {
             for (column, _) in view_column_defaults {
                 if !names
                     .iter()
-                    .any(|written| written.eq_ignore_ascii_case(column))
+                    .any(|written| written == column)
                 {
                     names.push(column.clone());
                 }
@@ -7048,18 +7083,16 @@ impl SqlToRel<'_> {
                         generated
                             .columns
                             .iter()
-                            .any(|column| column.eq_ignore_ascii_case(&target))
+                            .any(|column| *column == target)
                     });
                     let field = table_schema.field_with_unqualified_name(&target)?;
                     if let Some(path_assignments) = path_assign_map.remove(&target) {
-                        if generated {
-                            return Err(self
-                                .context_provider
-                                .generated_column_write_error(
-                                    table_name.table(),
-                                    &target,
-                                ));
-                        }
+                        check_updated_column(
+                            self.context_provider,
+                            generated_columns,
+                            &target,
+                            false,
+                        )?;
                         // Each path assignment writes into the value the ones
                         // before it left, starting from the stored row's.
                         let mut value = Expr::Column(Column::new(
@@ -7105,36 +7138,31 @@ impl SqlToRel<'_> {
                             "ON CONFLICT assignment to {target} was not collected"
                         );
                     };
-                    let is_default = matches!(
-                        sql_value.as_ref(),
-                        SQLExpr::Identifier(identifier)
-                            if is_default_identifier(identifier)
-                    );
+                    let is_default = is_default_identifier_expr(&sql_value);
+                    check_updated_column(
+                        self.context_provider,
+                        generated_columns,
+                        &target,
+                        is_default,
+                    )?;
                     if generated {
-                        if is_default {
-                            // DEFAULT on a generated column writes its
-                            // expression's value: the assignment below
-                            // computes it when the action reaches it, and
-                            // otherwise the stored value stands.
-                            continue;
-                        }
-                        return Err(self
-                            .context_provider
-                            .generated_column_write_error(table_name.table(), &target));
+                        // DEFAULT on a generated column writes its
+                        // expression's value: the assignment below
+                        // computes it when the action reaches it, and
+                        // otherwise the stored value stands.
+                        continue;
                     }
                     let value = if is_default {
-                        let default = view_column_defaults
+                        let view_default = view_column_defaults
                             .iter()
-                            .find(|(column, _)| column.eq_ignore_ascii_case(&target))
-                            .map(|(_, expression)| expression.expression().clone())
-                            .or_else(|| {
-                                generated_columns.and_then(|generated| {
-                                    generated.explicit_default(&target)
-                                })
-                            })
-                            .or_else(|| table_source.get_column_default(&target).cloned())
-                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
-                        self.context_provider.bind_column_default(default)?
+                            .find(|(column, _)| *column == target)
+                            .map(|(_, expression)| expression.expression().clone());
+                        self.updated_column_default(
+                            &target,
+                            view_default,
+                            generated_columns,
+                            table_source.as_ref(),
+                        )?
                     } else {
                         self.sql_to_expr_ref(
                             sql_value.as_ref(),

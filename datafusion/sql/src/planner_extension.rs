@@ -1308,19 +1308,18 @@ pub trait ContextProvider {
         )
     }
 
-    /// Gantry: construct the host's error for a statement that supplies a
-    /// non-DEFAULT value for a generated column.
-    fn generated_column_write_error(
-        &self,
-        table_name: &str,
-        column: &str,
-    ) -> DataFusionError {
+    /// Gantry: construct the host's error for a statement that inserts a
+    /// non-DEFAULT value into a generated column (`insert`), or updates one to
+    /// anything but DEFAULT (`!insert`).
+    fn generated_column_write_error(&self, column: &str, insert: bool) -> DataFusionError {
         sqlstate_datafusion_err_with_detail(
             "428C9",
-            format!("cannot insert a non-DEFAULT value into column \"{column}\""),
-            format!(
-                "Column \"{column}\" of relation \"{table_name}\" is a generated column."
-            ),
+            if insert {
+                format!("cannot insert a non-DEFAULT value into column \"{column}\"")
+            } else {
+                format!("column \"{column}\" can only be updated to DEFAULT")
+            },
+            format!("Column \"{column}\" is a generated column."),
         )
     }
 
@@ -2681,7 +2680,7 @@ impl ViewDmlTarget {
     pub fn base_column(&self, view_column: &str) -> Option<Option<&str>> {
         self.columns
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(view_column))
+            .find(|(name, _)| name == view_column)
             .map(|(_, base)| base.as_deref())
     }
 
@@ -2692,7 +2691,7 @@ impl ViewDmlTarget {
             .find(|(view_column, _)| {
                 self.base_column(view_column)
                     .flatten()
-                    .is_some_and(|base| base.eq_ignore_ascii_case(base_column))
+                    .is_some_and(|base| base == base_column)
             })
             .map(|(_, default)| default.expression().clone())
     }
@@ -2761,12 +2760,12 @@ impl DmlGeneratedColumns {
     /// The default that replaces a NULL a write stores in `column`, if the
     /// column is declared `DEFAULT ON NULL` for that write: an INSERT's when
     /// `update` is false, an UPDATE's when the column replaces an UPDATE's
-    /// NULL too. The column name matches case-insensitively.
+    /// NULL too.
     pub fn on_null_default(&self, column: &str, update: bool) -> Option<Expr> {
         self.on_null_defaults
             .iter()
             .find(|default| {
-                default.column.eq_ignore_ascii_case(column)
+                default.column == column
                     && (!update || default.on_update)
             })
             .map(|default| default.default.expression().clone())
@@ -2777,7 +2776,7 @@ impl DmlGeneratedColumns {
     pub fn explicit_default(&self, column: &str) -> Option<Expr> {
         self.explicit_default_overrides
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            .find(|(name, _)| name == column)
             .map(|(_, expression)| expression.expression().clone())
     }
 
@@ -2794,7 +2793,7 @@ impl DmlGeneratedColumns {
     ) -> bool {
         self.virtual_columns
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(column))
+            .any(|name| name == column)
             || expression
                 .expression()
                 .column_refs()
@@ -2802,7 +2801,7 @@ impl DmlGeneratedColumns {
                 .any(|read| {
                     assigned
                         .iter()
-                        .any(|assigned| assigned.eq_ignore_ascii_case(&read.name))
+                        .any(|assigned| *assigned == read.name)
                 })
     }
 }
