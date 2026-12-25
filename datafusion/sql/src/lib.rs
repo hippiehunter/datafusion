@@ -63,6 +63,7 @@ mod row_presence;
 pub mod rule_action;
 mod select;
 mod set_expr;
+mod set_list;
 mod stack;
 mod statement;
 pub use expr::{missing_from_entry_refusal, scalar_subquery_ordering, sql_number_literal};

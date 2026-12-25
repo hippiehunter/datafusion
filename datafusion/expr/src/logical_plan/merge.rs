@@ -265,47 +265,8 @@ pub struct MergeUpdateExpr {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct MergeAssignment {
-    pub target: MergeAssignmentTarget,
+    /// The target relation's column.
+    pub column: String,
+    /// The whole value the arm stores in it.
     pub value: Expr,
-}
-
-/// Parser-free target of a MERGE UPDATE assignment.
-///
-/// Tuple and indirection forms are retained so downstream validation and
-/// persisted-plan compatibility remain explicit, but any expressions used to
-/// spell an indirection are reduced to a diagnostic string at SQL lowering.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum MergeAssignmentTarget {
-    ColumnName(Vec<String>),
-    Tuple(Vec<Vec<String>>),
-    Indirection(String),
-}
-
-impl MergeAssignmentTarget {
-    /// Return the final name component for a simple column target.
-    pub fn column_name(&self) -> Option<&str> {
-        match self {
-            Self::ColumnName(parts) => parts.last().map(String::as_str),
-            Self::Tuple(_) | Self::Indirection(_) => None,
-        }
-    }
-}
-
-impl Display for MergeAssignmentTarget {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ColumnName(parts) => f.write_str(&parts.join(".")),
-            Self::Tuple(columns) => {
-                f.write_str("(")?;
-                for (index, parts) in columns.iter().enumerate() {
-                    if index > 0 {
-                        f.write_str(", ")?;
-                    }
-                    f.write_str(&parts.join("."))?;
-                }
-                f.write_str(")")
-            }
-            Self::Indirection(target) => f.write_str(target),
-        }
-    }
 }

@@ -21,8 +21,8 @@
 //!
 //! The host resolves whether a DML target is an automatically updatable view
 //! through [`ContextProvider::resolve_dml_view_target`]; these helpers apply
-//! only the structural write retarget: relation names, INSERT column lists,
-//! and UPDATE assignment targets. Predicates, assignment values, and RETURNING
+//! only the structural write retarget: relation names and INSERT column
+//! lists. The targets of a `SET` list, predicates, assignment values, and RETURNING
 //! remain user syntax until the statement planner binds them against the
 //! view's semantic read scope and substitutes those bound expressions onto the
 //! base row. Column defaults and hidden row identity then resolve through the
@@ -31,7 +31,7 @@
 //! [`ContextProvider::resolve_dml_view_target`]: crate::planner::ContextProvider::resolve_dml_view_target
 
 use crate::ast_walk::Walk as AstWalk;
-use crate::planner::{ViewDmlError, ViewDmlTarget};
+use crate::planner::ViewDmlTarget;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::Result;
 use datafusion_expr::{BoundSqlExpression, LogicalPlan};
@@ -107,21 +107,13 @@ pub(crate) fn stamp_base_source(
     .map(|transformed| transformed.data)
 }
 
-/// A rewrite failure, mapped to the host's error through
-/// [`ViewDmlError`] by the caller.
-pub(crate) struct RewriteFailure {
-    pub verb: &'static str,
-    pub column: String,
-}
-
-impl RewriteFailure {
-    pub(crate) fn as_view_error<'a>(&'a self, view_name: &'a str) -> ViewDmlError<'a> {
-        ViewDmlError::ColumnNotUpdatable {
-            verb: self.verb,
-            view_name,
-            column: &self.column,
-        }
-    }
+/// Why the columns a statement writes of a view do not retarget.
+pub(crate) enum RewriteFailure {
+    /// No base column backs the column; the host words the refusal through
+    /// [`ViewDmlError`](crate::planner::ViewDmlError).
+    NotUpdatable { verb: &'static str, column: String },
+    /// The view has no column of this name.
+    UnknownColumn(Ident),
 }
 
 /// The relation spellings a qualified column reference in the statement may
@@ -196,7 +188,7 @@ fn base_column_defaults(
         .map(|(view_column, expression)| {
             let base_column =
                 target.base_column(view_column).flatten().ok_or_else(|| {
-                    RewriteFailure {
+                    RewriteFailure::NotUpdatable {
                         verb,
                         column: view_column.clone(),
                     }
@@ -241,7 +233,7 @@ fn base_insert_columns(
         let mut rewritten = Vec::with_capacity(width);
         for (view_column, base_column) in target.columns.iter().take(width) {
             let Some(base_column) = base_column else {
-                return Err(RewriteFailure {
+                return Err(RewriteFailure::NotUpdatable {
                     verb,
                     column: view_column.clone(),
                 });
@@ -252,13 +244,16 @@ fn base_insert_columns(
     }
     let mut rewritten = Vec::with_capacity(columns.len());
     for column in columns {
-        let base_column = target
-            .base_column(&column.value)
-            .flatten()
-            .ok_or_else(|| RewriteFailure {
-                verb,
-                column: column.value.clone(),
-            })?;
+        let base_column = match target.base_column(&column.value) {
+            Some(Some(base_column)) => base_column,
+            Some(None) => {
+                return Err(RewriteFailure::NotUpdatable {
+                    verb,
+                    column: column.value.clone(),
+                });
+            }
+            None => return Err(RewriteFailure::UnknownColumn(column.clone())),
+        };
         let mut renamed = column.clone();
         renamed.value = base_column.to_string();
         renamed.quote_style = Some('"');
@@ -267,9 +262,9 @@ fn base_insert_columns(
     Ok(rewritten)
 }
 
-/// Retarget a MERGE's arms onto the base relation: an UPDATE arm's `SET`
-/// targets and an INSERT arm's column list name base columns, and an INSERT
-/// arm without a column list names the view columns its row covers. Returns,
+/// Retarget a MERGE's INSERT arms onto the base relation: an arm's column
+/// list names base columns, and an arm without one names the view columns
+/// its row covers. An UPDATE arm keeps naming the view's columns. Returns,
 /// per arm, the view's own defaults for an INSERT arm, keyed by the base
 /// column; they take the place of the base relation's defaults. As in
 /// PostgreSQL, every failure names the verb `merge into`.
@@ -282,11 +277,6 @@ pub(crate) fn rewrite_merge_clauses(
     for clause in clauses {
         let mut arm_defaults = Vec::new();
         match &mut clause.action {
-            MergeAction::Update { assignments, .. } => {
-                for assignment in assignments {
-                    rewrite_assignment_target(assignment, target, VERB)?;
-                }
-            }
             MergeAction::Insert(insert) => {
                 let width = match &insert.kind {
                     MergeInsertKind::Values(values) => {
@@ -299,7 +289,7 @@ pub(crate) fn rewrite_merge_clauses(
                 insert.columns =
                     base_insert_columns(target, &insert.columns, width, VERB)?;
             }
-            MergeAction::Delete | MergeAction::DoNothing => {}
+            MergeAction::Update { .. } | MergeAction::Delete | MergeAction::DoNothing => {}
         }
         view_defaults.push(arm_defaults);
     }
@@ -308,7 +298,6 @@ pub(crate) fn rewrite_merge_clauses(
 
 pub(crate) struct RewrittenUpdate {
     pub table: TableWithJoins,
-    pub assignments: Vec<Assignment>,
     pub predicate: Option<SQLExpr>,
     pub returning: Option<Vec<SelectItem>>,
 }
@@ -319,23 +308,23 @@ pub(crate) fn rewrite_update(
     assignments: &[Assignment],
     predicate: Option<&SQLExpr>,
     returning: Option<&[SelectItem]>,
-) -> Result<RewrittenUpdate, RewriteFailure> {
+) -> RewrittenUpdate {
     let TableFactor::Table { name: written, .. } = &table.relation else {
-        return Ok(RewrittenUpdate {
+        return RewrittenUpdate {
             table: table.clone(),
-            assignments: assignments.to_vec(),
             predicate: predicate.cloned(),
             returning: returning.map(<[SelectItem]>::to_vec),
-        });
+        };
     };
     let qualifiers = view_reference_qualifiers(target, written);
     // Keep the view's name reachable as a qualifier, but only when the
     // statement actually uses it: `UPDATE v SET .. WHERE v.c = 1` stays valid
     // after the target becomes the base relation, while the far more common
     // unqualified statement keeps its unaliased shape.
-    let needs_alias = assignments
-        .iter()
-        .any(|assignment| references_qualifier(&assignment.value, &qualifiers))
+    let needs_alias = assignments.iter().any(|assignment| {
+        references_qualifier(&assignment.value, &qualifiers)
+            || target_names_qualifier(&assignment.target, &qualifiers)
+    })
         || predicate
             .is_some_and(|predicate| references_qualifier(predicate, &qualifiers))
         || returning
@@ -353,21 +342,13 @@ pub(crate) fn rewrite_update(
         }
     }
 
-    let mut rewritten_assignments = Vec::with_capacity(assignments.len());
-    for assignment in assignments {
-        let mut assignment = assignment.clone();
-        rewrite_assignment_target(&mut assignment, target, "update")?;
-        rewritten_assignments.push(assignment);
-    }
-
     let rewritten_predicate = predicate.cloned();
     let returning = returning.map(<[SelectItem]>::to_vec);
-    Ok(RewrittenUpdate {
+    RewrittenUpdate {
         table: rewritten_table,
-        assignments: rewritten_assignments,
         predicate: rewritten_predicate,
         returning,
-    })
+    }
 }
 
 pub(crate) struct RewrittenDelete {
@@ -414,43 +395,20 @@ pub(crate) fn rewrite_delete(
     }
 }
 
-/// Map a `SET` target from the view's column onto the base column backing it.
-/// A computed view column cannot be assigned; `verb` names the statement in
-/// that error.
-fn rewrite_assignment_target(
-    assignment: &mut Assignment,
-    target: &ViewDmlTarget,
-    verb: &'static str,
-) -> Result<(), RewriteFailure> {
-    let names: Vec<&mut ObjectName> = match &mut assignment.target {
-        AssignmentTarget::ColumnName(name) => vec![name],
-        AssignmentTarget::Tuple(names) => names.iter_mut().collect(),
-        // `SET ROW = record` names no column; UPDATE planning refuses it.
-        AssignmentTarget::Indirection(_) | AssignmentTarget::Row(_) => Vec::new(),
+/// Whether a name of the `SET` target begins with one of `qualifiers`.
+fn target_names_qualifier(target: &AssignmentTarget, qualifiers: &[String]) -> bool {
+    let names = match target {
+        AssignmentTarget::ColumnName(name) => std::slice::from_ref(name),
+        AssignmentTarget::Indirection(part) => std::slice::from_ref(&part.column),
+        AssignmentTarget::Tuple(names) => names.as_slice(),
+        AssignmentTarget::Row(_) => &[],
     };
-    for name in names {
-        let Some(written) = name.0.last().and_then(ObjectNamePart::as_ident).cloned()
-        else {
-            continue;
-        };
-        let base_column =
-            target
-                .base_column(&written.value)
-                .flatten()
-                .ok_or_else(|| RewriteFailure {
-                    verb,
-                    column: written.value.clone(),
-                })?;
-        // The base column name is the catalog's resolved spelling; quoting
-        // it keeps identifier normalization from changing it again.
-        let last = name.0.len().saturating_sub(1);
-        name.0[last] = ObjectNamePart::Identifier(Ident {
-            value: base_column.to_string(),
-            quote_style: Some('"'),
-            span: written.span,
-        });
-    }
-    Ok(())
+    names.iter().any(|name| match name.0.as_slice() {
+        [first, _, ..] => first.as_ident().is_some_and(|first| {
+            qualifiers.iter().any(|qualifier| *qualifier == first.value)
+        }),
+        _ => false,
+    })
 }
 
 fn returning_references_qualifier(items: &[SelectItem], qualifiers: &[String]) -> bool {

@@ -43,11 +43,12 @@ use crate::planner::{
     AssignmentStep, ContextProvider, CreateTableLikeOptions, DmlGeneratedColumns,
     DmlViewEvent, IdentNormalizer, MergeRowAction, MergeRowActions, PlannerContext,
     PlannerResult, RawAssignmentTarget, SqlToRel, ValuesAssembly, ValuesDefault,
-    ViewDmlTarget, object_name_to_qualifier,
+    ViewDmlError, ViewDmlTarget, object_name_to_qualifier,
 };
 use crate::rule_action::{DmlRuleMode, DmlRulePlanning, RuleRowValues, WriteUnderWith};
+use crate::set_list::{SetColumn, SetTarget, SetValue};
 use crate::utils::{convert_parser_span, normalize_ident};
-use crate::dml_front::{check_updated_column, is_default_identifier_expr};
+use crate::dml_front::check_updated_column;
 use crate::values::is_default_identifier;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
@@ -90,8 +91,7 @@ use datafusion_expr::{
     CreateTablePartitioning, CreateTablePartitioningStrategy, CreateView,
     CreateViewCheckOption, CreateViewSpec, DescribeTable, DmlStatement, EmptyRelation,
     Explain, ExplainFormat, Expr, ExprSchemable, Filter, JoinType, LogicalPlan,
-    LogicalPlanBuilder, Merge, MergeAction, MergeAssignment, MergeAssignmentTarget,
-    MergeClause, MergeClauseKind, MergeIdentityOverride, MergeInsertExpr,
+    LogicalPlanBuilder, Merge, MergeAction, MergeAssignment, MergeClause, MergeClauseKind, MergeIdentityOverride, MergeInsertExpr,
     MergeInsertKind, MergeUpdateExpr, PlanType, Projection, SortExpr, ToStringifiedPlan,
     WriteOp, cast, col,
 };
@@ -127,7 +127,7 @@ const MERGE_SEQUENCE_DRAW_PREFIX: &str = "__merge_sequence_draw_";
 /// The parser takes `SET ROW = record` only in an UPDATE a PL/SQL unit
 /// embeds, whose lowering plans it as one assignment per field of the
 /// record; reaching SQL planning means that lowering did not.
-fn set_row_outside_plsql<T>() -> Result<T> {
+pub(crate) fn set_row_outside_plsql<T>() -> Result<T> {
     plan_err!(
         "PL/SQL record DML outside a PL/SQL unit: UPDATE ... SET ROW = record reached SQL planning unlowered"
     )
@@ -510,6 +510,36 @@ fn view_expression_scope_under(
             .map(|(qualifier, field)| Expr::Column(Column::from((qualifier, field)))),
     );
     project(plan.clone(), expressions)
+}
+
+/// The columns the view `target` shows of a row of `base`, named under
+/// `qualifier`, for binding what a statement writes over that row.
+fn view_row_schema(
+    target: &ViewDmlTarget,
+    base: &DFSchema,
+    qualifier: &TableReference,
+) -> Result<DFSchemaRef> {
+    let row = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(base.clone()),
+    });
+    let shown =
+        view_expression_scope_under(&row, base.fields().len(), target, qualifier)?;
+    Ok(Arc::clone(shown.schema()))
+}
+
+/// The view `target` over a row an INSERT proposes, whose columns are
+/// `proposed`: without the columns that read a system column, which only a
+/// stored row has.
+fn view_of_proposed_row(target: &ViewDmlTarget, proposed: &DFSchema) -> ViewDmlTarget {
+    let mut target = target.clone();
+    target.read_expressions.retain(|(_, read)| {
+        read.expression()
+            .column_refs()
+            .into_iter()
+            .all(|column| proposed.has_column_with_unqualified_name(&column.name))
+    });
+    target
 }
 
 fn schema_prefix(schema: &DFSchema, width: usize) -> Result<DFSchema> {
@@ -989,7 +1019,7 @@ pub(crate) fn joined_relation_columns(
         .collect())
 }
 
-fn multiple_assignments_err<T>(column: &str) -> Result<T> {
+pub(crate) fn multiple_assignments_err<T>(column: &str) -> Result<T> {
     refusal_err!("42601", "multiple assignments to same column \"{column}\"")
 }
 
@@ -4004,7 +4034,7 @@ impl SqlToRel<'_> {
                     let mut assignments = Vec::with_capacity(update.assignments.len());
                     for assignment in update.assignments {
                         assignments.push(MergeAssignment {
-                            target: assignment.target,
+                            column: assignment.column,
                             value: read_draws(assignment.value)?,
                         });
                     }
@@ -4045,41 +4075,28 @@ impl SqlToRel<'_> {
         Ok((source, read_clauses))
     }
 
-    fn lower_merge_object_name(&self, name: ObjectName) -> Result<Vec<String>> {
-        name.0
-            .into_iter()
-            .map(|part| {
-                part.as_ident()
-                    .cloned()
-                    .map(|ident| self.ident_normalizer.normalize(ident))
-                    .ok_or_else(|| {
-                        refusal_datafusion_err!("42601",
-                            "MERGE assignment target contains a dynamic name part: {part}"
-                        )
-                    })
-            })
-            .collect()
-    }
-
-    fn lower_merge_assignment_target(
+    /// The refusal of a write of view columns that do not retarget.
+    fn view_write_refusal(
         &self,
-        target: AssignmentTarget,
-    ) -> Result<MergeAssignmentTarget> {
-        Ok(match target {
-            AssignmentTarget::ColumnName(name) => {
-                MergeAssignmentTarget::ColumnName(self.lower_merge_object_name(name)?)
+        failure: crate::view_dml::RewriteFailure,
+        target: &ViewDmlTarget,
+    ) -> DataFusionError {
+        match failure {
+            crate::view_dml::RewriteFailure::NotUpdatable { verb, column } => self
+                .context_provider
+                .dml_view_error(ViewDmlError::ColumnNotUpdatable {
+                    verb,
+                    view_name: &target.view_name,
+                    column: &column,
+                }),
+            crate::view_dml::RewriteFailure::UnknownColumn(column) => {
+                unknown_target_column(
+                    &column.value,
+                    &TableReference::bare(target.view_name.as_str()),
+                    convert_parser_span(column.span),
+                )
             }
-            AssignmentTarget::Tuple(names) => MergeAssignmentTarget::Tuple(
-                names
-                    .into_iter()
-                    .map(|name| self.lower_merge_object_name(name))
-                    .collect::<Result<Vec<_>>>()?,
-            ),
-            AssignmentTarget::Indirection(target) => {
-                MergeAssignmentTarget::Indirection(target.to_string())
-            }
-            AssignmentTarget::Row(_) => return set_row_outside_plsql(),
-        })
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -4144,10 +4161,7 @@ impl SqlToRel<'_> {
         if let Some(view_target) = &view_target {
             arm_view_defaults =
                 crate::view_dml::rewrite_merge_clauses(view_target, &mut clauses)
-                    .map_err(|failure| {
-                        self.context_provider
-                            .dml_view_error(failure.as_view_error(&view_target.view_name))
-                    })?;
+                    .map_err(|failure| self.view_write_refusal(failure, view_target))?;
             if let TableFactor::Table { name, alias, .. } = &mut table {
                 *name = view_target.base_relation.clone();
                 // Without an alias the statement names the target by the
@@ -4489,69 +4503,80 @@ impl SqlToRel<'_> {
                     where_clause,
                     delete_where,
                 } => {
-                    let mut assignments = Vec::with_capacity(update_assignments.len());
-                    for assignment in update_assignments {
-                        let reference_span = match &assignment.target {
-                            AssignmentTarget::ColumnName(name) => {
-                                Self::reference_start_span(name)
-                            }
-                            _ => None,
-                        };
-                        let target =
-                            self.lower_merge_assignment_target(assignment.target)?;
-                        let is_default = is_default_identifier_expr(&assignment.value);
-                        if let Some(name) = target.column_name() {
-                            check_updated_column(
-                                self.context_provider,
-                                generated_columns.as_ref(),
-                                name,
-                                is_default,
-                            )?;
+                    let set_columns = self.set_list_columns(
+                        &update_assignments,
+                        &SetTarget {
+                            relation: &target_relation,
+                            table: &table_ref,
+                            schema: target_plan.schema(),
+                            view: view_target.as_ref(),
+                            verb: "merge into",
+                        },
+                        clause_schema,
+                    )?;
+                    let mut assignments = Vec::with_capacity(set_columns.len());
+                    for SetColumn { field, value } in set_columns {
+                        let column = field.name().clone();
+                        let is_default = value.is_default();
+                        check_updated_column(
+                            self.context_provider,
+                            generated_columns.as_ref(),
+                            &column,
+                            is_default,
+                        )?;
+                        // DEFAULT on a generated column writes its
+                        // expression's value, which the write computes when it
+                        // assigns a column the expression reads; otherwise the
+                        // stored value stands.
+                        if is_default
+                            && generated_columns.as_ref().is_some_and(|generated| {
+                                generated.columns.contains(&column)
+                            })
+                        {
+                            continue;
                         }
-                        let mut value = match target.column_name() {
-                            Some(name) if is_default => {
-                                // DEFAULT on a generated column writes its
-                                // expression's value, which the write computes
-                                // when it assigns a column the expression
-                                // reads; otherwise the stored value stands.
-                                if generated_columns.as_ref().is_some_and(|generated| {
-                                    generated.columns.iter().any(|column| column == name)
-                                }) {
-                                    continue;
-                                }
-                                self.updated_column_default(
-                                    name,
-                                    view_target
-                                        .as_ref()
-                                        .and_then(|target| target.base_column_default(name)),
+                        let value = match value {
+                            SetValue::Whole(_) if is_default => self
+                                .updated_column_default(
+                                    &column,
+                                    view_target.as_ref().and_then(|target| {
+                                        target.base_column_default(&column)
+                                    }),
                                     generated_columns.as_ref(),
                                     table_source.as_ref(),
-                                )?
+                                )?,
+                            SetValue::Whole(value) => normalize_expr(value.into_owned())?,
+                            SetValue::Parts(parts) => {
+                                let mut stored = Expr::Column(Column::new(
+                                    Some(target_relation.clone()),
+                                    column.as_str(),
+                                ));
+                                for (path, value) in parts {
+                                    let value = normalize_expr(value.into_owned())?;
+                                    stored = self.plan_assigned_part(
+                                        stored,
+                                        Arc::clone(&field),
+                                        &path,
+                                        value,
+                                        value_schema,
+                                        &mut |step: &SQLExpr| {
+                                            normalize_expr(step.clone())
+                                        },
+                                    )?;
+                                }
+                                stored
                             }
-                            _ => normalize_expr(assignment.value)?,
                         };
                         // A column's value reaches it by assignment, exactly
-                        // as an UPDATE's does, and a target the relation has
-                        // no column for is refused where it is written.
-                        if let Some(name) = target.column_name() {
-                            let (_, field) =
-                                target_schema.fields().find(name).ok_or_else(|| {
-                                    unknown_target_column(
-                                        name,
-                                        &table_ref,
-                                        reference_span,
-                                    )
-                                })?;
-                            let assigned =
-                                self.assign_to_column(value, field, value_schema)?;
-                            value = self.with_on_null_default(
-                                assigned,
-                                field,
-                                generated_columns.as_ref(),
-                                true,
-                            )?;
-                        }
-                        assignments.push(MergeAssignment { target, value });
+                        // as an UPDATE's does.
+                        let value = self.assign_to_column(value, &field, value_schema)?;
+                        let value = self.with_on_null_default(
+                            value,
+                            &field,
+                            generated_columns.as_ref(),
+                            true,
+                        )?;
+                        assignments.push(MergeAssignment { column, value });
                     }
                     MergeAction::Update(MergeUpdateExpr {
                         assignments,
@@ -4718,7 +4743,7 @@ impl SqlToRel<'_> {
     /// whole value after it.
     /// The values of a `ROW(...)` on the right of a tuple assignment, a
     /// wildcard argument expanded to the columns of the relation it names.
-    fn row_constructor_values<'a>(
+    pub(crate) fn row_constructor_values<'a>(
         &self,
         function: &'a ast::Function,
         schema: &DFSchema,
@@ -4777,46 +4802,33 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        self.plan_assignment_target_with_reads(
+        self.plan_assigned_part(
             base,
             column,
             path,
             value,
             schema,
-            schema,
-            planner_context,
-            None,
+            &mut |step: &SQLExpr| self.sql_to_expr_ref(step, schema, planner_context),
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "assignment binding carries its original scope and target-read recorder"
-    )]
-    fn plan_assignment_target_with_reads(
+    /// `base`, a value of `column`, with `value` stored in the part of it that
+    /// `path` leads to. `bind` binds a subscript of the path, which reads the
+    /// row the statement writes, over `schema`.
+    fn plan_assigned_part(
         &self,
         base: Expr,
         column: FieldRef,
         path: &[AccessExpr],
         value: Expr,
         schema: &DFSchema,
-        binding_schema: &DFSchema,
-        planner_context: &mut PlannerContext,
-        mut record_read: Option<&mut dyn FnMut(Expr) -> Result<Expr>>,
+        bind: &mut dyn FnMut(&SQLExpr) -> Result<Expr>,
     ) -> Result<Expr> {
-        let mut bind_step = |expression: &SQLExpr| {
-            let expression =
-                self.sql_to_expr_ref(expression, binding_schema, planner_context)?;
-            match record_read.as_mut() {
-                Some(record_read) => record_read(expression),
-                None => Ok(expression),
-            }
-        };
         let mut steps = Vec::with_capacity(path.len());
         for access in path {
             steps.push(match access {
                 AccessExpr::Subscript(Subscript::Index { index, .. }) => {
-                    AssignmentStep::Index(bind_step(index)?)
+                    AssignmentStep::Index(bind(index)?)
                 }
                 AccessExpr::Subscript(Subscript::Slice {
                     lower_bound,
@@ -4825,11 +4837,11 @@ impl SqlToRel<'_> {
                 }) => AssignmentStep::Slice {
                     lower: lower_bound
                         .as_ref()
-                        .map(|bound| bind_step(bound))
+                        .map(|bound| bind(bound))
                         .transpose()?,
                     upper: upper_bound
                         .as_ref()
-                        .map(|bound| bind_step(bound))
+                        .map(|bound| bind(bound))
                         .transpose()?,
                 },
                 AccessExpr::Dot(SQLExpr::Identifier(ident)) => {
@@ -4891,14 +4903,10 @@ impl SqlToRel<'_> {
                 assignments,
                 predicate_expr,
                 returning.map(|returning| returning.items),
-            )
-            .map_err(|failure| {
-                self.context_provider
-                    .dml_view_error(failure.as_view_error(&view_target.view_name))
-            })?;
+            );
             let plan = self.update_to_plan_ref(
                 &rewritten.table,
-                &rewritten.assignments,
+                assignments,
                 from,
                 rewritten.predicate.as_ref(),
                 rewritten_returning(rewritten.returning.as_deref(), returning),
@@ -4943,75 +4951,8 @@ impl SqlToRel<'_> {
         let read_relation =
             view_row_relation(view_target, &target_relation, table_alias.as_ref());
 
-        // Overwrite with assignment expressions
         // Clone the outer planner context to inherit CTEs
         let mut planner_context = outer_planner_context.clone();
-        let mut assign_map: HashMap<String, Cow<'_, SQLExpr>> = HashMap::new();
-
-        // Helper function to extract column name from ObjectName
-        let extract_column_name = |obj_name: &ObjectName| -> Result<String> {
-            let ident = obj_name
-                .0
-                .iter()
-                .last()
-                .ok_or_else(|| plan_datafusion_err!("Empty column id"))?
-                .as_ident()
-                .unwrap();
-            Ok(self.ident_normalizer.normalize(ident.clone()))
-        };
-
-        // Assignments through a subscript or field path, per column in
-        // statement order. A column takes either one whole-value assignment
-        // or any number of path assignments, which apply in order.
-        let mut path_assign_map: HashMap<String, Vec<(Vec<AccessExpr>, &SQLExpr)>> =
-            HashMap::new();
-
-        // A dotted target names the column first: `SET fn.first = ..` writes
-        // field `first` of column `fn`, as PostgreSQL reads it. A leading
-        // name that is not a column (a table alias) is a qualifier instead.
-        let split_column_target =
-            |name: &ObjectName| -> Result<(String, Vec<AccessExpr>)> {
-                let idents = name
-                    .0
-                    .iter()
-                    .map(|part| {
-                        part.as_ident().cloned().ok_or_else(|| {
-                            refusal_datafusion_err!("42601",
-                                "Assignment target must be a column name"
-                            )
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let Some(first) = idents.first() else {
-                    return plan_err!("Empty column id");
-                };
-                let first_name = self.ident_normalizer.normalize(first.clone());
-                if idents.len() > 1
-                    && table_schema
-                        .field_with_unqualified_name(&first_name)
-                        .is_ok()
-                {
-                    let fields = idents[1..]
-                        .iter()
-                        .map(|ident| AccessExpr::Dot(SQLExpr::Identifier(ident.clone())))
-                        .collect();
-                    return Ok((first_name, fields));
-                }
-                Ok((extract_column_name(name)?, Vec::new()))
-            };
-
-        // A target the table has no column for is refused where the target
-        // is written (PostgreSQL's `transformUpdateTargetList`).
-        let check_target_column = |column: &str, written: &ObjectName| -> Result<()> {
-            if table_schema.index_of_column_by_name(None, column).is_none() {
-                return Err(unknown_target_column(
-                    column,
-                    &table_name,
-                    Self::reference_start_span(written),
-                ));
-            }
-            Ok(())
-        };
 
         // Build scan, join with from table if it exists. The rows a rule
         // reads are read, not updated.
@@ -5049,151 +4990,6 @@ impl SqlToRel<'_> {
             Some(rows) => rows.read_in_place(expr),
             None => Ok(expr),
         };
-
-        // Process each assignment
-        for assign in assignments {
-            match &assign.target {
-                AssignmentTarget::Row(_) => return set_row_outside_plsql(),
-                AssignmentTarget::Indirection(target) => {
-                    let (col_name, mut path) = split_column_target(&target.column)?;
-                    check_target_column(&col_name, &target.column)?;
-                    if assign_map.contains_key(&col_name) {
-                        return multiple_assignments_err(&col_name);
-                    }
-                    path.extend(target.indirection.iter().cloned());
-                    path_assign_map
-                        .entry(col_name)
-                        .or_default()
-                        .push((path, &assign.value));
-                }
-                AssignmentTarget::ColumnName(cols) => {
-                    let (col_name, path) = split_column_target(cols)?;
-                    check_target_column(&col_name, cols)?;
-                    if !path.is_empty() {
-                        if assign_map.contains_key(&col_name) {
-                            return multiple_assignments_err(&col_name);
-                        }
-                        path_assign_map
-                            .entry(col_name)
-                            .or_default()
-                            .push((path, &assign.value));
-                        continue;
-                    }
-                    if assign_map.contains_key(&col_name)
-                        || path_assign_map.contains_key(&col_name)
-                    {
-                        return multiple_assignments_err(&col_name);
-                    }
-                    assign_map.insert(col_name, Cow::Borrowed(&assign.value));
-                }
-                AssignmentTarget::Tuple(col_names) => {
-                    // Tuple assignment: (a, b) = (val1, val2)
-                    // Extract column names
-                    let columns: Vec<String> = col_names
-                        .iter()
-                        .map(&extract_column_name)
-                        .collect::<Result<Vec<_>>>()?;
-                    for (column, written) in columns.iter().zip(col_names) {
-                        check_target_column(column, written)?;
-                    }
-
-                    // Expand tuple value
-                    let values = match &assign.value {
-                        SQLExpr::Tuple(exprs, _) => {
-                            exprs.iter().map(Cow::Borrowed).collect()
-                        }
-                        SQLExpr::Nested(inner, _) => {
-                            // Handle ((a, b)) case
-                            if let SQLExpr::Tuple(exprs, _) = inner.as_ref() {
-                                exprs.iter().map(Cow::Borrowed).collect()
-                            } else {
-                                vec![Cow::Borrowed(inner.as_ref())]
-                            }
-                        }
-                        SQLExpr::Function(function)
-                            if function.name.to_string().eq_ignore_ascii_case("row") =>
-                        {
-                            self.row_constructor_values(function, scan.schema())?
-                        }
-                        SQLExpr::Subquery(query, _) => {
-                            // For subqueries, the subquery is expected to return exactly 1 row with N columns
-                            // matching the N target columns in the tuple assignment.
-                            // For (a, b) = (SELECT x, y FROM t), we transform it to:
-                            //   a = (SELECT x FROM (SELECT x, y FROM t))
-                            //   b = (SELECT y FROM (SELECT x, y FROM t))
-                            //
-                            // This creates N separate scalar subqueries, each selecting one column from the result.
-
-                            // Get the projection list from the query
-                            let projection = if let SetExpr::Select(select) =
-                                query.body.as_ref()
-                            {
-                                &select.projection
-                            } else {
-                                return refusal_err!(
-                                    "0A000",
-                                    "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
-                                );
-                            };
-
-                            // Validate that the subquery returns the expected number of columns
-                            if projection.len() != columns.len() {
-                                return refusal_err!(
-                                    "42601",
-                                    "number of columns does not match number of values"
-                                );
-                            }
-
-                            // For each target column, create a scalar subquery that selects just that column
-                            (0..columns.len())
-                                .map(|idx| {
-                                    // Build a new query that wraps the original and selects just column idx
-                                    // SELECT projection[idx] FROM (original_query) AS __tmp
-                                    let mut wrapper_query = (**query).clone();
-
-                                    // Modify the query to select only the idx-th column from the projection
-                                    if let SetExpr::Select(select) =
-                                        wrapper_query.body.as_mut()
-                                    {
-                                        // Replace the projection with just the idx-th item
-                                        select.projection = vec![projection[idx].clone()];
-                                    }
-
-                                    Cow::Owned(SQLExpr::Subquery(
-                                        SQLBox::new(wrapper_query),
-                                        ast::AttachedToken::empty(),
-                                    ))
-                                })
-                                .collect()
-                        }
-                        _ => {
-                            return refusal_err!(
-                                "0A000",
-                                "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
-                            );
-                        }
-                    };
-
-                    // Validate counts match
-                    if columns.len() != values.len() {
-                        return refusal_err!(
-                            "42601",
-                            "number of columns does not match number of values"
-                        );
-                    }
-
-                    // Add each column-value pair
-                    for (col, val) in columns.into_iter().zip(values) {
-                        if assign_map.contains_key(&col)
-                            || path_assign_map.contains_key(&col)
-                        {
-                            return multiple_assignments_err(&col);
-                        }
-                        assign_map.insert(col, val);
-                    }
-                }
-            }
-        }
 
         // Filter
         let predicate_expr =
@@ -5285,6 +5081,21 @@ impl SqlToRel<'_> {
             (None, None) => source.schema(),
         };
 
+        let mut set_values = self
+            .set_list_columns(
+                assignments,
+                &SetTarget {
+                    relation: &read_relation,
+                    table: &table_name,
+                    schema: &table_schema,
+                    view: view_target,
+                    verb: "update",
+                },
+                assignment_schema,
+            )?
+            .into_iter()
+            .map(|set| (set.field.name().clone(), set.value))
+            .collect::<HashMap<_, _>>();
         // The columns the SET list assigns, self-assignments and DEFAULT
         // included, in table order: PostgreSQL's updated columns, which
         // decide the stored generated columns the statement computes again
@@ -5293,22 +5104,42 @@ impl SqlToRel<'_> {
             .fields()
             .iter()
             .map(|field| field.name())
-            .filter(|name| {
-                assign_map.contains_key(*name) || path_assign_map.contains_key(*name)
-            })
+            .filter(|name| set_values.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
         for column in &assigned_columns {
-            let is_default = assign_map
-                .get(column)
-                .is_some_and(|value| is_default_identifier_expr(value));
             check_updated_column(
                 self.context_provider,
                 generated_columns.as_ref(),
                 column,
-                is_default,
+                set_values.get(column).is_some_and(SetValue::is_default),
             )?;
         }
+
+        // An expression of the SET list, over the rows the statement updates.
+        let mut bind_set_expression = |written: &SQLExpr| -> Result<Expr> {
+            let expr = read_rule_rows(self.sql_to_expr_ref(
+                written,
+                assignment_schema,
+                &mut planner_context,
+            )?)?;
+            target_select_rights =
+                target_select_rights.and(TargetSelectRights::reading_and_recording(
+                    &read_relation,
+                    [&expr],
+                    &mut target_read_columns,
+                )?);
+            match view_target {
+                Some(target) => substitute_bound_view_reads(
+                    expr,
+                    target,
+                    &read_relation,
+                    source.schema(),
+                    table_schema.fields().len(),
+                ),
+                None => Ok(expr),
+            }
+        };
 
         // Build updated values for each column, using the previous value if not modified
         let mut projected_exprs = table_schema
@@ -5319,69 +5150,27 @@ impl SqlToRel<'_> {
                 let stored_column = || {
                     Expr::Column(Column::new(Some(target_relation.clone()), field.name()))
                 };
-                if let Some(path_assignments) = path_assign_map.remove(field.name()) {
-                    let mut base = stored_column();
-                    for (path, value) in path_assignments {
-                        let mut value = read_rule_rows(self.sql_to_expr_ref(
-                            value,
-                            assignment_schema,
-                            &mut planner_context,
-                        )?)?;
-                        target_select_rights = target_select_rights.and(
-                            TargetSelectRights::reading_and_recording(
-                                &read_relation,
-                                [&value],
-                                &mut target_read_columns,
-                            )?,
-                        );
-                        if let Some(target) = view_target {
-                            value = substitute_bound_view_reads(
+                let expr = match set_values.remove(field.name()) {
+                    Some(SetValue::Parts(parts)) => {
+                        let mut stored = stored_column();
+                        for (path, value) in parts {
+                            let value = bind_set_expression(&value)?;
+                            stored = self.plan_assigned_part(
+                                stored,
+                                Arc::clone(field),
+                                &path,
                                 value,
-                                target,
-                                &read_relation,
                                 source.schema(),
-                                table_schema.fields().len(),
+                                &mut bind_set_expression,
                             )?;
                         }
-                        let mut record_selector = |expr: Expr| {
-                            target_select_rights = target_select_rights.and(
-                                TargetSelectRights::reading_and_recording(
-                                    &read_relation,
-                                    [&expr],
-                                    &mut target_read_columns,
-                                )?,
-                            );
-                            match view_target {
-                                Some(target) => substitute_bound_view_reads(
-                                    expr,
-                                    target,
-                                    &read_relation,
-                                    source.schema(),
-                                    table_schema.fields().len(),
-                                ),
-                                None => read_rule_rows(expr),
-                            }
-                        };
-                        base = self.plan_assignment_target_with_reads(
-                            base,
-                            Arc::clone(field),
-                            &path,
-                            value,
-                            source.schema(),
-                            assignment_schema,
-                            &mut planner_context,
-                            Some(&mut record_selector),
-                        )?;
+                        stored.cast_to(field.data_type(), source.schema())?
                     }
-                    let expr = base.cast_to(field.data_type(), source.schema())?;
-                    return Ok(expr.alias(field.name()));
-                }
-                let expr = match assign_map.remove(field.name()) {
                     // `SET col = DEFAULT` writes the column's declared default,
                     // the written view's before the base relation's, or NULL
                     // when it has none — the same resolution an omitted
                     // INSERT value takes.
-                    Some(new_value) if is_default_identifier_expr(&new_value) => self
+                    Some(value) if value.is_default() => self
                         .updated_column_default(
                             field.name(),
                             view_target.and_then(|target| {
@@ -5391,28 +5180,8 @@ impl SqlToRel<'_> {
                             table_source.as_ref(),
                         )?
                         .cast_to(field.data_type(), &DFSchema::empty())?,
-                    Some(new_value) => {
-                        let mut expr = read_rule_rows(self.sql_to_expr_ref(
-                            new_value.as_ref(),
-                            assignment_schema,
-                            &mut planner_context,
-                        )?)?;
-                        target_select_rights = target_select_rights.and(
-                            TargetSelectRights::reading_and_recording(
-                                &read_relation,
-                                [&expr],
-                                &mut target_read_columns,
-                            )?,
-                        );
-                        if let Some(target) = view_target {
-                            expr = substitute_bound_view_reads(
-                                expr,
-                                target,
-                                &read_relation,
-                                source.schema(),
-                                table_schema.fields().len(),
-                            )?;
-                        }
+                    Some(SetValue::Whole(value)) => {
+                        let mut expr = bind_set_expression(&value)?;
                         // Update placeholder's datatype to the type of the target column
                         if let Expr::Placeholder(placeholder) = &mut expr {
                             placeholder.field = placeholder
@@ -6002,10 +5771,7 @@ impl SqlToRel<'_> {
                 source_width,
                 returning.map(|returning| returning.items),
             )
-            .map_err(|failure| {
-                self.context_provider
-                    .dml_view_error(failure.as_view_error(&view_target.view_name))
-            })?;
+            .map_err(|failure| self.view_write_refusal(failure, &view_target))?;
             let plan = self.insert_to_plan_ref(
                 &rewritten.table,
                 &rewritten.columns,
@@ -6694,6 +6460,7 @@ impl SqlToRel<'_> {
                     &table_source,
                     &table_schema,
                     generated_columns.as_ref(),
+                    view_target,
                     view_column_defaults,
                     source,
                     outer_planner_context,
@@ -6867,8 +6634,10 @@ impl SqlToRel<'_> {
     /// the values that would have been inserted).
     /// Plan an `ON CONFLICT` clause against the INSERT `source`. A DO UPDATE
     /// sub-select is computed on the source, which comes back widened by one
-    /// column per sub-select. `view_column_defaults` are those of the view
-    /// the INSERT writes, keyed by base column.
+    /// column per sub-select. The clause of an INSERT through a view
+    /// (`view_target`) names the view's columns, in both rows it reads and in
+    /// the key it infers; `view_column_defaults` are the view's own defaults,
+    /// keyed by base column.
     #[expect(clippy::too_many_arguments)]
     fn plan_on_conflict(
         &self,
@@ -6878,12 +6647,23 @@ impl SqlToRel<'_> {
         table_source: &Arc<dyn TableSource>,
         table_schema: &DFSchema,
         generated_columns: Option<&DmlGeneratedColumns>,
+        view_target: Option<&ViewDmlTarget>,
         view_column_defaults: &[(String, BoundSqlExpression)],
         source: LogicalPlan,
         planner_context: &mut PlannerContext,
         target_read_columns: &mut Vec<String>,
     ) -> Result<(OnConflict, LogicalPlan)> {
         let mut source = source;
+        // The name the clause reads the target row under. `INSERT INTO t AS
+        // alias` renames the target for the whole statement, so
+        // `alias.column` resolves and `t.column` deliberately does not.
+        let table_ref = match (table_alias, view_target) {
+            (Some(alias), _) => {
+                TableReference::bare(self.ident_normalizer.normalize(alias.clone()))
+            }
+            (None, Some(target)) => TableReference::bare(target.view_name.as_str()),
+            (None, None) => TableReference::bare(table_name.table()),
+        };
         // Plan the action
         let action = match &conflict.action {
             SqlOnConflictAction::DoNothing => OnConflictAction::DoNothing,
@@ -6892,29 +6672,7 @@ impl SqlToRel<'_> {
                 // The EXCLUDED table has the same columns as the target table and represents
                 // the row that would have been inserted.
 
-                // Qualify the target row with the name the conflict clause
-                // sees it under. `INSERT INTO t AS alias` renames the target
-                // for the whole statement, so `alias.column` resolves and
-                // `t.column` deliberately does not.
-                let table_ref = match table_alias {
-                    Some(alias) => TableReference::bare(
-                        self.ident_normalizer.normalize(alias.clone()),
-                    ),
-                    None => TableReference::bare(table_name.table()),
-                };
-                let mut record_target_read = |expr: &Expr| -> Result<()> {
-                    TargetSelectRights::reading_columns_and_recording(
-                        [expr],
-                        |column| {
-                            column.relation.as_ref().is_none_or(|relation| {
-                                relation.resolved_eq(&table_ref)
-                                    || relation.table() == EXCLUDED
-                            })
-                        },
-                        target_read_columns,
-                    )?;
-                    Ok(())
-                };
+                let excluded_ref = TableReference::bare(EXCLUDED);
                 let qualified_table_schema = DFSchema::try_from_qualified_schema(
                     table_ref.clone(),
                     &table_schema.as_arrow().clone(),
@@ -6923,7 +6681,7 @@ impl SqlToRel<'_> {
                 // The proposed row is no stored row: it has no system
                 // columns.
                 let excluded_schema = DFSchema::try_from_qualified_schema(
-                    TableReference::bare(EXCLUDED),
+                    excluded_ref.clone(),
                     &Schema::new(
                         table_schema
                             .fields()
@@ -6938,252 +6696,130 @@ impl SqlToRel<'_> {
                 // target table columns + EXCLUDED columns
                 let combined_schema = qualified_table_schema.join(&excluded_schema)?;
 
-                // A dotted target names the column first, as in UPDATE:
-                // `SET c.f = ..` writes field `f` of column `c`. A leading
-                // name that is not a column is a qualifier instead.
-                let split_column_target =
-                    |name: &ObjectName| -> Result<(String, Vec<AccessExpr>)> {
-                        let idents = name
-                            .0
-                            .iter()
-                            .map(|part| {
-                                part.as_ident().cloned().ok_or_else(|| {
-                                    refusal_datafusion_err!("42601",
-                                        "ON CONFLICT assignment target is not a column: {name}"
-                                    )
-                                })
+                // Through a view, the clause is written over the view's row of
+                // each of the two rows.
+                let proposed_view = view_target
+                    .map(|target| view_of_proposed_row(target, &excluded_schema));
+                let view_schema = match (view_target, &proposed_view) {
+                    (Some(stored), Some(proposed)) => Some(
+                        view_row_schema(stored, &qualified_table_schema, &table_ref)?
+                            .join(&*view_row_schema(
+                                proposed,
+                                &excluded_schema,
+                                &excluded_ref,
+                            )?)?,
+                    ),
+                    _ => None,
+                };
+                let clause_schema = view_schema.as_ref().unwrap_or(&combined_schema);
+                let mut bind = |written: &SQLExpr| -> Result<Expr> {
+                    let expr =
+                        self.sql_to_expr_ref(written, clause_schema, planner_context)?;
+                    let mut using_columns = HashSet::new();
+                    expr_to_columns(&expr, &mut using_columns)?;
+                    let expr = normalize_col_with_schemas_and_ambiguity_check(
+                        expr,
+                        &[&[clause_schema]],
+                        &[using_columns.into()],
+                    )?;
+                    TargetSelectRights::reading_columns_and_recording(
+                        [&expr],
+                        |column| {
+                            column.relation.as_ref().is_none_or(|relation| {
+                                relation.resolved_eq(&table_ref)
+                                    || relation.table() == EXCLUDED
                             })
-                            .collect::<Result<Vec<_>>>()?;
-                        let (Some(first), Some(last)) = (idents.first(), idents.last())
-                        else {
-                            return plan_err!("Empty column id");
-                        };
-                        let first_name = self.ident_normalizer.normalize(first.clone());
-                        if idents.len() > 1
-                            && table_schema
-                                .field_with_unqualified_name(&first_name)
-                                .is_ok()
-                        {
-                            let fields = idents[1..]
-                                .iter()
-                                .map(|ident| {
-                                    AccessExpr::Dot(SQLExpr::Identifier(ident.clone()))
-                                })
-                                .collect();
-                            return Ok((first_name, fields));
-                        }
-                        Ok((self.ident_normalizer.normalize(last.clone()), Vec::new()))
+                        },
+                        target_read_columns,
+                    )?;
+                    let (Some(stored), Some(proposed)) = (view_target, &proposed_view)
+                    else {
+                        return Ok(expr);
                     };
+                    let expr = substitute_bound_view_reads(
+                        expr,
+                        stored,
+                        &table_ref,
+                        &qualified_table_schema,
+                        qualified_table_schema.fields().len(),
+                    )?;
+                    substitute_bound_view_reads(
+                        expr,
+                        proposed,
+                        &excluded_ref,
+                        &excluded_schema,
+                        excluded_schema.fields().len(),
+                    )
+                };
 
-                // A column takes either one whole-value assignment or any
-                // number of assignments through a field or subscript path,
-                // which apply in statement order.
-                let mut target_order: Vec<String> = Vec::new();
-                let mut assign_map: HashMap<String, Cow<'_, SQLExpr>> = HashMap::new();
-                let mut path_assign_map: HashMap<
-                    String,
-                    Vec<(Vec<AccessExpr>, Cow<'_, SQLExpr>)>,
-                > = HashMap::new();
-                for assignment in &do_update.assignments {
-                    let targets = match &assignment.target {
-                        AssignmentTarget::Row(_) => return set_row_outside_plsql(),
-                        AssignmentTarget::Indirection(target) => {
-                            let (column, mut path) = split_column_target(&target.column)?;
-                            path.extend(target.indirection.iter().cloned());
-                            vec![(
-                                &target.column,
-                                (column, path),
-                                Cow::Borrowed(&assignment.value),
-                            )]
-                        }
-                        AssignmentTarget::ColumnName(name) => {
-                            vec![(
-                                name,
-                                split_column_target(name)?,
-                                Cow::Borrowed(&assignment.value),
-                            )]
-                        }
-                        AssignmentTarget::Tuple(targets) => {
-                            let mut value = &assignment.value;
-                            while let SQLExpr::Nested(inner, _) = value {
-                                value = inner;
-                            }
-                            let values: Vec<Cow<'_, SQLExpr>> = match value {
-                                SQLExpr::Tuple(values, _) => {
-                                    values.iter().map(Cow::Borrowed).collect()
-                                }
-                                SQLExpr::Subquery(query, _) => {
-                                    tuple_subquery_column_values(query, targets.len())?
-                                }
-                                _ => {
-                                    return refusal_err!(
-                                        "0A000",
-                                        "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
-                                    );
-                                }
-                            };
-                            if targets.len() != values.len() {
-                                return refusal_err!(
-                                    "42601",
-                                    "number of columns does not match number of values"
-                                );
-                            }
-                            targets
-                                .iter()
-                                .zip(values)
-                                .map(|(target, value)| {
-                                    Ok((target, split_column_target(target)?, value))
-                                })
-                                .collect::<Result<Vec<_>>>()?
-                        }
-                    };
-                    for (written, (column, path), value) in targets {
-                        let field = table_schema.field_with_unqualified_name(&column).map_err(
-                            |_| {
-                                unknown_target_column(
-                                    &column,
-                                    table_name,
-                                    Self::reference_start_span(written),
-                                )
-                            },
-                        )?;
-                        if is_system_column(field) {
-                            return Err(sqlstate_datafusion_err(
-                                "0A000",
-                                format!("cannot assign to system column \"{column}\""),
-                            ));
-                        }
-                        if path.is_empty() {
-                            if assign_map.contains_key(&column)
-                                || path_assign_map.contains_key(&column)
-                            {
-                                return multiple_assignments_err(&column);
-                            }
-                            target_order.push(column.clone());
-                            assign_map.insert(column, value);
-                        } else {
-                            if assign_map.contains_key(&column) {
-                                return multiple_assignments_err(&column);
-                            }
-                            if !path_assign_map.contains_key(&column) {
-                                target_order.push(column.clone());
-                            }
-                            path_assign_map
-                                .entry(column)
-                                .or_default()
-                                .push((path, value));
-                        }
-                    }
-                }
-
-                // Plan the assignments
-                let mut assignments = Vec::with_capacity(target_order.len());
-                for target in target_order {
-                    let generated = generated_columns.is_some_and(|generated| {
-                        generated
-                            .columns
-                            .iter()
-                            .any(|column| *column == target)
-                    });
-                    let field = table_schema.field_with_unqualified_name(&target)?;
-                    if let Some(path_assignments) = path_assign_map.remove(&target) {
-                        check_updated_column(
-                            self.context_provider,
-                            generated_columns,
-                            &target,
-                            false,
-                        )?;
-                        // Each path assignment writes into the value the ones
-                        // before it left, starting from the stored row's.
-                        let mut value = Expr::Column(Column::new(
-                            Some(table_ref.clone()),
-                            target.clone(),
-                        ));
-                        for (path, sql_value) in path_assignments {
-                            let assigned = self.sql_to_expr_ref(
-                                sql_value.as_ref(),
-                                &combined_schema,
-                                planner_context,
-                            )?;
-                            record_target_read(&assigned)?;
-                            let mut record_selector = |expr: Expr| {
-                                record_target_read(&expr)?;
-                                Ok(expr)
-                            };
-                            value = self.plan_assignment_target_with_reads(
-                                value,
-                                Arc::clone(field),
-                                &path,
-                                assigned,
-                                &combined_schema,
-                                &combined_schema,
-                                planner_context,
-                                Some(&mut record_selector),
-                            )?;
-                        }
-                        let mut using_columns = HashSet::new();
-                        expr_to_columns(&value, &mut using_columns)?;
-                        let value = normalize_col_with_schemas_and_ambiguity_check(
-                            value,
-                            &[&[&combined_schema]],
-                            &[using_columns.into()],
-                        )?;
-                        let value =
-                            self.assign_to_column(value, field, &combined_schema)?;
-                        assignments.push(ConflictAssignment { target, value });
-                        continue;
-                    }
-                    let Some(sql_value) = assign_map.remove(&target) else {
-                        return internal_err!(
-                            "ON CONFLICT assignment to {target} was not collected"
-                        );
-                    };
-                    let is_default = is_default_identifier_expr(&sql_value);
+                let set_columns = self.set_list_columns(
+                    &do_update.assignments,
+                    &SetTarget {
+                        relation: &table_ref,
+                        table: table_name,
+                        schema: table_schema,
+                        view: view_target,
+                        verb: "insert into",
+                    },
+                    clause_schema,
+                )?;
+                let mut assignments = Vec::with_capacity(set_columns.len());
+                for SetColumn { field, value } in set_columns {
+                    let target = field.name().clone();
+                    let is_default = value.is_default();
                     check_updated_column(
                         self.context_provider,
                         generated_columns,
                         &target,
                         is_default,
                     )?;
-                    if generated {
-                        // DEFAULT on a generated column writes its
-                        // expression's value: the assignment below
-                        // computes it when the action reaches it, and
-                        // otherwise the stored value stands.
+                    // DEFAULT on a generated column writes its expression's
+                    // value: the assignment below computes it when the action
+                    // reaches it, and otherwise the stored value stands.
+                    if is_default
+                        && generated_columns
+                            .is_some_and(|generated| generated.columns.contains(&target))
+                    {
                         continue;
                     }
-                    let value = if is_default {
-                        let view_default = view_column_defaults
-                            .iter()
-                            .find(|(column, _)| *column == target)
-                            .map(|(_, expression)| expression.expression().clone());
-                        self.updated_column_default(
-                            &target,
-                            view_default,
-                            generated_columns,
-                            table_source.as_ref(),
-                        )?
-                    } else {
-                        self.sql_to_expr_ref(
-                            sql_value.as_ref(),
-                            &combined_schema,
-                            planner_context,
-                        )?
+                    let value = match value {
+                        SetValue::Whole(_) if is_default => {
+                            let view_default = view_column_defaults
+                                .iter()
+                                .find(|(column, _)| *column == target)
+                                .map(|(_, expression)| expression.expression().clone());
+                            self.updated_column_default(
+                                &target,
+                                view_default,
+                                generated_columns,
+                                table_source.as_ref(),
+                            )?
+                        }
+                        SetValue::Whole(value) => bind(&value)?,
+                        // Each part is stored in the value the ones before it
+                        // left, starting from the stored row's.
+                        SetValue::Parts(parts) => {
+                            let mut stored = Expr::Column(Column::new(
+                                Some(table_ref.clone()),
+                                target.as_str(),
+                            ));
+                            for (path, value) in parts {
+                                let value = bind(&value)?;
+                                stored = self.plan_assigned_part(
+                                    stored,
+                                    Arc::clone(&field),
+                                    &path,
+                                    value,
+                                    &combined_schema,
+                                    &mut bind,
+                                )?;
+                            }
+                            stored
+                        }
                     };
-                    // Normalize column references
-                    let mut using_columns = HashSet::new();
-                    expr_to_columns(&value, &mut using_columns)?;
-                    let value = normalize_col_with_schemas_and_ambiguity_check(
-                        value,
-                        &[&[&combined_schema]],
-                        &[using_columns.into()],
-                    )?;
-                    if !is_default {
-                        record_target_read(&value)?;
-                    }
                     // The value reaches the column by assignment, exactly as an
                     // UPDATE's does.
-                    let value = self.assign_to_column(value, field, &combined_schema)?;
+                    let value = self.assign_to_column(value, &field, &combined_schema)?;
                     assignments.push(ConflictAssignment { target, value });
                 }
 
@@ -7243,29 +6879,17 @@ impl SqlToRel<'_> {
                 }
 
                 // Plan the optional WHERE clause
-                let selection = if let Some(selection) = &do_update.selection {
-                    let expr = self.sql_to_expr_ref(
-                        selection,
+                let selection = match &do_update.selection {
+                    Some(selection) => Some(self.plan_condition_expr(
+                        bind(selection)?,
+                        "WHERE",
                         &combined_schema,
-                        planner_context,
-                    )?;
-                    let expr =
-                        self.plan_condition_expr(expr, "WHERE", &combined_schema)?;
-                    record_target_read(&expr)?;
-                    let mut using_columns = HashSet::new();
-                    expr_to_columns(&expr, &mut using_columns)?;
-                    Some(normalize_col_with_schemas_and_ambiguity_check(
-                        expr,
-                        &[&[&combined_schema]],
-                        &[using_columns.into()],
-                    )?)
-                } else {
-                    None
+                    )?),
+                    None => None,
                 };
 
                 // A sub-select is computed on the INSERT source and read back
                 // as a column of EXCLUDED.
-                let excluded_ref = TableReference::bare(EXCLUDED);
                 let mut hoisted = Vec::new();
                 let assignments = assignments
                     .into_iter()
@@ -7335,6 +6959,7 @@ impl SqlToRel<'_> {
                 idents.iter().cloned().map(SQLExpr::Identifier).collect(),
                 None,
                 table_source.as_ref(),
+                view_target.map(|target| (target, &table_ref)),
                 planner_context,
                 target_read_columns,
             )?),
@@ -7363,6 +6988,7 @@ impl SqlToRel<'_> {
                     .collect(),
                 inference.predicate.as_ref(),
                 table_source.as_ref(),
+                view_target.map(|target| (target, &table_ref)),
                 planner_context,
                 target_read_columns,
             )?),
@@ -7380,12 +7006,14 @@ impl SqlToRel<'_> {
     /// partial index matches only when the clause names its predicate. Both
     /// sides are compared by the provider's inference key, which is one for
     /// expressions that compute the same thing however each was written and
-    /// bound.
+    /// bound. Through a `view`, given with the name its row is read under, the
+    /// clause names the view's columns.
     fn infer_arbiters(
         &self,
         elements: Vec<SQLExpr>,
         predicate: Option<&SQLExpr>,
         table_source: &dyn TableSource,
+        view: Option<(&ViewDmlTarget, &TableReference)>,
         planner_context: &mut PlannerContext,
         target_read_columns: &mut Vec<String>,
     ) -> Result<ConflictTarget> {
@@ -7394,8 +7022,12 @@ impl SqlToRel<'_> {
             self.context_provider
                 .conflict_inference_key(expr, &schema)
         };
+        let view_schema = view
+            .map(|(target, qualifier)| view_row_schema(target, &schema, qualifier))
+            .transpose()?;
+        let clause_schema = view_schema.as_deref().unwrap_or(&schema);
         let mut written_key = |written: &SQLExpr| -> Result<String> {
-            let planned = self.sql_to_expr_ref(written, &schema, planner_context)?;
+            let planned = self.sql_to_expr_ref(written, clause_schema, planner_context)?;
             // The clause reads the columns it names.
             target_read_columns.extend(
                 planned
@@ -7403,6 +7035,16 @@ impl SqlToRel<'_> {
                     .into_iter()
                     .map(|column| column.name.clone()),
             );
+            let planned = match view {
+                Some((target, qualifier)) => substitute_bound_view_reads(
+                    planned,
+                    target,
+                    qualifier,
+                    &schema,
+                    schema.fields().len(),
+                )?,
+                None => planned,
+            };
             inference_key(&planned)
         };
         let elements = elements
@@ -7702,7 +7344,7 @@ ON p.function_name = r.routine_name
 /// `table` does not have (`checkInsertTargets`, `transformUpdateTargetList`),
 /// reported at `reference_span`, where the target is written; a system
 /// column is none an INSERT can name.
-fn unknown_target_column(
+pub(crate) fn unknown_target_column(
     column: &str,
     table: &TableReference,
     reference_span: Option<Span>,
@@ -7736,9 +7378,6 @@ fn check_insert_width(
     Err(provider.insert_width_error(source_width, target_width))
 }
 
-/// `(a, b) = (SELECT x, y ...)` assigns one scalar sub-select per target
-/// column: the `idx`-th value is the original query narrowed to its `idx`-th
-/// projection item, so `a = (SELECT x ...)` and `b = (SELECT y ...)`.
 /// A sub-select in a DO UPDATE assignment or WHERE is computed on the INSERT
 /// source, where it plans like any other sub-select: it becomes a column of
 /// the source row after the table's own, and the conflict clause reads it
@@ -7877,34 +7516,4 @@ fn subquery_refs_to_source(
         outer_ref_columns,
         spans: subquery.spans,
     })
-}
-
-fn tuple_subquery_column_values(
-    query: &Query,
-    column_count: usize,
-) -> Result<Vec<Cow<'static, SQLExpr>>> {
-    let SetExpr::Select(select) = query.body.as_ref() else {
-        return refusal_err!(
-            "0A000",
-            "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"
-        );
-    };
-    if select.projection.len() != column_count {
-        return refusal_err!(
-            "42601",
-            "number of columns does not match number of values"
-        );
-    }
-    Ok((0..column_count)
-        .map(|idx| {
-            let mut column_query = query.clone();
-            if let SetExpr::Select(column_select) = column_query.body.as_mut() {
-                column_select.projection = vec![select.projection[idx].clone()];
-            }
-            Cow::Owned(SQLExpr::Subquery(
-                SQLBox::new(column_query),
-                ast::AttachedToken::empty(),
-            ))
-        })
-        .collect())
 }

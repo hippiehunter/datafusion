@@ -48,7 +48,7 @@ use datafusion_expr::expr::OUTER_REFERENCE_COLUMN_PREFIX;
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{
     BinaryExpr, Distinct, Expr, JoinConstraint, JoinType, LogicalPlan,
-    LogicalPlanBuilder, Merge, MergeAction, MergeAssignmentTarget, MergeClauseKind,
+    LogicalPlanBuilder, Merge, MergeAction, MergeClauseKind,
     MergeIdentityOverride, MergeInsertKind, Operator, Projection, RecursiveQuery,
     SortExpr, TableScan, Unnest, UserDefinedLogicalNode, expr::Alias,
     logical_plan::DdlStatement,
@@ -1683,32 +1683,11 @@ impl Unparser<'_> {
                 MergeAction::Update(update) => {
                     let mut assignments = Vec::with_capacity(update.assignments.len());
                     for assignment in &update.assignments {
-                        let object_name = |parts: &[String]| {
-                            ast::ObjectName::from(
-                                parts
-                                    .iter()
-                                    .map(|part| Ident::new(part.clone()))
-                                    .collect::<Vec<_>>(),
-                            )
-                        };
-                        let target = match &assignment.target {
-                            MergeAssignmentTarget::ColumnName(parts) => {
-                                ast::AssignmentTarget::ColumnName(object_name(parts))
-                            }
-                            MergeAssignmentTarget::Tuple(columns) => {
-                                ast::AssignmentTarget::Tuple(
-                                    columns
-                                        .iter()
-                                        .map(|parts| object_name(parts))
-                                        .collect(),
-                                )
-                            }
-                            MergeAssignmentTarget::Indirection(target) => {
-                                return not_impl_err!(
-                                    "Cannot unparse lowered MERGE assignment indirection: {target}"
-                                );
-                            }
-                        };
+                        let target = ast::AssignmentTarget::ColumnName(
+                            ast::ObjectName::from(vec![Ident::new(
+                                assignment.column.clone(),
+                            )]),
+                        );
                         assignments.push(ast::Assignment {
                             target,
                             value: self.expr_to_sql(&assignment.value)?,

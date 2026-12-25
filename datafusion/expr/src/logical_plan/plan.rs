@@ -1469,7 +1469,7 @@ impl LogicalPlan {
                                     )
                                 })?;
                                 assignments.push(MergeAssignment {
-                                    target: assignment.target.clone(),
+                                    column: assignment.column.clone(),
                                     value,
                                 });
                             }
