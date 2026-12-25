@@ -241,7 +241,7 @@ impl ContextProvider for MockContextProvider {
         if table_name == Some("on_null_rows") {
             // `i` is `DEFAULT ON NULL 7`, which replaces an INSERT's NULL;
             // `u` is `DEFAULT ON NULL FOR INSERT AND UPDATE 8`, which replaces
-            // an UPDATE's too, named in another case than the table's.
+            // an UPDATE's too. `"U"` would be another column.
             let on_null = |column: &str, default: i32, on_update: bool| OnNullDefault {
                 column: column.to_string(),
                 default: BoundSqlExpression::new(Expr::Literal(
@@ -263,7 +263,11 @@ impl ContextProvider for MockContextProvider {
                 identity_always: Vec::new(),
                 identity: Vec::new(),
                 explicit_default_overrides: Vec::new(),
-                on_null_defaults: vec![on_null("i", 7, false), on_null("U", 8, true)],
+                on_null_defaults: vec![
+                    on_null("i", 7, false),
+                    on_null("U", 9, true),
+                    on_null("u", 8, true),
+                ],
             }));
         }
         if table_name == Some("identity_rows") {
