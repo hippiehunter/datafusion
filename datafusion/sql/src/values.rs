@@ -15,23 +15,51 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use crate::ast_walk::Walk;
 use crate::planner::{PlannerContext, SqlToRel, ValuesAssembly, ValuesDefault};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::refusal_err;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, Result, ScalarValue, UnnestOptions, not_impl_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, DataFusionSqlStateError, Result,
+    ScalarValue, SchemaError, UnnestOptions, not_impl_err, plan_err,
 };
 use datafusion_expr::{
     Cast, EmptyRelation, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
 };
 use sqlparser::ast::{
     Expr as SQLExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    Value, Values as SQLValues,
+    Query, Value, Values as SQLValues, Visitor,
 };
+
+/// Whether `error` refuses a name that no row source in scope answers to.
+fn is_unknown_name(error: &DataFusionError) -> bool {
+    match error.find_root() {
+        DataFusionError::SchemaError(error, _) => {
+            matches!(error.as_ref(), SchemaError::FieldNotFound { .. })
+        }
+        DataFusionError::External(error) => error
+            .downcast_ref::<DataFusionSqlStateError>()
+            .is_some_and(|error| error.missing_from_entry.is_some()),
+        _ => false,
+    }
+}
+
+/// Whether a query stands in `value`, whose names are that query's own.
+fn holds_query(value: &SQLExpr) -> bool {
+    struct Queries;
+    impl Visitor for Queries {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+    value.walk(&mut Queries).is_break()
+}
 
 /// One row of a values list: the relation it is evaluated over when a slot
 /// holds a set-returning call, and the expression for each output column.
@@ -68,6 +96,7 @@ impl SqlToRel<'_> {
         // and one holding a sub-select is computed rather than constant: such
         // rows are planned as relations of their own and unioned.
         let mut relational = false;
+        let is_one_inserted_row = values.rows.len() == 1 && target_schema.is_some();
         let mut rows = Vec::with_capacity(values.rows.len());
         for row in &values.rows {
             let srf = self.values_row_set_returning_call(row, planner_context)?;
@@ -116,14 +145,23 @@ impl SqlToRel<'_> {
                     });
                     continue;
                 }
-                let planned = self.plan_without_calls_over_rows(
-                    "VALUES",
-                    &row_schema,
-                    planner_context,
-                    |planner_context| {
-                        self.sql_to_expr_ref(value, &row_schema, planner_context)
-                    },
-                )?;
+                let planned = self
+                    .plan_without_calls_over_rows(
+                        "VALUES",
+                        &row_schema,
+                        planner_context,
+                        |planner_context| {
+                            self.sql_to_expr_ref(value, &row_schema, planner_context)
+                        },
+                    )
+                    .map_err(|error| {
+                        let names_nothing =
+                            is_one_inserted_row && is_unknown_name(&error) && !holds_query(value);
+                        names_nothing
+                            .then(|| self.context_provider.inserted_name_refusal())
+                            .flatten()
+                            .unwrap_or(error)
+                    })?;
                 exprs.push(written_type_kept(value, planned));
             }
             let exprs = match &assembly {
@@ -139,7 +177,7 @@ impl SqlToRel<'_> {
             // an outer reference — takes a value per outer row rather than
             // one for the statement.
             let computed = exprs.iter().try_fold(false, |found, expr| {
-                Ok::<bool, datafusion_common::DataFusionError>(
+                Ok::<bool, DataFusionError>(
                     found
                         || expr.exists(|node| {
                             Ok(node.subquery().is_some()
@@ -152,22 +190,6 @@ impl SqlToRel<'_> {
                 input: srf.map(|(_, scan)| scan),
                 exprs,
             });
-        }
-
-        // No row source answers to a column name in an INSERT's one row: every
-        // value of such a name fails to build.
-        if values.rows.len() == 1 && target_schema.is_some() {
-            for expr in rows
-                .iter()
-                .filter(|row| row.input.is_none())
-                .flat_map(|row| &row.exprs)
-            {
-                if expr.exists(|node| Ok(matches!(node, Expr::Column(_))))?
-                    && let Some(refusal) = self.context_provider.inserted_name_refusal()
-                {
-                    return Err(refusal);
-                }
-            }
         }
 
         let schema = target_schema.unwrap_or_else(|| Arc::clone(&empty_schema));
