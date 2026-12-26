@@ -457,6 +457,15 @@ fn expose_scalar_subquery_ordering(
     }
 }
 
+/// The rows of a function planned as a table source, as one list expression.
+pub(crate) struct GatheredRows {
+    pub(crate) rows: Expr,
+    /// Whether each element is a record of the source's columns.
+    pub(crate) of_records: bool,
+    /// The identity of the composite type the function returns.
+    pub(crate) row_type: Option<String>,
+}
+
 impl SqlToRel<'_> {
     /// Catalog keys contain identifier values, not their SQL quoting syntax.
     /// Apply the same configured folding to every component of a qualified name.
@@ -2485,6 +2494,59 @@ impl SqlToRel<'_> {
         self.record_of_columns(name, unnested)
     }
 
+    /// The rows of `plan`, a function the provider plans as a table source,
+    /// gathered into one array: of the values of its one column, or of records
+    /// where it has several or returns a composite type.
+    pub(crate) fn gathered_rows(
+        &self,
+        name: &str,
+        plan: LogicalPlan,
+    ) -> Result<GatheredRows> {
+        let outer_ref_columns = plan.all_out_ref_exprs();
+        let row_type = plan
+            .schema()
+            .fields()
+            .first()
+            .and_then(|field| field.metadata().get(FUNCTION_ROW_TYPE_METADATA_KEY))
+            .cloned();
+        let mut columns: Vec<(String, Expr)> = plan
+            .schema()
+            .columns()
+            .into_iter()
+            .map(|column| (column.name.clone(), Expr::Column(column)))
+            .collect();
+        let of_records = columns.len() != 1 || row_type.is_some();
+        let element = if of_records {
+            self.record_of_columns(name, columns)?
+        } else {
+            columns.swap_remove(0).1
+        };
+        let Some(array_agg) = self.context_provider.get_aggregate_meta("array_agg")
+        else {
+            return plan_err!("the rows of {name} need the array_agg aggregate");
+        };
+        let gathered = Expr::AggregateFunction(expr::AggregateFunction::new_udf(
+            array_agg,
+            vec![element],
+            false,
+            None,
+            vec![],
+            None,
+        ));
+        let rows = LogicalPlanBuilder::from(plan)
+            .aggregate(Vec::<Expr>::new(), vec![gathered])?
+            .build()?;
+        Ok(GatheredRows {
+            rows: Expr::ScalarSubquery(Subquery {
+                subquery: Arc::new(rows),
+                outer_ref_columns,
+                spans: Spans::new(),
+            }),
+            of_records,
+            row_type,
+        })
+    }
+
     /// A set-returning function the provider plans as a table source, in
     /// expression position: its rows gathered into one array per evaluation
     /// and unnested back, so it multiplies the row the way a list expansion
@@ -2532,46 +2594,7 @@ impl SqlToRel<'_> {
             Some(plan) => plan.into_owned(),
             None => LogicalPlanBuilder::scan(name, source, None)?.build()?,
         };
-        let outer_ref_columns = plan.all_out_ref_exprs();
-        let row_type = plan
-            .schema()
-            .fields()
-            .first()
-            .and_then(|field| field.metadata().get(FUNCTION_ROW_TYPE_METADATA_KEY))
-            .cloned();
-        let mut columns: Vec<(String, Expr)> = plan
-            .schema()
-            .columns()
-            .into_iter()
-            .map(|column| (column.name.clone(), Expr::Column(column)))
-            .collect();
-        let element = if columns.len() == 1 && row_type.is_none() {
-            columns.swap_remove(0).1
-        } else {
-            self.record_of_columns(name, columns)?
-        };
-        let Some(array_agg) = self.context_provider.get_aggregate_meta("array_agg")
-        else {
-            return plan_err!(
-                "{name} in expression position needs the array_agg aggregate"
-            );
-        };
-        let gathered = Expr::AggregateFunction(expr::AggregateFunction::new_udf(
-            array_agg,
-            vec![element],
-            false,
-            None,
-            vec![],
-            None,
-        ));
-        let rows = LogicalPlanBuilder::from(plan)
-            .aggregate(Vec::<Expr>::new(), vec![gathered])?
-            .build()?;
-        let rows = Expr::ScalarSubquery(Subquery {
-            subquery: Arc::new(rows),
-            outer_ref_columns,
-            spans: Spans::new(),
-        });
+        let GatheredRows { rows, row_type, .. } = self.gathered_rows(name, plan)?;
         let row = Expr::Unnest(Unnest::new(over_calls(rows, calls)));
         match row_type {
             Some(identity) => self.context_provider.plan_whole_row_reference(

@@ -30,9 +30,11 @@
 //! as `Project → Unnest → Project`. The functions of one `ROWS FROM` share
 //! that `Unnest`, which walks their lists in lockstep and pads the ones that
 //! end early with NULL. A function with no list expansion is a table source
-//! the provider plans itself. A multi-argument `unnest` is the `ROWS FROM` of
-//! one `unnest` per argument.
+//! the provider plans itself; beside other functions its rows are gathered
+//! into a list ([`SqlToRel::gathered_rows`]). A multi-argument `unnest` is the
+//! `ROWS FROM` of one `unnest` per argument.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -384,9 +386,42 @@ impl SqlToRel<'_> {
                         );
                     }
                     None => {
-                        return not_impl_err!(
-                            "ROWS FROM over {name}, which does not expand as lists"
-                        );
+                        let source = self
+                            .context_provider
+                            .get_table_function_source_with_columns(
+                                &name_parts,
+                                args,
+                                variadic,
+                                argument_schema,
+                                &column_definitions,
+                                definition.as_mut(),
+                            )?;
+                        let plan =
+                            Self::table_source_plan(source, name, &column_definitions)?;
+                        let field = plan.schema().field(0);
+                        let column = field.name().clone();
+                        let declared = field
+                            .metadata()
+                            .get(FUNCTION_RESULT_NAME_METADATA_KEY)
+                            .map(|kind| {
+                                (FUNCTION_RESULT_NAME_METADATA_KEY.to_string(), kind.clone())
+                            });
+                        let gathered = self.gathered_rows(name, plan)?;
+                        let marks: BTreeMap<_, _> = if gathered.of_records {
+                            record_columns.push(columns.len());
+                            gathered
+                                .row_type
+                                .map(|identity| {
+                                    (FUNCTION_ROW_TYPE_METADATA_KEY.to_string(), identity)
+                                })
+                                .into_iter()
+                                .collect()
+                        } else {
+                            declared.into_iter().collect()
+                        };
+                        declared_names
+                            .push((!marks.is_empty()).then(|| FieldMetadata::from(marks)));
+                        columns.push((column, gathered.rows));
                     }
                 }
             }
@@ -613,6 +648,27 @@ impl SqlToRel<'_> {
         Ok((correlated_with_siblings(plan, siblings.as_deref()), alias))
     }
 
+    /// The rows of a function the provider plans as a table source, named and
+    /// typed by the call's column definition list where it has one.
+    fn table_source_plan(
+        provider: Arc<dyn datafusion_expr::TableSource>,
+        name: &str,
+        column_definitions: &[FieldRef],
+    ) -> Result<LogicalPlan> {
+        let correlated = provider
+            .get_logical_plan()
+            .map(Cow::into_owned)
+            .filter(|plan| !plan.all_out_ref_exprs().is_empty());
+        let plan = match correlated {
+            Some(plan) => plan,
+            None => LogicalPlanBuilder::scan(name, provider, None)?.build()?,
+        };
+        if column_definitions.is_empty() {
+            return Ok(plan);
+        }
+        Self::apply_column_definitions(plan, column_definitions, name)
+    }
+
     /// A function the provider plans as a table source of its own.
     fn plan_table_source_relation(
         &self,
@@ -623,19 +679,7 @@ impl SqlToRel<'_> {
         with_ordinality: bool,
         alias: Option<TableAlias>,
     ) -> Result<(LogicalPlan, Option<TableAlias>)> {
-        let mut plan = if let Some(inline_plan) = provider.get_logical_plan() {
-            let inline_plan = inline_plan.into_owned();
-            if inline_plan.all_out_ref_exprs().is_empty() {
-                LogicalPlanBuilder::scan(name, provider, None)?.build()?
-            } else {
-                inline_plan
-            }
-        } else {
-            LogicalPlanBuilder::scan(name, provider, None)?.build()?
-        };
-        if !column_definitions.is_empty() {
-            plan = Self::apply_column_definitions(plan, column_definitions, name)?;
-        }
+        let mut plan = Self::table_source_plan(provider, name, column_definitions)?;
         if with_ordinality {
             plan = self.number_rows(plan, name)?;
         }
