@@ -29,8 +29,9 @@ use std::sync::Arc;
 
 use crate::definition_plan::{AliasedRelation, SampledRelation};
 use crate::planner::{
-    ContextProvider, FUNCTION_ROW_TYPE_METADATA_KEY, FUNCTION_SCALAR_COLUMN_METADATA_KEY,
-    PlannedRelation, PlannerContext, WholeRowSource,
+    BoundCall, ContextProvider, FUNCTION_ROW_TYPE_METADATA_KEY,
+    FUNCTION_SCALAR_COLUMN_METADATA_KEY, PlannedRelation, PlannerContext, RawCallForm,
+    WholeRowSource,
     RelationPlannerContext,
     RelationPlanning, SqlToRel, TableSampleMethod as LogicalTableSampleMethod,
 };
@@ -42,7 +43,7 @@ use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
     Column, DFSchema, Diagnostic, Result, Spans, TableReference, UnnestOptions,
-    internal_err, not_impl_err, sqlstate_datafusion_err,
+    internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::{
@@ -184,14 +185,19 @@ impl SqlToRel<'_> {
     ///
     /// A set-returning function takes the same named parameters as the scalar
     /// function of that name, so `srf(a, b, opt => v)` resolves against that
-    /// signature before the arguments reach the table-function provider.
+    /// signature before the arguments reach the table-function provider. A
+    /// function whose signature names none is bound by the catalog, as its call
+    /// in an expression is.
     fn plan_table_function_args(
         &self,
-        function_name: &str,
+        name_parts: &[String],
         args: impl IntoIterator<Item = FunctionArg>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<Expr>> {
+        let Some(function_name) = name_parts.last() else {
+            return plan_err!("a function in FROM needs a name");
+        };
         let mut arg_names: Vec<Option<String>> = Vec::new();
         let mut arg_spans = Vec::new();
         let mut planned: Vec<Expr> = Vec::new();
@@ -263,7 +269,27 @@ impl SqlToRel<'_> {
                 return Ok(resolved);
             }
         }
-        refusal_err!("42883", "Function '{function_name}' does not support named arguments")
+        let mut call = RawCallForm {
+            name: name_parts.join("."),
+            name_span: None,
+            args: planned,
+            arg_spans,
+            within_group: 0,
+            star: false,
+            variadic: false,
+            distinct: false,
+            order_by: false,
+            filter: false,
+            over: false,
+            resolved: None,
+        };
+        match self.bind_routine_call(name_parts, &mut call, &arg_names, schema)? {
+            Some(BoundCall::Function { args, .. }) => Ok(args),
+            _ => refusal_err!(
+                "42883",
+                "Function '{function_name}' does not support named arguments"
+            ),
+        }
     }
 
     /// Create a `LogicalPlan` that scans the named relation.

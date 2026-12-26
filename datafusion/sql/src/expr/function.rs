@@ -1824,7 +1824,7 @@ impl SqlToRel<'_> {
 
     /// [`crate::planner::ContextProvider::bind_routine_call`], a refusal that
     /// names no position of its own reported at the call's name.
-    pub(super) fn bind_routine_call(
+    pub(crate) fn bind_routine_call(
         &self,
         name_parts: &[String],
         call: &mut RawCallForm,

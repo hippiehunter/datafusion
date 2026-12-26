@@ -21,8 +21,8 @@ use std::sync::Arc;
 use crate::ast_walk::Walk;
 use crate::planner::{PlannerContext, SqlToRel, ValuesAssembly, ValuesDefault};
 use arrow::datatypes::{DataType, FieldRef};
-use datafusion_common::tree_node::TreeNode;
 use datafusion_common::refusal_err;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, DataFusionSqlStateError, Result,
     ScalarValue, SchemaError, UnnestOptions, not_impl_err, plan_err,
@@ -155,8 +155,9 @@ impl SqlToRel<'_> {
                         },
                     )
                     .map_err(|error| {
-                        let names_nothing =
-                            is_one_inserted_row && is_unknown_name(&error) && !holds_query(value);
+                        let names_nothing = is_one_inserted_row
+                            && is_unknown_name(&error)
+                            && !holds_query(value);
                         names_nothing
                             .then(|| self.context_provider.inserted_name_refusal())
                             .flatten()
@@ -263,7 +264,8 @@ impl SqlToRel<'_> {
     ) -> Result<Option<LogicalPlan>> {
         let name = function.name.to_string().to_ascii_lowercase();
         let name_parts = self.normalized_function_name_parts(&function.name)?;
-        let is_set_returning = self.context_provider.is_set_returning_function(&name_parts);
+        let is_set_returning =
+            self.context_provider.is_set_returning_function(&name_parts);
         // Only a set-returning name is read as the rows of a scan. Any other
         // call in a values row is a value of the row: the provider binds a
         // call of a function, a type's constructor or a coercion as a
@@ -300,11 +302,14 @@ impl SqlToRel<'_> {
             FunctionArguments::None => Vec::new(),
             _ => return Ok(None),
         };
-        if let Some(expansion) = self
-            .context_provider
-            .plan_set_returning_function(&name_parts, &args, variadic, &schema, None, None,
-        )?
-        {
+        if let Some(expansion) = self.context_provider.plan_set_returning_function(
+            &name_parts,
+            &args,
+            variadic,
+            &schema,
+            None,
+            None,
+        )? {
             let columns = match expansion {
                 crate::planner::SetReturningColumns::Lists(columns) => columns,
                 crate::planner::SetReturningColumns::Rows(rows) => {
@@ -357,7 +362,11 @@ impl SqlToRel<'_> {
                 .build()?;
             return Ok(Some(plan));
         }
-        match self.context_provider.get_table_function_source_with_columns(&name_parts, args,
+        match self
+            .context_provider
+            .get_table_function_source_with_columns(
+                &name_parts,
+                args,
                 variadic,
                 &schema,
                 &[],
@@ -393,9 +402,11 @@ impl SqlToRel<'_> {
                     })
                 };
                 match sources.as_slice() {
-                    [] => self.context_provider.bind_column_default(default
-                        .clone()
-                        .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None))),
+                    [] => self.context_provider.bind_column_default(
+                        default
+                            .clone()
+                            .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None)),
+                    ),
                     [(index, path)] if path.is_empty() => slot(*index),
                     paths => {
                         // Each path applies to the result of the previous
@@ -433,8 +444,7 @@ impl SqlToRel<'_> {
         // Rows that read no scan are typed against no input, as literal rows
         // are, and their columns take their common types the same way before
         // each row is cast to the first row's carrier.
-        let rows = if targets.is_empty() && rows.iter().all(|row| row.input.is_none())
-        {
+        let rows = if targets.is_empty() && rows.iter().all(|row| row.input.is_none()) {
             self.context_provider
                 .plan_values_coercion(rows.into_iter().map(|row| row.exprs).collect())?
                 .into_iter()
@@ -502,7 +512,10 @@ impl SqlToRel<'_> {
             });
         }
         union.ok_or_else(|| {
-            datafusion_common::refusal_datafusion_err!("42601", "Values list cannot be empty")
+            datafusion_common::refusal_datafusion_err!(
+                "42601",
+                "Values list cannot be empty"
+            )
         })
     }
 }

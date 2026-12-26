@@ -285,7 +285,7 @@ impl SqlToRel<'_> {
             relation_name.get_or_insert_with(|| name.to_string());
             let variadic = crate::utils::writes_variadic(&call.args)?;
             let args = self.plan_table_function_args(
-                name,
+                &name_parts,
                 call.args,
                 &local_argument_schema,
                 planner_context,
