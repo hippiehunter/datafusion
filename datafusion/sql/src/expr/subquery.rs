@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::definition_plan::SetReturningCall;
 use crate::planner::{PlannerContext, PlannerResult, SqlToRel};
+use crate::row_sublink::{RowComparison, RowMember, RowSublink};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -24,35 +26,107 @@ use datafusion_common::{
     not_impl_err,
 };
 use datafusion_expr::expr::{
-    Case, Exists, InSubquery, QuantifiedSource, ROW_COMPARE_SUBLINK, ROW_IN_SUBLINK,
-    SUBLINK_METADATA_KEY, SUBLINK_OPERATOR_METADATA_KEY,
+    Alias, BinaryExpr, Case, Exists, InSubquery, QuantifiedSource, SUBLINK_METADATA_KEY,
 };
 use datafusion_expr::logical_plan::shared_input::SharedInput;
 use datafusion_expr::{
-    Expr, ExprSchemable, GetFieldAccess, LogicalPlan, LogicalPlanBuilder, Subquery, lit,
+    Expr, ExprSchemable, GetFieldAccess, LogicalPlan, LogicalPlanBuilder, Operator,
+    Subquery, lit,
 };
 use sqlparser::ast::{
-    BinaryOperator, Expr as SQLExpr, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Query, SelectItem, SetExpr,
+    AttachedToken, BinaryOperator, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, ObjectName, Query, SelectItem, SetExpr,
 };
 use arrow::datatypes::DataType;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// An element of a row constructor.
 #[derive(Debug, Clone, Copy)]
-enum RowQuantifier {
-    Any,
-    All,
+pub(super) enum RowElement<'a> {
+    Value(&'a SQLExpr),
+    /// `relation.*`: each column of the relation is a member of the row.
+    Columns(&'a ObjectName),
 }
 
-/// The expression compared against a one-column subquery: a row constructor
-/// is compared element-wise, so `ROW(x)` compares `x` itself, at any nesting
+impl<'a> RowElement<'a> {
+    pub(super) fn of(element: &'a SQLExpr) -> Self {
+        match element {
+            SQLExpr::QualifiedWildcard(relation, _) => Self::Columns(relation),
+            value => Self::Value(value),
+        }
+    }
+}
+
+/// Whether a sub-select compared with `row` is read as rows of the row's
+/// members rather than as values. A row constructor of one element is
+/// compared element-wise, so `ROW(x)` compares `x` itself, at any nesting
 /// depth (`ROW(ROW(ROW(1))) = ANY (SELECT ROW(ROW(1)))` compares `ROW(ROW(1))`
-/// to the column). Anything else is compared as written.
-fn single_row_element<'a>(expr: &'a SQLExpr, row: Option<&[&'a SQLExpr]>) -> &'a SQLExpr {
+/// to the column).
+fn compares_members(row: &[RowElement<'_>]) -> bool {
     match row {
-        Some([element]) => element,
+        [] | [RowElement::Value(_)] => false,
+        [RowElement::Columns(_)] | [_, _, ..] => true,
+    }
+}
+
+/// The expression compared against a one-column subquery: the element of a row
+/// constructor that has one, and anything else as written.
+fn single_row_element<'a>(
+    expr: &'a SQLExpr,
+    row: Option<&[RowElement<'a>]>,
+) -> &'a SQLExpr {
+    match row {
+        Some([RowElement::Value(element)]) => element,
         _ => expr,
+    }
+}
+
+/// Refuse a set-returning function among `operands`, which a sub-select's
+/// rows are compared with.
+fn refuse_sets(operands: &[Expr]) -> Result<()> {
+    for operand in operands {
+        let returns_set = operand.exists(|node| {
+            Ok(match node {
+                Expr::Unnest(_) => true,
+                Expr::ScalarFunction(call) => SetReturningCall::of(call).is_some(),
+                _ => false,
+            })
+        })?;
+        if returns_set {
+            return refusal_err!(
+                "42804",
+                "row comparison operator must not return a set"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether `op` compares two values, whatever their type: it answers a
+/// boolean.
+fn is_comparison(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    )
+}
+
+/// Whether `comparison` is a call of an operator, whose first operand the
+/// printer of a definition finds, rather than several joined by AND or OR.
+fn is_operator_call(comparison: &Expr) -> bool {
+    match comparison {
+        Expr::Alias(Alias { expr, .. }) => is_operator_call(expr),
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => {
+            !matches!(op, Operator::And | Operator::Or)
+        }
+        Expr::ScalarFunction(call) => call.args.len() >= 2,
+        _ => false,
     }
 }
 
@@ -130,9 +204,11 @@ fn computes_anew(plan: &LogicalPlan) -> Result<bool> {
 }
 
 /// The elements of a syntactic row constructor: `(a, b)` or `ROW(a, b)`.
-pub(super) fn row_constructor_elements(expr: &SQLExpr) -> Option<Vec<&SQLExpr>> {
+pub(super) fn row_constructor_elements(expr: &SQLExpr) -> Option<Vec<RowElement<'_>>> {
     match expr {
-        SQLExpr::Tuple(elements, _) => Some(elements.iter().collect()),
+        SQLExpr::Tuple(elements, _) => {
+            Some(elements.iter().map(RowElement::of).collect())
+        }
         SQLExpr::Nested(inner, _) => row_constructor_elements(inner),
         SQLExpr::Function(function)
             if function.name.to_string().eq_ignore_ascii_case("row") =>
@@ -143,7 +219,12 @@ pub(super) fn row_constructor_elements(expr: &SQLExpr) -> Option<Vec<&SQLExpr>> 
             list.args
                 .iter()
                 .map(|arg| match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => Some(expr),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                        Some(RowElement::of(expr))
+                    }
+                    FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(relation)) => {
+                        Some(RowElement::Columns(relation))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -209,20 +290,17 @@ impl SqlToRel<'_> {
 
         let row = row_constructor_elements(expr);
         if let Some(row) = &row
-            && row.len() > 1
+            && compares_members(row)
         {
             // `row IN (subquery)` is `row = ANY (subquery)`.
-            let any = self.written_sublink(
-                self.row_quantified_subquery(
-                    row,
-                    &BinaryOperator::Eq,
-                    RowQuantifier::Any,
-                    &sub_plan,
-                    input_schema,
-                    planner_context,
-                )?,
-                ROW_IN_SUBLINK,
-            );
+            let any = self.row_sublink(
+                row,
+                &BinaryOperator::Eq,
+                RowComparison::Any,
+                sub_plan,
+                input_schema,
+                planner_context,
+            )?;
             return Ok(if negated {
                 Expr::Not(Box::new(any))
             } else {
@@ -240,6 +318,7 @@ impl SqlToRel<'_> {
 
         let expr = single_row_element(expr, row.as_deref());
         let expr_obj = self.sql_to_expr_ref(expr, input_schema, planner_context)?;
+        refuse_sets(std::slice::from_ref(&expr_obj))?;
 
         Ok(Expr::InSubquery(InSubquery::new(
             Box::new(expr_obj),
@@ -315,16 +394,10 @@ impl SqlToRel<'_> {
     }
 
     /// `row op (query)`, PostgreSQL's comparison of a row constructor with the
-    /// one row of a sub-select: the row-wise comparison of the two, unknown
-    /// when the sub-select has no row, and refused when it has a second.
-    ///
-    /// It is a scalar subquery that reads the row of the sub-select once and
-    /// compares it. A sub-select that reads nothing of the query around it has
-    /// one row for the whole statement, so one that computes something anew
-    /// each time it is evaluated is a shared input: PostgreSQL's initplan.
+    /// one row of a sub-select.
     pub(super) fn parse_row_comparison_subquery(
         &self,
-        row: &[&SQLExpr],
+        row: &[RowElement<'_>],
         compare_op: &BinaryOperator,
         query: &Query,
         input_schema: &DFSchema,
@@ -337,19 +410,185 @@ impl SqlToRel<'_> {
         let sub_plan = self.query_to_plan_ref(query, planner_context)?;
         // Restore the stack to its previous state
         planner_context.pop_outer_query_schema(prev_stack_len);
-        RowWidthRefusal::Compared.check(sub_plan.schema().fields().len(), row.len())?;
-        let left = row
+        self.row_sublink(
+            row,
+            compare_op,
+            RowComparison::One,
+            sub_plan,
+            input_schema,
+            planner_context,
+        )
+    }
+
+    /// The members of the row constructor of `elements`, over the rows of
+    /// `schema`.
+    pub(super) fn row_members(
+        &self,
+        elements: &[RowElement<'_>],
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<Expr>> {
+        let mut members = Vec::with_capacity(elements.len());
+        for element in elements {
+            let relation = match element {
+                RowElement::Value(value) => {
+                    members.push(self.sql_to_expr_ref(value, schema, planner_context)?);
+                    continue;
+                }
+                RowElement::Columns(relation) => *relation,
+            };
+            match self.columns_of_relation(relation, schema, planner_context)? {
+                Some(columns) => members.extend(columns),
+                // Planned as a value, it is refused as one.
+                None => {
+                    let wildcard = SQLExpr::QualifiedWildcard(
+                        relation.clone(),
+                        AttachedToken::empty(),
+                    );
+                    members.push(self.sql_to_expr_ref(
+                        &wildcard,
+                        schema,
+                        planner_context,
+                    )?);
+                }
+            }
+        }
+        Ok(members)
+    }
+
+    /// The comparison `row compare_op [ANY | ALL] (query)` of a row
+    /// constructor, over the rows of `input_schema`, with the rows of
+    /// `sub_plan`, the plan of the query.
+    fn row_sublink(
+        &self,
+        row: &[RowElement<'_>],
+        compare_op: &BinaryOperator,
+        comparison: RowComparison,
+        sub_plan: LogicalPlan,
+        input_schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Expr> {
+        let members = self.row_members(row, input_schema, planner_context)?;
+        RowWidthRefusal::Compared
+            .check(sub_plan.schema().fields().len(), members.len())?;
+        refuse_sets(&members)?;
+        if self.context_provider.plans_definitions_as_written() {
+            return self.written_row_sublink(
+                comparison,
+                compare_op,
+                members,
+                sub_plan,
+                input_schema,
+            );
+        }
+        if planner_context.keep_row_sublink() {
+            let members = members.into_iter().map(RowMember::Written).collect();
+            return Ok(RowSublink::call(
+                comparison,
+                compare_op.clone(),
+                members,
+                sub_plan,
+            ));
+        }
+        self.planned_row_sublink(
+            comparison,
+            compare_op,
+            members,
+            sub_plan,
+            input_schema,
+        )
+    }
+
+    /// [`Self::row_sublink`] of a definition to be printed back as SQL: the
+    /// call that keeps the row and the query, each member as the operator
+    /// compares it. A member that is a row itself is compared by several
+    /// operators and stands as it is written.
+    fn written_row_sublink(
+        &self,
+        comparison: RowComparison,
+        compare_op: &BinaryOperator,
+        members: Vec<Expr>,
+        sub_plan: LogicalPlan,
+        input_schema: &DFSchema,
+    ) -> Result<Expr> {
+        let columns = sub_plan
+            .schema()
+            .fields()
             .iter()
-            .map(|element| {
-                let planned =
-                    self.sql_to_expr_ref(element, input_schema, planner_context)?;
-                read_by_subquery(planned, input_schema)
+            .map(|field| Expr::quantified_operand(field))
+            .collect::<Vec<_>>();
+        // Planned for what it refuses: how the members are compared together
+        // is no part of the definition.
+        self.compare_rows(compare_op, members.clone(), columns.clone(), input_schema)?;
+        let members = members
+            .into_iter()
+            .zip(columns)
+            .map(|(member, column)| {
+                if matches!(member.get_type(input_schema)?, DataType::Struct(_)) {
+                    return Ok(RowMember::Written(member));
+                }
+                let compared = self.build_logical_expr(
+                    compare_op.clone(),
+                    member.clone(),
+                    column,
+                    input_schema,
+                )?;
+                Ok(if is_operator_call(&compared) {
+                    RowMember::Compared(compared)
+                } else {
+                    RowMember::Written(member)
+                })
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok(RowSublink::call(
+            comparison,
+            compare_op.clone(),
+            members,
+            sub_plan,
+        ))
+    }
 
-        if self.context_provider.plans_definitions_as_written() {
-            return self.written_row_comparison(left, compare_op, sub_plan);
+    /// The subquery that compares the row of `members`, over the rows of
+    /// `input_schema`, with the rows of `sub_plan`.
+    pub(crate) fn planned_row_sublink(
+        &self,
+        comparison: RowComparison,
+        compare_op: &BinaryOperator,
+        members: Vec<Expr>,
+        sub_plan: LogicalPlan,
+        input_schema: &DFSchema,
+    ) -> Result<Expr> {
+        let members = members
+            .into_iter()
+            .map(|member| read_by_subquery(member, input_schema))
+            .collect::<Result<Vec<_>>>()?;
+        match comparison {
+            RowComparison::One => {
+                self.row_compared_with_one(members, compare_op, sub_plan)
+            }
+            RowComparison::Any => {
+                self.row_compared_with_rows(members, compare_op, false, &sub_plan)
+            }
+            RowComparison::All => {
+                self.row_compared_with_rows(members, compare_op, true, &sub_plan)
+            }
         }
+    }
+
+    /// The row-wise comparison of the row of `left` with the one row of
+    /// `sub_plan`, unknown when it has no row, and refused when it has a
+    /// second.
+    ///
+    /// It is a scalar subquery that reads the row of the sub-select once and
+    /// compares it. A sub-select that reads nothing of the query around it has
+    /// one row for the whole statement, so one that computes something anew
+    /// each time it is evaluated is a shared input: PostgreSQL's initplan.
+    fn row_compared_with_one(
+        &self,
+        left: Vec<Expr>,
+        compare_op: &BinaryOperator,
+        sub_plan: LogicalPlan,
+    ) -> Result<Expr> {
         let sub_plan =
             if sub_plan.all_out_ref_exprs().is_empty() && computes_anew(&sub_plan)? {
                 SharedInput::new(sub_plan).of_statement().into_plan()
@@ -379,7 +618,9 @@ impl SqlToRel<'_> {
     }
 
     /// The comparison of the rows whose members are `left` and `right`, over
-    /// `schema`. Rows of one member compare the members.
+    /// `schema`. Rows of one member compare the members. An operator that is
+    /// no comparison by its name is planned between the rows, where one that
+    /// answers no boolean is refused.
     fn compare_rows(
         &self,
         compare_op: &BinaryOperator,
@@ -387,66 +628,16 @@ impl SqlToRel<'_> {
         mut right: Vec<Expr>,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        let (left, right) = if left.len() == 1 && right.len() == 1 {
-            (left.remove(0), right.remove(0))
-        } else {
-            (
-                self.plan_row_constructor(left)?,
-                self.plan_row_constructor(right)?,
-            )
-        };
+        let (left, right) =
+            if left.len() == 1 && right.len() == 1 && is_comparison(compare_op) {
+                (left.remove(0), right.remove(0))
+            } else {
+                (
+                    self.plan_row_constructor(left)?,
+                    self.plan_row_constructor(right)?,
+                )
+            };
         self.build_logical_expr(compare_op.clone(), left, right, schema)
-    }
-
-    /// [`Self::parse_row_comparison_subquery`] of a definition to be printed
-    /// back as SQL: a scalar subquery over the sub-select as written, whose
-    /// select list is the members of the row and then the comparison, which is
-    /// its value, marked with the operator.
-    fn written_row_comparison(
-        &self,
-        left: Vec<Expr>,
-        compare_op: &BinaryOperator,
-        sub_plan: LogicalPlan,
-    ) -> Result<Expr> {
-        let right = sub_plan
-            .schema()
-            .columns()
-            .into_iter()
-            .map(Expr::Column)
-            .collect();
-        let comparison =
-            self.compare_rows(compare_op, left.clone(), right, sub_plan.schema())?;
-        let members = left
-            .into_iter()
-            .enumerate()
-            .map(|(position, member)| member.alias(format!("{ROW_COLUMN}_{position}")));
-        let plan = LogicalPlanBuilder::from(sub_plan)
-            .project(
-                members
-                    .chain([comparison.alias("?column?")])
-                    .collect::<Vec<_>>(),
-            )?
-            .build()?;
-        let outer_ref_columns = plan.all_out_ref_exprs();
-        let planned = Expr::ScalarSubquery(Subquery {
-            subquery: Arc::new(plan),
-            outer_ref_columns,
-            spans: Spans::new(),
-        });
-        let name = planned.schema_name().to_string();
-        Ok(planned.alias_with_metadata(
-            name,
-            Some(FieldMetadata::from(HashMap::from([
-                (
-                    SUBLINK_METADATA_KEY.to_string(),
-                    ROW_COMPARE_SUBLINK.to_string(),
-                ),
-                (
-                    SUBLINK_OPERATOR_METADATA_KEY.to_string(),
-                    compare_op.to_string(),
-                ),
-            ]))),
-        ))
     }
 
     /// `planned`, the plan of a sublink the query wrote as `kind`, marked
@@ -559,13 +750,13 @@ impl SqlToRel<'_> {
 
         let row = row_constructor_elements(expr);
         if let Some(row) = &row
-            && row.len() > 1
+            && compares_members(row)
         {
-            return self.row_quantified_subquery(
+            return self.row_sublink(
                 row,
                 compare_op,
-                RowQuantifier::Any,
-                &sub_plan,
+                RowComparison::Any,
+                sub_plan,
                 input_schema,
                 planner_context,
             );
@@ -581,6 +772,7 @@ impl SqlToRel<'_> {
 
         let expr = single_row_element(expr, row.as_deref());
         let expr_obj = self.sql_to_expr_ref(expr, input_schema, planner_context)?;
+        refuse_sets(std::slice::from_ref(&expr_obj))?;
         self.plan_scalar_quantified(
             compare_op,
             expr_obj,
@@ -626,13 +818,13 @@ impl SqlToRel<'_> {
 
         let row = row_constructor_elements(expr);
         if let Some(row) = &row
-            && row.len() > 1
+            && compares_members(row)
         {
-            return self.row_quantified_subquery(
+            return self.row_sublink(
                 row,
                 compare_op,
-                RowQuantifier::All,
-                &sub_plan,
+                RowComparison::All,
+                sub_plan,
                 input_schema,
                 planner_context,
             );
@@ -648,6 +840,7 @@ impl SqlToRel<'_> {
 
         let expr = single_row_element(expr, row.as_deref());
         let expr_obj = self.sql_to_expr_ref(expr, input_schema, planner_context)?;
+        refuse_sets(std::slice::from_ref(&expr_obj))?;
         self.plan_scalar_quantified(
             compare_op,
             expr_obj,
@@ -661,8 +854,9 @@ impl SqlToRel<'_> {
         )
     }
 
-    /// `row op ANY (subquery)` / `row op ALL (subquery)` over a subquery with
-    /// as many columns as the row has elements.
+    /// The comparison of the row of `left` with the rows of `sub_plan`, which
+    /// has as many columns as the row has members: whether it holds for
+    /// `every` row, or for some.
     ///
     /// The quantified result is built from two correlated EXISTS tests over
     /// the subquery — one for rows where the comparison holds and one for
@@ -670,35 +864,20 @@ impl SqlToRel<'_> {
     /// ANY is true if some comparison is true, else unknown if some is
     /// unknown, else false; ALL is false if some comparison is false, else
     /// unknown if some is unknown, else true.
-    fn row_quantified_subquery(
+    fn row_compared_with_rows(
         &self,
-        row: &[&SQLExpr],
+        left: Vec<Expr>,
         compare_op: &BinaryOperator,
-        quantifier: RowQuantifier,
+        every: bool,
         sub_plan: &LogicalPlan,
-        input_schema: &DFSchema,
-        planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
         let sub_schema = Arc::clone(sub_plan.schema());
-        RowWidthRefusal::Compared.check(sub_schema.fields().len(), row.len())?;
-        // The row's elements are outer expressions: plan them against the
-        // outer schema, then turn their columns into outer references for
-        // use inside the subquery.
-        let mut left_elements = Vec::with_capacity(row.len());
-        for element in row {
-            let planned = self.sql_to_expr_ref(element, input_schema, planner_context)?;
-            left_elements.push(read_by_subquery(planned, input_schema)?);
-        }
-        let right_elements = sub_schema
+        let right = sub_schema
             .iter()
             .map(|(qualifier, field)| Expr::Column(Column::from((qualifier, field))))
             .collect::<Vec<_>>();
-        let comparison = self.compare_rows(
-            compare_op,
-            left_elements,
-            right_elements,
-            sub_schema.as_ref(),
-        )?;
+        let comparison =
+            self.compare_rows(compare_op, left, right, sub_schema.as_ref())?;
 
         let exists_where = |predicate: Expr| -> Result<Expr> {
             let plan = LogicalPlanBuilder::from(sub_plan.clone())
@@ -716,27 +895,19 @@ impl SqlToRel<'_> {
         };
         let unknown = exists_where(comparison.clone().is_null())?;
         let null_bool = Expr::Literal(ScalarValue::Boolean(None), None);
-        Ok(match quantifier {
-            RowQuantifier::Any => Expr::Case(Case {
-                expr: None,
-                when_then_expr: vec![
-                    (Box::new(exists_where(comparison)?), Box::new(lit(true))),
-                    (Box::new(unknown), Box::new(null_bool)),
-                ],
-                else_expr: Some(Box::new(lit(false))),
-            }),
-            RowQuantifier::All => Expr::Case(Case {
-                expr: None,
-                when_then_expr: vec![
-                    (
-                        Box::new(exists_where(Expr::Not(Box::new(comparison)))?),
-                        Box::new(lit(false)),
-                    ),
-                    (Box::new(unknown), Box::new(null_bool)),
-                ],
-                else_expr: Some(Box::new(lit(true))),
-            }),
-        })
+        let deciding = if every {
+            Expr::Not(Box::new(comparison))
+        } else {
+            comparison
+        };
+        Ok(Expr::Case(Case {
+            expr: None,
+            when_then_expr: vec![
+                (Box::new(exists_where(deciding)?), Box::new(lit(!every))),
+                (Box::new(unknown), Box::new(null_bool)),
+            ],
+            else_expr: Some(Box::new(lit(every))),
+        }))
     }
 
     /// A row constructor over already-planned elements, through the

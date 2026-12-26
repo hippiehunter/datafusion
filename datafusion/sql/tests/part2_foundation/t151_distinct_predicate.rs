@@ -474,7 +474,8 @@ fn t151_distinct_in_delete() {
 #[test]
 fn t151_distinct_with_aggregates() {
     assert_feature_supported!(
-        "SELECT COUNT(*) FROM t WHERE a IS DISTINCT FROM AVG(a) OVER ()",
+        "SELECT COUNT(*) FROM (SELECT a, AVG(a) OVER () AS mean FROM t) s \
+         WHERE a IS DISTINCT FROM mean",
         "T151",
         "IS DISTINCT FROM with window function"
     );

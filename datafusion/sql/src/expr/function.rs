@@ -19,9 +19,11 @@ use crate::definition_plan::{
     FunctionRelationCall, SetReturningCall, WithQuery, as_definition_node,
 };
 use crate::planner::{
-    BoundCall, PlannerContext, PlannerResult, RawAggregateExpr, RawCallForm, RawWindowExpr,
-    RoutineCallKind, SqlToRel,
+    BoundCall, FUNCTION_ROW_TYPE_METADATA_KEY, PlannerContext, PlannerResult,
+    RawAggregateExpr, RawCallForm, RawWindowExpr, RoutineCallKind, SqlToRel,
+    WholeRowSource,
 };
+use super::expanded_calls::{over_calls, take_calls};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -32,7 +34,8 @@ use datafusion_expr::{Distinct, DistinctOn, LogicalPlan, Projection};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Dependency, Diagnostic,
-    MissingFromEntryReference, Result, ScalarValue, Spans, internal_datafusion_err,
+    MissingFromEntryReference, Result, ScalarValue, Spans, TableReference,
+    internal_datafusion_err,
     internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::{
@@ -1994,9 +1997,7 @@ impl SqlToRel<'_> {
             };
             let columns = match relation {
                 Some(relation) => {
-                    let relation =
-                        self.object_name_to_table_reference(relation.clone())?;
-                    self.relation_columns(&relation, schema, planner_context)?
+                    self.columns_of_relation(relation, schema, planner_context)?
                 }
                 None => None,
             };
@@ -2487,9 +2488,11 @@ impl SqlToRel<'_> {
     /// A set-returning function the provider plans as a table source, in
     /// expression position: its rows gathered into one array per evaluation
     /// and unnested back, so it multiplies the row the way a list expansion
-    /// does. A multi-column source is gathered as records. The arguments read
+    /// does. A multi-column source is gathered as records, of the composite
+    /// type the function returns where it returns one. The arguments read
     /// the row of `schema` the call multiplies, which to the source's own
-    /// one-row input is the enclosing query.
+    /// one-row input is the enclosing query, and the rows of the set-returning
+    /// calls among them ([`super::expanded_calls`]).
     fn set_returning_source_expr(
         &self,
         name_parts: &[String],
@@ -2500,9 +2503,13 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         let name = name_parts.join(".");
         let name = name.as_str();
+        let mut calls = Vec::new();
         let args = args
             .into_iter()
-            .map(|arg| crate::relation::outer_references_of(arg, schema))
+            .map(|arg| {
+                let arg = take_calls(arg, schema, &mut calls)?;
+                crate::relation::outer_references_of(arg, schema)
+            })
             .collect::<Result<Vec<_>>>()?;
         let source = self
             .context_provider
@@ -2526,13 +2533,19 @@ impl SqlToRel<'_> {
             None => LogicalPlanBuilder::scan(name, source, None)?.build()?,
         };
         let outer_ref_columns = plan.all_out_ref_exprs();
+        let row_type = plan
+            .schema()
+            .fields()
+            .first()
+            .and_then(|field| field.metadata().get(FUNCTION_ROW_TYPE_METADATA_KEY))
+            .cloned();
         let mut columns: Vec<(String, Expr)> = plan
             .schema()
             .columns()
             .into_iter()
             .map(|column| (column.name.clone(), Expr::Column(column)))
             .collect();
-        let element = if columns.len() == 1 {
+        let element = if columns.len() == 1 && row_type.is_none() {
             columns.swap_remove(0).1
         } else {
             self.record_of_columns(name, columns)?
@@ -2554,11 +2567,21 @@ impl SqlToRel<'_> {
         let rows = LogicalPlanBuilder::from(plan)
             .aggregate(Vec::<Expr>::new(), vec![gathered])?
             .build()?;
-        Ok(Expr::Unnest(Unnest::new(Expr::ScalarSubquery(Subquery {
+        let rows = Expr::ScalarSubquery(Subquery {
             subquery: Arc::new(rows),
             outer_ref_columns,
             spans: Spans::new(),
-        }))))
+        });
+        let row = Expr::Unnest(Unnest::new(over_calls(rows, calls)));
+        match row_type {
+            Some(identity) => self.context_provider.plan_whole_row_reference(
+                &TableReference::bare(name),
+                Some(&WholeRowSource::FunctionResult(identity)),
+                row,
+                schema,
+            ),
+            None => Ok(row),
+        }
     }
 
     /// A record whose fields are the named columns, built the way the dialect

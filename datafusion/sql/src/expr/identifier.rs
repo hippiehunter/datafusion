@@ -36,8 +36,8 @@ use sqlparser::ast::{
 use std::sync::Arc;
 
 use crate::planner::{
-    ContextProvider, PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult,
-    RawCaseExpr, SqlToRel, WholeRowSource,
+    NameScope, PlVariable, PlVariablePrecedence, PlannerContext, PlannerResult,
+    RangeVariables, RawCaseExpr, SqlToRel, WholeRowSource,
 };
 use crate::relation::model::column_not_allowed;
 use crate::row_presence::row_presence_field;
@@ -152,6 +152,7 @@ impl SqlToRel<'_> {
         planner_context: &PlannerContext,
     ) -> Result<(Option<Expr>, String)> {
         let id_span = id.span;
+        let own = planner_context.range_variables();
         // Don't use `col()` here because it will try to
         // interpret names with '.' as if they were
         // compound identifiers, but this is not a compound
@@ -162,7 +163,7 @@ impl SqlToRel<'_> {
         if let Ok((qualifier, _)) =
             schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
         {
-            refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
+            refuse_ambiguous_column(qualifier, &normalize_ident, own)?;
             let mut column = Column::new(
                 qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
                 normalize_ident.clone(),
@@ -183,7 +184,7 @@ impl SqlToRel<'_> {
             if let Ok((qualifier, _)) =
                 schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
             {
-                refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
+                refuse_ambiguous_column(qualifier, &normalize_ident, own)?;
                 let mut column = Column::new(
                     qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
                     normalize_ident.clone(),
@@ -206,12 +207,13 @@ impl SqlToRel<'_> {
 
         // Check the outer query schema stack (supports multi-level correlation)
         // Search from innermost to outermost ancestor
-        for outer in planner_context.outer_query_schema_stack().iter().rev() {
-            let found =
-                outer.qualified_field_with_unqualified_name(normalize_ident.as_str());
+        for scope in planner_context.enclosing_name_scopes() {
+            let found = scope
+                .schema
+                .qualified_field_with_unqualified_name(normalize_ident.as_str());
             // The innermost query that has a column of the name decides, also
             // where it has several.
-            if found.is_err() && has_bare_column(outer, &normalize_ident) {
+            if found.is_err() && has_bare_column(scope.schema, &normalize_ident) {
                 let error = ambiguous_column_error(&normalize_ident);
                 let message = error.message().into_owned();
                 return Err(error.with_diagnostic(Diagnostic::new_error(
@@ -220,13 +222,14 @@ impl SqlToRel<'_> {
                 )));
             }
             if let Ok((qualifier, field)) = found {
-                refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
+                refuse_ambiguous_column(
+                    qualifier,
+                    &normalize_ident,
+                    scope.range_variables,
+                )?;
                 // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
                 return Ok((
-                    Some(Expr::OuterReferenceColumn(
-                        Arc::clone(field),
-                        Column::from((qualifier, field)),
-                    )),
+                    Some(planner_context.column_of_scope(&scope, qualifier, field)),
                     normalize_ident,
                 ));
             }
@@ -350,12 +353,7 @@ impl SqlToRel<'_> {
         options: Option<&WildcardAdditionalOptions>,
         schema: &DFSchema,
     ) -> Result<Option<Vec<Expr>>> {
-        if options.is_some_and(|options| {
-            options.opt_except.is_some()
-                || options.opt_replace.is_some()
-                || options.opt_ilike.is_some()
-                || options.opt_rename.is_some()
-        }) {
+        if options.is_some_and(selects_among_columns) {
             return Ok(None);
         }
         let relation = self.object_name_to_table_reference(name.clone())?;
@@ -380,6 +378,52 @@ impl SqlToRel<'_> {
                 .map(|(field, value)| value.alias(field))
                 .collect()
         }))
+    }
+
+    /// The columns the select-list wildcard `name.*` (written with `options`,
+    /// or as `(name.*)` with none) expands to when the FROM item it names is
+    /// one of a query around this one, whose own columns are `schema`: an
+    /// outer reference to each of the item's columns, under its name. `None`
+    /// when an item of this query answers to `name` or none in scope does,
+    /// and for a wildcard with options.
+    pub(crate) fn outer_wildcard_columns(
+        &self,
+        name: &ObjectName,
+        options: Option<&WildcardAdditionalOptions>,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Vec<Expr>>> {
+        if options.is_some_and(selects_among_columns) {
+            return Ok(None);
+        }
+        let relation = self.object_name_to_table_reference(name.clone())?;
+        if relation
+            .catalog()
+            .is_some_and(|catalog| !self.context_provider.names_current_catalog(catalog))
+        {
+            return Ok(None);
+        }
+        for scope in planner_context.name_scopes(schema) {
+            if scope.level.is_none() {
+                if self.scope_answers(&relation, &scope)? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if let Some((_, members)) = self.whole_row_members(&relation, &scope)? {
+                return Ok(Some(
+                    members
+                        .into_iter()
+                        .map(|(qualifier, field)| {
+                            planner_context
+                                .column_of_scope(&scope, qualifier, field)
+                                .alias(field.name())
+                        })
+                        .collect(),
+                ));
+            }
+        }
+        Ok(None)
     }
 
     /// The record variable a two-part name's qualifier names when the record
@@ -439,15 +483,22 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<Option<Expr>> {
-        let Some((scope, outer, (qualifier, members))) =
-            Self::relation_in_scope(relation, schema, planner_context)?
+        let Some((scope, (qualifier, members))) =
+            self.relation_in_scope(relation, schema, planner_context)?
         else {
             return Ok(None);
         };
+        let column = |field_qualifier: Option<&TableReference>, field: &FieldRef| {
+            planner_context.column_of_scope(&scope, field_qualifier, field)
+        };
         if let [(field_qualifier, field)] = members.as_slice()
-            && planner_context.is_scalar_function_relation(qualifier, field.name(), outer)
+            && planner_context.is_scalar_function_relation(
+                qualifier,
+                field.name(),
+                scope.level.is_some(),
+            )
         {
-            return Ok(Some(scope_column(*field_qualifier, field, outer)));
+            return Ok(Some(column(*field_qualifier, field)));
         }
         let Some(named_struct) = self.context_provider.get_function_meta("named_struct")
         else {
@@ -458,7 +509,7 @@ impl SqlToRel<'_> {
             .flat_map(|(field_qualifier, field)| {
                 [
                     Expr::Literal(ScalarValue::Utf8(Some(field.name().clone())), None),
-                    scope_column(field_qualifier, field, outer),
+                    column(field_qualifier, field),
                 ]
             })
             .collect();
@@ -470,12 +521,12 @@ impl SqlToRel<'_> {
         // An outer join leaves the relation's row-presence column NULL on
         // exactly the rows it null-extends, where the whole-row value is
         // NULL rather than a record of NULL fields.
-        let record = match row_presence_field(scope, qualifier) {
+        let record = match row_presence_field(scope.schema, qualifier) {
             Some((field_qualifier, field)) if field.is_nullable() => {
                 Expr::Case(Case::new(
                     None,
                     vec![(
-                        Box::new(scope_column(field_qualifier, field, outer).is_not_null()),
+                        Box::new(column(field_qualifier, field).is_not_null()),
                         Box::new(record),
                     )],
                     None,
@@ -486,9 +537,9 @@ impl SqlToRel<'_> {
         self.context_provider
             .plan_whole_row_reference(
                 qualifier,
-                planner_context.whole_row_source(qualifier),
+                scope.range_variables.whole_row_source(qualifier),
                 record,
-                scope,
+                scope.schema,
             )
             .map(Some)
     }
@@ -517,8 +568,8 @@ impl SqlToRel<'_> {
         {
             return self.pl_record_columns(relation).map(record_columns);
         }
-        let Some((_, outer, (_, members))) =
-            Self::relation_in_scope(relation, schema, planner_context)?
+        let Some((scope, (_, members))) =
+            self.relation_in_scope(relation, schema, planner_context)?
         else {
             return self.pl_record_columns(relation).map(record_columns);
         };
@@ -535,61 +586,70 @@ impl SqlToRel<'_> {
             members
                 .into_iter()
                 .map(|(field_qualifier, field)| {
-                    scope_column(field_qualifier, field, outer)
+                    planner_context.column_of_scope(&scope, field_qualifier, field)
                 })
                 .collect(),
         ))
     }
 
+    /// [`Self::relation_columns`] of the relation `relation.*` names in a row
+    /// constructor.
+    pub(super) fn columns_of_relation(
+        &self,
+        relation: &ObjectName,
+        schema: &DFSchema,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Vec<Expr>>> {
+        let relation = self.object_name_to_table_reference(relation.clone())?;
+        self.relation_columns(&relation, schema, planner_context)
+    }
+
     /// The FROM item `relation` names, looked up in `schema`, then in the
-    /// enclosing queries' FROM clauses, innermost first: the schema of the
-    /// scope that holds it, whether that scope is an enclosing query's, and
-    /// the columns its whole-row value holds. `None` when no FROM item in
-    /// scope has the name.
+    /// enclosing queries' FROM clauses, innermost first: the query that has
+    /// it, and the columns its whole-row value holds. `None` when no FROM
+    /// item in scope has the name.
     fn relation_in_scope<'a>(
+        &self,
         relation: &TableReference,
         schema: &'a DFSchema,
         planner_context: &'a PlannerContext,
-    ) -> Result<Option<(&'a DFSchema, bool, WholeRowMembers<'a>)>> {
-        if let Some(members) = Self::whole_row_members(relation, schema)? {
-            return Ok(Some((schema, false, members)));
-        }
-        for outer in planner_context.outer_query_schema_stack().iter().rev() {
-            let outer: &DFSchema = outer;
-            if let Some(members) = Self::whole_row_members(relation, outer)? {
-                return Ok(Some((outer, true, members)));
+    ) -> Result<Option<(NameScope<'a>, WholeRowMembers<'a>)>> {
+        for scope in planner_context.name_scopes(schema) {
+            if let Some(members) = self.whole_row_members(relation, &scope)? {
+                return Ok(Some((scope, members)));
             }
         }
         Ok(None)
     }
 
-    /// The relation of `schema` that `relation` names, with the columns its
+    /// The relation of `scope` that `relation` names, with the columns its
     /// whole-row value holds, or `None` when the name matches no relation.
     fn whole_row_members<'a>(
+        &self,
         relation: &TableReference,
-        schema: &'a DFSchema,
+        scope: &NameScope<'a>,
     ) -> Result<Option<WholeRowMembers<'a>>> {
-        let mut qualifiers = schema.iter().filter_map(|(qualifier, _)| {
-            qualifier.filter(|qualifier| {
-                qualifier.table() == relation.table()
-                    && relation
-                        .schema()
-                        .is_none_or(|schema| qualifier.schema() == Some(schema))
-                    && relation
-                        .catalog()
-                        .is_none_or(|catalog| qualifier.catalog() == Some(catalog))
-            })
-        });
-        let Some(qualifier) = qualifiers.next() else {
+        let mut named: Option<&'a TableReference> = None;
+        for (qualifier, _) in scope.schema.iter() {
+            let Some(qualifier) = qualifier.filter(|found| named != Some(*found)) else {
+                continue;
+            };
+            if !self.names_range_variable(relation, qualifier, scope.range_variables)? {
+                continue;
+            }
+            if named.is_some() {
+                return Err(datafusion_common::sqlstate_datafusion_err(
+                    "42P09",
+                    format!("table reference \"{relation}\" is ambiguous"),
+                ));
+            }
+            named = Some(qualifier);
+        }
+        let Some(qualifier) = named else {
             return Ok(None);
         };
-        if qualifiers.any(|candidate| candidate != qualifier) {
-            return Err(datafusion_common::sqlstate_datafusion_err(
-                "42P09",
-                format!("table reference \"{relation}\" is ambiguous"),
-            ));
-        }
-        let members = schema
+        let members = scope
+            .schema
             .iter()
             .filter(|(field_qualifier, field)| {
                 *field_qualifier == Some(qualifier)
@@ -600,6 +660,67 @@ impl SqlToRel<'_> {
             })
             .collect();
         Ok(Some((qualifier, members)))
+    }
+
+    /// Whether a reference qualified by `relation` names the FROM item whose
+    /// range variable is `range_variable`, of which `range_variables` holds
+    /// what is recorded: by its name, and, when the reference names a schema,
+    /// as the relation's own name in that schema. The target of a write and a
+    /// view go by the bare name the statement gave them, and the provider
+    /// tells the schema it found them in.
+    pub(crate) fn names_range_variable(
+        &self,
+        relation: &TableReference,
+        range_variable: &TableReference,
+        range_variables: &RangeVariables,
+    ) -> Result<bool> {
+        if relation.table() != range_variable.table() {
+            return Ok(false);
+        }
+        let Some(schema) = relation.schema() else {
+            return Ok(true);
+        };
+        let of_another_catalog = relation
+            .catalog()
+            .zip(range_variable.catalog())
+            .is_some_and(|(written, found)| written != found);
+        if of_another_catalog
+            || !range_variables.names_relation_by_its_name(range_variable)
+        {
+            return Ok(false);
+        }
+        if let Some(found) = range_variable.schema() {
+            return Ok(found == schema);
+        }
+        let found = match range_variables.whole_row_source(range_variable) {
+            Some(WholeRowSource::Relation(named)) if named.schema().is_none() => {
+                self.context_provider.relation_schema(named)?
+            }
+            Some(WholeRowSource::Relation(named) | WholeRowSource::RowOf(named)) => {
+                named.schema().map(str::to_owned)
+            }
+            _ => None,
+        };
+        Ok(found.is_none_or(|found| found == schema))
+    }
+
+    /// Whether a FROM item of `scope` answers to the qualifier `relation`
+    /// ([`Self::names_range_variable`]).
+    fn scope_answers(
+        &self,
+        relation: &TableReference,
+        scope: &NameScope<'_>,
+    ) -> Result<bool> {
+        for range_variable in range_variables(scope.schema) {
+            if self.names_range_variable(
+                relation,
+                &range_variable,
+                scope.range_variables,
+            )? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// PostgreSQL's `errorMissingRTE` for a reference qualified by
@@ -621,29 +742,19 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &PlannerContext,
     ) -> Result<()> {
-        let visible: Vec<&DFSchema> = std::iter::once(schema)
-            .chain(
-                planner_context
-                    .outer_query_schema_stack()
-                    .iter()
-                    .rev()
-                    .map(Arc::as_ref),
-            )
-            .collect();
-        if visible.iter().any(|scope| {
-            range_variables(scope).iter().any(|range_variable| {
-                reference_names_range_variable(relation, range_variable, planner_context)
-            })
-        }) {
-            return Ok(());
+        for scope in planner_context.name_scopes(schema) {
+            if self.scope_answers(relation, &scope)? {
+                return Ok(());
+            }
         }
         // The relation the reference names, when the catalog resolves it.
         let resolved = self
             .context_provider
             .resolve_table_reference(relation.clone())?;
-        let names_source = |range_variable: &TableReference| {
+        let names_source = |range_variable: &TableReference, scope: &NameScope<'_>| {
             resolved.schema().is_some()
-                && planner_context
+                && scope
+                    .range_variables
                     .whole_row_source(range_variable)
                     .is_some_and(|source| {
                         matches!(source, WholeRowSource::Relation(source)
@@ -653,14 +764,19 @@ impl SqlToRel<'_> {
                     })
         };
         let siblings = planner_context.outer_from_schema();
-        let scopes = visible
-            .iter()
-            .map(|scope| (*scope, true))
-            .chain(siblings.as_deref().map(|scope| (scope, false)));
+        let siblings = siblings.as_deref().map(|schema| NameScope {
+            schema,
+            range_variables: planner_context.range_variables(),
+            level: None,
+        });
+        let scopes = planner_context
+            .name_scopes(schema)
+            .map(|scope| (scope, true))
+            .chain(siblings.map(|scope| (scope, false)));
         for (scope, reachable) in scopes {
-            for range_variable in range_variables(scope) {
+            for range_variable in range_variables(scope.schema) {
                 if range_variable.table() != relation.table()
-                    && !names_source(&range_variable)
+                    && !names_source(&range_variable, &scope)
                 {
                     continue;
                 }
@@ -678,7 +794,7 @@ impl SqlToRel<'_> {
                     )
                 };
                 if reachable
-                    && planner_context.is_relation_alias(&range_variable)
+                    && scope.range_variables.is_relation_alias(&range_variable)
                     && range_variable.table() != relation.table()
                 {
                     return Err(refused(
@@ -865,15 +981,14 @@ impl SqlToRel<'_> {
                         // The select list and ORDER BY of a MODEL query block
                         // read the model's columns, which no FROM item of the
                         // block qualifies (ORA-00984).
-                        let names_block_item = |item: &TableReference| {
-                            reference_names_range_variable(relation, item, planner_context)
-                        };
-                        if planner_context
-                            .model_block_relations()
-                            .iter()
-                            .any(names_block_item)
-                        {
-                            return Err(column_not_allowed());
+                        for item in planner_context.model_block_relations() {
+                            if self.names_range_variable(
+                                relation,
+                                item,
+                                planner_context.range_variables(),
+                            )? {
+                                return Err(column_not_allowed());
+                            }
                         }
                         self.check_from_entry_reference(
                             relation,
@@ -889,7 +1004,7 @@ impl SqlToRel<'_> {
                         // column: PostgreSQL's `errorMissingColumn` (42703)
                         // against that level's columns.
                         if let Some(level) =
-                            enclosing_level_naming(relation, schema, planner_context)
+                            self.enclosing_level_naming(relation, schema, planner_context)?
                         {
                             let mut column =
                                 Column::new(Some(relation.clone()), column_name.clone());
@@ -938,24 +1053,10 @@ impl SqlToRel<'_> {
     ) -> Option<Vec<String>> {
         // A name another database's part refuses is in scope: resolving it
         // gives the refusal.
-        let names_field = |candidate: &[String], scope: &DFSchema| {
-            !matches!(
-                search_dfschema(
-                    candidate,
-                    None,
-                    scope,
-                    planner_context,
-                    self.context_provider,
-                ),
-                Ok(None)
-            )
-        };
         let in_scope = |candidate: &[String]| {
-            names_field(candidate, schema)
-                || planner_context
-                    .outer_query_schema_stack()
-                    .iter()
-                    .any(|outer| names_field(candidate, outer))
+            planner_context.name_scopes(schema).any(|scope| {
+                !matches!(self.search_scope(candidate, None, &scope), Ok(None))
+            })
         };
         // The schema is the first part of `schema.relation.column` and the
         // second of `catalog.schema.relation.column`.
@@ -994,16 +1095,13 @@ impl SqlToRel<'_> {
             ids = aliased;
         }
 
-        let needs_provider_name = matches!(
-            search_dfschema(
-                &ids,
-                ids_span,
-                schema,
-                planner_context,
-                self.context_provider,
-            ),
-            Ok(None)
-        );
+        let own = NameScope {
+            schema,
+            range_variables: planner_context.range_variables(),
+            level: None,
+        };
+        let needs_provider_name =
+            matches!(self.search_scope(&ids, ids_span, &own), Ok(None));
         if needs_provider_name
             && let Some(last) = ids.last_mut()
             && let Some(provider_name) = provider_column_name
@@ -1014,14 +1112,7 @@ impl SqlToRel<'_> {
             let resolved = self.relation_column_in_scope(&ids, ids_span, schema, planner_context)?;
             return Ok((resolved, ids));
         }
-        let search_result = search_dfschema(
-            &ids,
-            ids_span,
-            schema,
-            planner_context,
-            self.context_provider,
-        )?;
-        let resolved = match search_result {
+        let resolved = match self.search_scope(&ids, ids_span, &own)? {
             // Found matching field with spare identifier(s) for nested field(s) in structure
             Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
                 // A name written `relation.column` is that relation's
@@ -1030,16 +1121,12 @@ impl SqlToRel<'_> {
                 // same name as the relation: a relation ranks above a
                 // column's field.
                 if ids.len() - nested_names.len() == 1
-                    && let Some(reference) = outer_relation_reference(
-                        &ids,
-                        ids_span,
-                        planner_context,
-                        self.context_provider,
-                    )?
+                    && let Some(reference) =
+                        self.outer_relation_reference(&ids, ids_span, planner_context)?
                 {
                     return Ok((Some(reference), ids));
                 }
-                refuse_ambiguous_column(qualifier, field.name(), planner_context)?;
+                refuse_ambiguous_column(qualifier, field.name(), own.range_variables)?;
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 // A planner that recognizes the value but not the field
                 // names the missing field; only a planner that declines
@@ -1056,7 +1143,7 @@ impl SqlToRel<'_> {
             }
             // Found matching field with no spare identifier(s)
             Some((field, qualifier, _nested_names)) => {
-                refuse_ambiguous_column(qualifier, field.name(), planner_context)?;
+                refuse_ambiguous_column(qualifier, field.name(), own.range_variables)?;
                 let mut column = Column::from((qualifier, field));
                 if self.options.collect_spans
                     && let Some(span) = ids_span
@@ -1074,14 +1161,8 @@ impl SqlToRel<'_> {
                 // Check the outer query schema stack (supports multi-level correlation)
                 // Search from innermost to outermost ancestor
                 let mut outer_reference = None;
-                for outer in planner_context.outer_query_schema_stack().iter().rev() {
-                    match search_dfschema(
-                        &ids,
-                        ids_span,
-                        outer,
-                        planner_context,
-                        self.context_provider,
-                    )? {
+                for scope in planner_context.enclosing_name_scopes() {
+                    match self.search_scope(&ids, ids_span, &scope)? {
                         // Found matching field with spare identifier(s) for nested field(s) in structure
                         Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
                             // Nested outer-reference fields are rejected by the current expression carrier.
@@ -1095,13 +1176,12 @@ impl SqlToRel<'_> {
                             refuse_ambiguous_column(
                                 qualifier,
                                 field.name(),
-                                planner_context,
+                                scope.range_variables,
                             )?;
                             // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
-                            outer_reference = Some(Expr::OuterReferenceColumn(
-                                Arc::clone(field),
-                                Column::from((qualifier, field)),
-                            ));
+                            outer_reference = Some(
+                                planner_context.column_of_scope(&scope, qualifier, field),
+                            );
                             break;
                         }
                         // Found no matching field in this level, continue to next ancestor
@@ -1120,7 +1200,7 @@ impl SqlToRel<'_> {
     /// qualifier names in the innermost query level that has one, read as an
     /// outer reference from an enclosing level. A qualifier naming a schema
     /// names a relation by its own name, never an alias
-    /// ([`search_dfschema`]). The name never reads a field of a column, which
+    /// ([`Self::search_scope`]). The name never reads a field of a column, which
     /// is written `(column).field`: `t.c.f` is the column `f` of a relation
     /// `c` in schema `t`. A catalog other than the current database is
     /// refused before any relation is looked for (0A000), and a name of more
@@ -1151,35 +1231,36 @@ impl SqlToRel<'_> {
         let (Some(relation), column) = form_identifier(ids)? else {
             return internal_err!("a qualified name has no qualifier: {ids:?}");
         };
-        let levels = std::iter::once((schema, false)).chain(
-            planner_context
-                .outer_query_schema_stack()
-                .iter()
-                .rev()
-                .map(|outer| (outer.as_ref(), true)),
-        );
-        for (scope, outer) in levels {
+        for scope in planner_context.name_scopes(schema) {
             // `refnameNamespaceItem`: the FROM items of the innermost level
             // that has one of the qualifier's name, which must be one.
-            let mut named = range_variables(scope).into_iter().filter(|range_variable| {
-                reference_names_range_variable(&relation, range_variable, planner_context)
-            });
-            let Some(range_variable) = named.next() else {
+            let mut named = None;
+            for range_variable in range_variables(scope.schema) {
+                if !self.names_range_variable(
+                    &relation,
+                    &range_variable,
+                    scope.range_variables,
+                )? {
+                    continue;
+                }
+                if named.is_some() {
+                    return Err(datafusion_common::sqlstate_datafusion_err(
+                        "42P09",
+                        format!("table reference \"{}\" is ambiguous", relation.table()),
+                    )
+                    .with_diagnostic(Diagnostic::new_error(
+                        format!("table reference \"{}\" is ambiguous", relation.table()),
+                        ids_span,
+                    )));
+                }
+                named = Some(range_variable);
+            }
+            let Some(range_variable) = named else {
                 continue;
             };
-            if named.next().is_some() {
-                return Err(datafusion_common::sqlstate_datafusion_err(
-                    "42P09",
-                    format!("table reference \"{}\" is ambiguous", relation.table()),
-                )
-                .with_diagnostic(Diagnostic::new_error(
-                    format!("table reference \"{}\" is ambiguous", relation.table()),
-                    ids_span,
-                )));
-            }
             // The column is that item's or none: a level further out is not
             // searched once the qualifier has named an item.
-            let mut columns = scope.iter().filter(|(qualifier, field)| {
+            let mut columns = scope.schema.iter().filter(|(qualifier, field)| {
                 *qualifier == Some(&range_variable) && field.name() == column
             });
             let Some((qualifier, field)) = columns.next() else {
@@ -1191,19 +1272,131 @@ impl SqlToRel<'_> {
                     format!("column reference \"{column}\" is ambiguous"),
                 ));
             }
-            refuse_ambiguous_column(qualifier, column.as_str(), planner_context)?;
-            let mut column = Column::from((qualifier, field));
-            if !outer
+            refuse_ambiguous_column(qualifier, column.as_str(), scope.range_variables)?;
+            let mut read = planner_context.column_of_scope(&scope, qualifier, field);
+            if let Expr::Column(column) = &mut read
                 && self.options.collect_spans
                 && let Some(span) = ids_span
             {
                 column.spans_mut().add_span(span);
             }
-            return Ok(Some(if outer {
-                Expr::OuterReferenceColumn(Arc::clone(field), column)
-            } else {
-                Expr::Column(column)
-            }));
+            return Ok(Some(read));
+        }
+        Ok(None)
+    }
+
+    /// The outer reference `ids` names when an enclosing query's schema holds
+    /// the column it spells as `relation.column`, searched from the innermost
+    /// query outward. A match that reads a nested field of a column does not
+    /// count.
+    ///
+    /// # Errors
+    /// As [`Self::search_scope`].
+    fn outer_relation_reference(
+        &self,
+        ids: &[String],
+        ids_span: Option<Span>,
+        planner_context: &PlannerContext,
+    ) -> Result<Option<Expr>> {
+        for scope in planner_context.enclosing_name_scopes() {
+            if let Some((field, Some(qualifier), nested_names)) =
+                self.search_scope(ids, ids_span, &scope)?
+                && nested_names.is_empty()
+            {
+                refuse_ambiguous_column(
+                    Some(qualifier),
+                    field.name(),
+                    scope.range_variables,
+                )?;
+                return Ok(Some(planner_context.column_of_scope(
+                    &scope,
+                    Some(qualifier),
+                    field,
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The field of `scope` the identifiers `ids` name, with its qualifier and
+    /// the nested field names that follow it. A schema-qualified reference
+    /// (`schema.table.column`) names only a FROM item that the relation's own
+    /// name stands for, never an alias, a CTE or a derived table, whatever its
+    /// name ([`Self::names_range_variable`]). A catalog written before the
+    /// schema names the database the statement runs in, in whichever spelling
+    /// the provider admits
+    /// ([`ContextProvider::names_current_catalog`]).
+    ///
+    /// # Errors
+    /// 0A000 when `ids`, written at `ids_span`, reach a FROM item only as
+    /// another database's.
+    ///
+    /// [`ContextProvider::names_current_catalog`]: crate::planner::ContextProvider::names_current_catalog
+    fn search_scope<'ids, 'schema>(
+        &self,
+        ids: &'ids [String],
+        ids_span: Option<Span>,
+        scope: &NameScope<'schema>,
+    ) -> Result<
+        Option<(
+            &'schema FieldRef,
+            Option<&'schema TableReference>,
+            &'ids [String],
+        )>,
+    > {
+        let schema: &'schema DFSchema = scope.schema;
+        let mut names_other_database = false;
+        for (qualifier, column, nested_names) in generate_schema_search_terms(ids) {
+            let (catalog, qualifier) = match qualifier {
+                Some(TableReference::Full {
+                    catalog,
+                    schema,
+                    table,
+                }) => (
+                    Some(catalog),
+                    Some(TableReference::Partial { schema, table }),
+                ),
+                other => (None, other),
+            };
+            let Ok((found, field)) =
+                schema.qualified_field_with_name(qualifier.as_ref(), column)
+            else {
+                continue;
+            };
+            if let Some(written) = &qualifier
+                && written.schema().is_some()
+                && let Some(found) = found
+                && !self.names_range_variable(written, found, scope.range_variables)?
+            {
+                continue;
+            }
+            if catalog.is_some_and(|catalog| {
+                !self.context_provider.names_current_catalog(&catalog)
+            }) {
+                names_other_database = true;
+                continue;
+            }
+            return Ok(Some((field, found, nested_names)));
+        }
+        if names_other_database {
+            return Err(cross_database_reference_error(ids, ids_span));
+        }
+        Ok(None)
+    }
+
+    /// The columns of the innermost enclosing query whose FROM items answer to
+    /// the qualifier `relation` when no FROM item of this level (`schema`)
+    /// does; `None` when this level answers to it or no level does.
+    fn enclosing_level_naming<'a>(
+        &self,
+        relation: &TableReference,
+        schema: &'a DFSchema,
+        planner_context: &'a PlannerContext,
+    ) -> Result<Option<&'a DFSchema>> {
+        for scope in planner_context.name_scopes(schema) {
+            if self.scope_answers(relation, &scope)? {
+                return Ok(scope.level.map(|_| scope.schema));
+            }
         }
         Ok(None)
     }
@@ -1272,6 +1465,15 @@ impl SqlToRel<'_> {
     }
 }
 
+/// Whether the options of a wildcard select among the columns it lists, or name
+/// or compute one anew.
+fn selects_among_columns(options: &WildcardAdditionalOptions) -> bool {
+    options.opt_except.is_some()
+        || options.opt_replace.is_some()
+        || options.opt_ilike.is_some()
+        || options.opt_rename.is_some()
+}
+
 // (relation, column name)
 fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String)> {
     match idents.len() {
@@ -1336,10 +1538,10 @@ fn has_bare_column(scope: &DFSchema, name: &str) -> bool {
 fn refuse_ambiguous_column(
     relation: Option<&TableReference>,
     name: &str,
-    planner_context: &PlannerContext,
+    range_variables: &RangeVariables,
 ) -> Result<()> {
     match relation {
-        Some(relation) if planner_context.names_ambiguous_column(relation, name) => {
+        Some(relation) if range_variables.names_ambiguous_column(relation, name) => {
             Err(ambiguous_column_error(name))
         }
         _ => Ok(()),
@@ -1391,95 +1593,6 @@ fn missing_record_field_error(record: &str, field: &str, span: Option<Span>) -> 
         function_call: None,
     }))
     .with_diagnostic(diagnostic)
-}
-
-/// The outer reference `ids` names when an enclosing query's schema holds the
-/// column it spells as `relation.column`, searched from the innermost query
-/// outward. A match that reads a nested field of a column does not count.
-///
-/// # Errors
-/// As [`search_dfschema`].
-fn outer_relation_reference(
-    ids: &[String],
-    ids_span: Option<Span>,
-    planner_context: &PlannerContext,
-    provider: &dyn ContextProvider,
-) -> Result<Option<Expr>> {
-    for outer in planner_context.outer_query_schema_stack().iter().rev() {
-        if let Some((field, Some(qualifier), nested_names)) =
-            search_dfschema(ids, ids_span, outer, planner_context, provider)?
-            && nested_names.is_empty()
-        {
-            refuse_ambiguous_column(Some(qualifier), field.name(), planner_context)?;
-            return Ok(Some(Expr::OuterReferenceColumn(
-                Arc::clone(field),
-                Column::from((Some(qualifier), field)),
-            )));
-        }
-    }
-    Ok(None)
-}
-
-/// The field of `schema` the identifiers `ids` name, with its qualifier and
-/// the nested field names that follow it. A schema-qualified reference
-/// (`schema.table.column`) names only a FROM item that the relation's own
-/// name stands for, never an alias, a CTE or a derived table, whatever its
-/// name ([`PlannerContext::names_relation_by_its_name`]). A catalog written
-/// before the schema names the database the statement runs in, in whichever
-/// spelling `provider` admits
-/// ([`ContextProvider::names_current_catalog`]).
-///
-/// # Errors
-/// 0A000 when `ids`, written at `ids_span`, reach a FROM item only as another
-/// database's.
-fn search_dfschema<'ids, 'schema>(
-    ids: &'ids [String],
-    ids_span: Option<Span>,
-    schema: &'schema DFSchema,
-    planner_context: &PlannerContext,
-    provider: &dyn ContextProvider,
-) -> Result<
-    Option<(
-        &'schema FieldRef,
-        Option<&'schema TableReference>,
-        &'ids [String],
-    )>,
-> {
-    let mut names_other_database = false;
-    let found = generate_schema_search_terms(ids).find_map(
-        |(qualifier, column, nested_names)| {
-            let (catalog, qualifier) = match qualifier {
-                Some(TableReference::Full {
-                    catalog,
-                    schema,
-                    table,
-                }) => (
-                    Some(catalog),
-                    Some(TableReference::Partial { schema, table }),
-                ),
-                other => (None, other),
-            };
-            let (found, field) = schema
-                .qualified_field_with_name(qualifier.as_ref(), column)
-                .ok()?;
-            if qualifier.as_ref().is_some_and(|written| written.schema().is_some())
-                && found.is_some_and(|found| {
-                    !planner_context.names_relation_by_its_name(found)
-                })
-            {
-                return None;
-            }
-            if catalog.is_some_and(|catalog| !provider.names_current_catalog(&catalog)) {
-                names_other_database = true;
-                return None;
-            }
-            Some((field, found, nested_names))
-        },
-    );
-    if found.is_none() && names_other_database {
-        return Err(cross_database_reference_error(ids, ids_span));
-    }
-    Ok(found)
 }
 
 /// PostgreSQL's refusal (0A000) of the column reference `ids`, written at
@@ -1563,49 +1676,6 @@ fn range_variables(scope: &DFSchema) -> Vec<TableReference> {
     seen
 }
 
-/// Whether a reference qualified by `relation` names the FROM item whose
-/// range variable is `range_variable`: by its name, and, when the reference
-/// names a schema, as the relation's own name in that schema.
-/// The innermost enclosing query level whose FROM items answer to the
-/// qualifier `relation` when no FROM item of this level (`schema`) does;
-/// `None` when this level answers to it or no level does.
-fn enclosing_level_naming<'a>(
-    relation: &TableReference,
-    schema: &DFSchema,
-    planner_context: &'a PlannerContext,
-) -> Option<&'a DFSchema> {
-    let names = |scope: &DFSchema| {
-        range_variables(scope).iter().any(|range_variable| {
-            reference_names_range_variable(relation, range_variable, planner_context)
-        })
-    };
-    if names(schema) {
-        return None;
-    }
-    planner_context
-        .outer_query_schema_stack()
-        .iter()
-        .rev()
-        .map(Arc::as_ref)
-        .find(|outer| names(outer))
-}
-
-fn reference_names_range_variable(
-    relation: &TableReference,
-    range_variable: &TableReference,
-    planner_context: &PlannerContext,
-) -> bool {
-    relation.table() == range_variable.table()
-        && (relation.schema().is_none()
-            || planner_context.names_relation_by_its_name(range_variable)
-                && range_variable
-                    .schema()
-                    .is_none_or(|schema| relation.schema() == Some(schema))
-                && relation.catalog().is_none_or(|catalog| {
-                    range_variable.catalog().is_none_or(|found| found == catalog)
-                }))
-}
-
 // Possibilities we search with, in order from top to bottom for each len:
 //
 // len = 2:
@@ -1649,21 +1719,6 @@ fn generate_schema_search_terms(
         let (relation, column_name) = form_identifier(qualifier_and_column).unwrap();
         (relation, column_name, &ids[nested_names_index..])
     })
-}
-
-/// The column `field` of a FROM item in scope, read as a reference to the
-/// enclosing query when `outer`.
-fn scope_column(
-    qualifier: Option<&TableReference>,
-    field: &FieldRef,
-    outer: bool,
-) -> Expr {
-    let column = Column::from((qualifier, field));
-    if outer {
-        Expr::OuterReferenceColumn(Arc::clone(field), column)
-    } else {
-        Expr::Column(column)
-    }
 }
 
 #[cfg(test)]

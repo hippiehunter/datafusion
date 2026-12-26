@@ -116,8 +116,14 @@ impl SqlToRel<'_> {
                     });
                     continue;
                 }
-                let planned =
-                    self.sql_to_expr_ref(value, &row_schema, planner_context)?;
+                let planned = self.plan_without_calls_over_rows(
+                    "VALUES",
+                    &row_schema,
+                    planner_context,
+                    |planner_context| {
+                        self.sql_to_expr_ref(value, &row_schema, planner_context)
+                    },
+                )?;
                 exprs.push(written_type_kept(value, planned));
             }
             let exprs = match &assembly {

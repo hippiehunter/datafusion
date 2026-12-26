@@ -1059,12 +1059,36 @@ impl LogicalPlanBuilder {
         sorts: impl IntoIterator<Item = impl Into<SortExpr>> + Clone,
         fetch: Option<usize>,
     ) -> Result<Self> {
+        self.sorted(sorts, Vec::new(), fetch)
+    }
+
+    /// [`Self::sort`] by keys whose subqueries read `columns` of the sorted
+    /// rows through outer references. As with a column a key reads itself, one
+    /// the input does not output is added to its projections and dropped
+    /// above the sort.
+    pub fn sort_with_subquery_reads(
+        self,
+        sorts: impl IntoIterator<Item = impl Into<SortExpr>> + Clone,
+        columns: Vec<Column>,
+    ) -> Result<Self> {
+        self.sorted(sorts, columns, None)
+    }
+
+    fn sorted(
+        self,
+        sorts: impl IntoIterator<Item = impl Into<SortExpr>> + Clone,
+        read_by_subqueries: Vec<Column>,
+        fetch: Option<usize>,
+    ) -> Result<Self> {
         let sorts = rewrite_sort_cols_by_aggs(sorts, &self.plan)?;
 
         let schema = self.plan.schema();
 
         // Collect sort columns that are missing in the input plan's schema
-        let mut missing_cols: IndexSet<Column> = IndexSet::new();
+        let mut missing_cols: IndexSet<Column> = read_by_subqueries
+            .into_iter()
+            .filter(|column| !schema.has_column(column))
+            .collect();
         sorts.iter().try_for_each::<_, Result<()>>(|sort| {
             let columns = sort.expr.column_refs();
 

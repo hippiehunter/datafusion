@@ -20,8 +20,8 @@ use sqlparser::ast::{
     GeneratedAs, GeneratedExpressionMode, IdentityPropertyFormatKind,
     IdentityPropertyKind,
 };
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::vec;
@@ -43,6 +43,7 @@ use datafusion_common::{
     DFSchemaRef, Diagnostic, SchemaError, field_not_found, internal_err,
     };
 use datafusion_expr::Expr;
+use datafusion_expr::bound_row::{hidden_column, read_hidden_columns};
 use datafusion_expr::logical_plan::builder::projection_output_name;
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 use datafusion_expr::utils::find_column_exprs;
@@ -318,16 +319,8 @@ pub struct PlannerContext {
     /// The range variables an outer join can null-extend that a query reads
     /// as a whole row; each carries a hidden row-presence column.
     null_extended_whole_rows: HashSet<String>,
-    /// What gives each range variable in this query scope its row type. None
-    /// marks an explicitly anonymous source that shadows an outer name.
-    whole_row_sources: HashMap<TableReference, Option<WholeRowSource>>,
-    /// The range variables of base relations that their FROM item names by
-    /// an alias, which hides the relation's own name.
-    aliased_relations: HashSet<TableReference>,
-    /// For each range variable in scope whose FROM item (a derived table or
-    /// a common table expression) gives several columns one name, those
-    /// names: a reference to one is ambiguous (42702).
-    ambiguous_columns: HashMap<TableReference, Vec<String>>,
+    /// What the FROM clauses planned so far record of their range variables.
+    range_variables: Arc<RangeVariables>,
     /// The function relations that return a scalar, by the SELECT whose
     /// FROM clause wrote them.
     scalar_function_relations: ScalarFunctionRelations,
@@ -337,6 +330,14 @@ pub struct PlannerContext {
     /// This enables multi-level correlation where a deeply nested subquery
     /// can reference columns from any ancestor query.
     outer_query_schema_stack: Vec<DFSchemaRef>,
+    /// What is recorded of the range variables of each schema of
+    /// `outer_query_schema_stack`, at its place. A nearer query can have a
+    /// range variable of the same name, of which it records something else.
+    outer_range_variables: Vec<Arc<RangeVariables>>,
+    /// The levels of `outer_query_schema_stack` a query was found to read a
+    /// column of under a name that a query nearer to it has too
+    /// ([`hidden_column`]).
+    hidden_reads: RefCell<BTreeSet<usize>>,
     /// The joined schemas of all FROM clauses planned so far. When planning LATERAL
     /// FROM clauses, this should become a suffix of the `outer_query_schema`.
     outer_from_schema: Option<DFSchemaRef>,
@@ -357,6 +358,12 @@ pub struct PlannerContext {
     /// its own expressions). The enclosing query evaluates them alongside
     /// its own aggregates; the subquery reads each as an outer reference.
     outer_level_aggregates: Vec<(usize, Expr)>,
+    /// Whether a row compared with a sub-select is planned as the call that
+    /// stands for it until its query level is complete
+    /// ([`crate::row_sublink`]), rather than as its subquery.
+    keeps_row_sublinks: bool,
+    /// Whether such a call was planned since the statement began.
+    kept_row_sublink: bool,
     /// Whether the planner is inside a GRAPH_TABLE's MATCH or COLUMNS
     /// clause, where the graph functions (`MATCHNUM`, `ELEMENT_NUMBER`) are
     /// in scope.
@@ -401,6 +408,77 @@ pub struct PlannerContext {
     /// START WITH / CONNECT BY: what its hierarchical operators and
     /// pseudocolumns plan as in the clause being planned.
     pub(crate) hierarchy: Option<Box<crate::select::connect_by::HierarchyScope>>,
+}
+
+/// What is recorded of the range variables in scope beside the columns each
+/// has. A query is planned over a copy of what the query around it recorded,
+/// in which its own range variables take the place of those of their names.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RangeVariables {
+    /// What gives each range variable its row type. None marks an explicitly
+    /// anonymous source that shadows an outer name.
+    whole_row_sources: HashMap<TableReference, Option<WholeRowSource>>,
+    /// The range variables of base relations that their FROM item names by
+    /// an alias, which hides the relation's own name.
+    aliased_relations: HashSet<TableReference>,
+    /// For each range variable whose FROM item (a derived table or a common
+    /// table expression) gives several columns one name, those names: a
+    /// reference to one is ambiguous (42702).
+    ambiguous_columns: HashMap<TableReference, Vec<String>>,
+}
+
+impl RangeVariables {
+    pub(super) fn whole_row_source(
+        &self,
+        relation: &TableReference,
+    ) -> Option<&WholeRowSource> {
+        self.whole_row_sources
+            .get(relation)
+            .and_then(Option::as_ref)
+    }
+
+    /// Whether `relation`, a range variable of the query these are of, is a
+    /// relation's own name rather than an alias, a CTE's name or a derived
+    /// table's: only such a range variable answers to a schema-qualified
+    /// reference (`schema.table.column`), as in PostgreSQL. A range variable
+    /// nothing is recorded about is taken as a relation's name.
+    pub(crate) fn names_relation_by_its_name(&self, relation: &TableReference) -> bool {
+        !self.aliased_relations.contains(relation)
+            && match self.whole_row_sources.get(relation) {
+                None => true,
+                Some(Some(
+                    WholeRowSource::Relation(named) | WholeRowSource::RowOf(named),
+                )) => named.table() == relation.table(),
+                Some(_) => false,
+            }
+    }
+
+    /// Whether the FROM clause wrote `relation` as an alias of a base relation.
+    pub(crate) fn is_relation_alias(&self, relation: &TableReference) -> bool {
+        self.aliased_relations.contains(relation)
+    }
+
+    /// Whether `name` is one of the column names the FROM item whose range
+    /// variable is `relation` gives more than one column.
+    pub(crate) fn names_ambiguous_column(
+        &self,
+        relation: &TableReference,
+        name: &str,
+    ) -> bool {
+        self.ambiguous_columns
+            .get(relation)
+            .is_some_and(|names| names.iter().any(|ambiguous| ambiguous == name))
+    }
+}
+
+/// The rows of one query, in which a name is looked up.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NameScope<'a> {
+    pub(crate) schema: &'a DFSchema,
+    pub(crate) range_variables: &'a RangeVariables,
+    /// The place of an enclosing query among those around the one being
+    /// planned, the outermost first; `None` for the one being planned.
+    pub(crate) level: Option<usize>,
 }
 
 /// One window a query level's WINDOW clause defines.
@@ -469,11 +547,11 @@ impl PlannerContext {
             forbidden_subquery_position: None,
             ctes: WithItems::default(),
             null_extended_whole_rows: HashSet::new(),
-            whole_row_sources: HashMap::new(),
-            aliased_relations: HashSet::new(),
-            ambiguous_columns: HashMap::new(),
+            range_variables: Arc::default(),
             scalar_function_relations: ScalarFunctionRelations::default(),
             outer_query_schema_stack: Vec::new(),
+            outer_range_variables: Vec::new(),
+            hidden_reads: RefCell::default(),
             outer_from_schema: None,
             create_table_schema: None,
             values_defaults: None,
@@ -481,6 +559,8 @@ impl PlannerContext {
             next_anonymous_placeholder: Cell::new(1),
             fired_target_reads: Vec::new(),
             outer_level_aggregates: Vec::new(),
+            keeps_row_sublinks: false,
+            kept_row_sublink: false,
             in_graph_table: false,
             in_row_pattern: false,
             model_scope: None,
@@ -634,9 +714,32 @@ impl PlannerContext {
     /// Take over the aggregates `nested`, the context a query inside this
     /// one was planned with, holds for the queries around that query. The
     /// nested context began as a copy of this one, so its list is this
-    /// one's with the nested query's own additions.
+    /// one's with the nested query's own additions. An argument of such an
+    /// aggregate can hold the call a row sublink is kept as.
     pub(crate) fn adopt_outer_level_aggregates(&mut self, nested: &mut PlannerContext) {
         self.outer_level_aggregates = std::mem::take(&mut nested.outer_level_aggregates);
+        self.hidden_reads.swap(&nested.hidden_reads);
+        self.kept_row_sublink |= nested.kept_row_sublink;
+    }
+
+    /// Say whether a row compared with a sub-select is kept as a call
+    /// ([`crate::row_sublink`]) in the expressions planned next, returning
+    /// what held before. What plans them puts its subquery in the place of
+    /// each call once the rows the expressions read are settled.
+    pub(crate) fn set_keeps_row_sublinks(&mut self, keeps: bool) -> bool {
+        std::mem::replace(&mut self.keeps_row_sublinks, keeps)
+    }
+
+    /// Whether the row sublink being planned is kept as a call.
+    pub(crate) fn keep_row_sublink(&mut self) -> bool {
+        self.kept_row_sublink |= self.keeps_row_sublinks;
+        self.keeps_row_sublinks
+    }
+
+    /// Whether an expression planned so far can hold the call of a row
+    /// sublink.
+    pub(crate) fn kept_row_sublink(&self) -> bool {
+        self.kept_row_sublink
     }
 
     /// The aggregates handed to the query at `level`, in order of appearance.
@@ -649,12 +752,46 @@ impl PlannerContext {
         taken.into_iter().map(|(_, aggregate)| aggregate).collect()
     }
 
+    /// Say that `range_variable` qualifies the columns of one row of
+    /// `relation`, which no FROM clause gives
+    /// ([`WholeRowSource::RowOf`]): the row, read as a value, is of the
+    /// relation's row type.
+    pub fn with_row_of(
+        mut self,
+        range_variable: TableReference,
+        relation: TableReference,
+    ) -> Self {
+        self.set_whole_row_source(
+            range_variable,
+            Some(WholeRowSource::RowOf(relation)),
+        );
+        self
+    }
+
     pub(super) fn set_whole_row_source(
         &mut self,
         relation: TableReference,
         source: Option<WholeRowSource>,
     ) {
-        self.whole_row_sources.insert(relation, source);
+        Arc::make_mut(&mut self.range_variables)
+            .whole_row_sources
+            .insert(relation, source);
+    }
+
+    /// Record `range_variable`, the name by which a FROM item or the target of
+    /// a write goes, as that of the base relation `relation`, `aliased` where
+    /// the statement gives it as an alias.
+    pub(super) fn set_base_relation(
+        &mut self,
+        range_variable: TableReference,
+        relation: TableReference,
+        aliased: bool,
+    ) {
+        self.set_relation_alias(range_variable.clone(), aliased);
+        self.set_whole_row_source(
+            range_variable,
+            Some(WholeRowSource::Relation(relation)),
+        );
     }
 
     /// Record that the FROM clause being planned wrote `relation`, a
@@ -720,41 +857,89 @@ impl PlannerContext {
         self.null_extended_whole_rows.contains(relation)
     }
 
-    pub(super) fn whole_row_source(
+    /// What the query being planned records of its range variables.
+    pub(crate) fn range_variables(&self) -> &RangeVariables {
+        &self.range_variables
+    }
+
+    /// The queries a name is looked up in: the one being planned, whose rows
+    /// are of `schema`, then those around it, the nearest first.
+    pub(crate) fn name_scopes<'a>(
+        &'a self,
+        schema: &'a DFSchema,
+    ) -> impl Iterator<Item = NameScope<'a>> {
+        let own = NameScope {
+            schema,
+            range_variables: &self.range_variables,
+            level: None,
+        };
+        std::iter::once(own).chain(self.enclosing_name_scopes())
+    }
+
+    /// The queries around the one being planned, the nearest first.
+    pub(crate) fn enclosing_name_scopes(&self) -> impl Iterator<Item = NameScope<'_>> {
+        self.outer_query_schema_stack
+            .iter()
+            .zip(&self.outer_range_variables)
+            .enumerate()
+            .rev()
+            .map(|(level, (schema, range_variables))| NameScope {
+                schema,
+                range_variables,
+                level: Some(level),
+            })
+    }
+
+    /// The column `field` of the FROM item `qualifier` of `scope`, as the
+    /// query being planned reads it: a column of its own rows, or an outer
+    /// reference. An outer reference is to the nearest enclosing query that
+    /// has the column so named, so one a nearer query has too is told apart
+    /// ([`hidden_column`]) until [`Self::read_hidden_columns`].
+    pub(crate) fn column_of_scope(
         &self,
-        relation: &TableReference,
-    ) -> Option<&WholeRowSource> {
-        self.whole_row_sources
-            .get(relation)
-            .and_then(Option::as_ref)
+        scope: &NameScope<'_>,
+        qualifier: Option<&TableReference>,
+        field: &FieldRef,
+    ) -> Expr {
+        let column = Column::from((qualifier, field));
+        let Some(level) = scope.level else {
+            return Expr::Column(column);
+        };
+        let hidden = self
+            .outer_query_schema_stack
+            .iter()
+            .skip(level + 1)
+            .any(|nearer| nearer.has_column(&column));
+        let column = if hidden {
+            self.hidden_reads.borrow_mut().insert(level);
+            hidden_column(level, &column)
+        } else {
+            column
+        };
+        Expr::OuterReferenceColumn(Arc::clone(field), column)
+    }
+
+    /// `plan`, the complete query that the nearest query around it reads, with
+    /// the columns of that query which [`Self::column_of_scope`] told apart
+    /// under their own names.
+    pub(crate) fn read_hidden_columns(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        match self.outer_query_schema_stack.len().checked_sub(1) {
+            Some(level) if self.hidden_reads.borrow_mut().remove(&level) => {
+                read_hidden_columns(plan, level)
+            }
+            _ => Ok(plan),
+        }
     }
 
     /// Record whether the FROM item whose range variable is `relation`, a
     /// base relation, names it by an alias the FROM clause wrote.
     pub(super) fn set_relation_alias(&mut self, relation: TableReference, aliased: bool) {
+        let range_variables = Arc::make_mut(&mut self.range_variables);
         if aliased {
-            self.aliased_relations.insert(relation);
+            range_variables.aliased_relations.insert(relation);
         } else {
-            self.aliased_relations.remove(&relation);
+            range_variables.aliased_relations.remove(&relation);
         }
-    }
-
-    /// Whether `relation`, a range variable in scope, is a relation's own
-    /// name rather than an alias, a CTE's name or a derived table's: only
-    /// such a range variable answers to a schema-qualified reference
-    /// (`schema.table.column`), as in PostgreSQL. A range variable this
-    /// context recorded nothing about is taken as a relation's name.
-    pub(crate) fn names_relation_by_its_name(&self, relation: &TableReference) -> bool {
-        !self.aliased_relations.contains(relation)
-            && matches!(
-                self.whole_row_sources.get(relation),
-                None | Some(Some(WholeRowSource::Relation(_)))
-            )
-    }
-
-    /// Whether the FROM clause wrote `relation` as an alias of a base relation.
-    pub(crate) fn is_relation_alias(&self, relation: &TableReference) -> bool {
-        self.aliased_relations.contains(relation)
     }
 
     /// Record the column names the FROM item whose range variable is
@@ -766,23 +951,12 @@ impl PlannerContext {
         relation: TableReference,
         names: Vec<String>,
     ) {
+        let range_variables = Arc::make_mut(&mut self.range_variables);
         if names.is_empty() {
-            self.ambiguous_columns.remove(&relation);
+            range_variables.ambiguous_columns.remove(&relation);
         } else {
-            self.ambiguous_columns.insert(relation, names);
+            range_variables.ambiguous_columns.insert(relation, names);
         }
-    }
-
-    /// Whether `name` is one of the column names the FROM item whose range
-    /// variable is `relation` gives more than one column.
-    pub(crate) fn names_ambiguous_column(
-        &self,
-        relation: &TableReference,
-        name: &str,
-    ) -> bool {
-        self.ambiguous_columns
-            .get(relation)
-            .is_some_and(|names| names.iter().any(|ambiguous| ambiguous == name))
     }
 
     /// Update the PlannerContext with provided prepare_param_data_types
@@ -869,6 +1043,8 @@ impl PlannerContext {
     pub fn push_outer_query_schema(&mut self, schema: DFSchemaRef) -> usize {
         let prev_len = self.outer_query_schema_stack.len();
         self.outer_query_schema_stack.push(schema);
+        self.outer_range_variables
+            .push(Arc::clone(&self.range_variables));
         prev_len
     }
 
@@ -876,20 +1052,7 @@ impl PlannerContext {
     /// This is used to restore the stack after subquery planning.
     pub fn pop_outer_query_schema(&mut self, target_len: usize) {
         self.outer_query_schema_stack.truncate(target_len);
-    }
-
-    /// Sets the outer query schema, returning the existing one, if any.
-    /// This replaces the entire stack with a single schema (for backwards compatibility).
-    /// For multi-level correlation support, prefer `push_outer_query_schema` and `pop_outer_query_schema`.
-    pub fn set_outer_query_schema(
-        &mut self,
-        schema: Option<DFSchemaRef>,
-    ) -> Option<DFSchemaRef> {
-        let old = self.outer_query_schema_stack.pop();
-        if let Some(s) = schema {
-            self.outer_query_schema_stack.push(s);
-        }
-        old
+        self.outer_range_variables.truncate(target_len);
     }
 
     pub fn set_table_schema(

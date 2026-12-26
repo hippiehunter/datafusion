@@ -571,6 +571,7 @@ mod tests {
             join_rows: None,
             row_restrictions: Vec::new(),
             check_options: Vec::new(),
+            view_schema: None,
             view_name: "v".to_string(),
             defaults: Some(Vec::new()),
             base_source,

@@ -74,6 +74,12 @@ pub const FUNCTION_ROW_TYPE_METADATA_KEY: &str = "pg_function_row_type";
 pub enum WholeRowSource {
     /// The bound base relation the range variable reads.
     Relation(TableReference),
+    /// The relation the range variable is one row of, where no FROM clause
+    /// gives the row: an expression stored for the relation's rows, or a
+    /// trigger's condition over the images of one. The row has the columns of
+    /// the schema the expression is planned over, which a statement altering
+    /// the relation gives before its catalog has them.
+    RowOf(TableReference),
     /// The composite type the function it reads returns, by the identity
     /// [`FUNCTION_ROW_TYPE_METADATA_KEY`] states.
     FunctionResult(String),
@@ -557,6 +563,16 @@ pub trait ContextProvider {
     /// schema, where the relation it qualifies is missing.
     fn resolve_schema_alias(&self, _schema: &str) -> Option<String> {
         None
+    }
+
+    /// Gantry: the schema of the relation that `relation`, a name without one,
+    /// names in a FROM clause or as the target of a write. A column reference
+    /// that names a schema reads such a relation of that schema alone, as
+    /// PostgreSQL's `refnameNamespaceItem` finds it. `None`, the default, is a
+    /// relation whose schema the provider does not tell, which any schema
+    /// names.
+    fn relation_schema(&self, _relation: &TableReference) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// Gantry: the session's temporary schema when a view is temporary,
@@ -2761,6 +2777,9 @@ pub struct ViewDmlTarget {
     /// are already bound semantic values over the final base relation; the
     /// SQL planner only records them on the DML plan node.
     pub check_options: Vec<DmlCheckOption>,
+    /// The schema of the view, which a reference to a column of it may name.
+    /// `None` where the host tells none, and any schema names the view.
+    pub view_schema: Option<String>,
     /// The view's bare name, kept reachable as a qualifier where the
     /// statement uses it and named in errors.
     pub view_name: String,
@@ -2817,6 +2836,16 @@ impl ViewDmlTarget {
             .iter()
             .find(|(name, _)| name == view_column)
             .map(|(_, base)| base.as_deref())
+    }
+
+    /// The view, by its schema where the host tells it.
+    pub(crate) fn view(&self) -> TableReference {
+        match &self.view_schema {
+            Some(schema) => {
+                TableReference::partial(schema.as_str(), self.view_name.as_str())
+            }
+            None => TableReference::bare(self.view_name.as_str()),
+        }
     }
 
     /// What `SET column = DEFAULT` stores through a view whose columns have

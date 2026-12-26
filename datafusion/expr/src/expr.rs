@@ -368,8 +368,10 @@ pub enum Expr {
     /// The value of the left operand of the nearest enclosing [`AnyExpr`] or
     /// [`AllExpr`] whose source is [`QuantifiedSource::Comparisons`], in the
     /// comparisons of that source: the operand evaluated once by the
-    /// quantified comparison, typed as the field it carries. It appears
-    /// nowhere else. The field is the operand's type, nullability and
+    /// quantified comparison, typed as the field it carries. In an executed
+    /// plan it appears nowhere else; in one made to be printed as SQL it also
+    /// stands for a column of the sub-select a row is compared with. The
+    /// field is the operand's type, nullability and
     /// metadata under the name [`QUANTIFIED_OPERAND_NAME`], built by
     /// [`Expr::quantified_operand`]: the operand's own name is no part of the
     /// slot, so a stored comparison list equals the same list planned again
@@ -1145,25 +1147,12 @@ pub struct WindowFunctionParams {
 
 /// Field metadata key of the alias that a planner planning a definition to
 /// print it back as SQL puts over a sublink whose plan does not show how the
-/// query wrote it. The value is [`ARRAY_SUBLINK`], [`ROW_IN_SUBLINK`] or
-/// [`ROW_COMPARE_SUBLINK`].
+/// query wrote it. The value is [`ARRAY_SUBLINK`].
 pub const SUBLINK_METADATA_KEY: &str = "datafusion.sublink";
 
 /// `ARRAY(subquery)`, planned as a scalar subquery that aggregates the
 /// subquery's rows into one array.
 pub const ARRAY_SUBLINK: &str = "array";
-
-/// `(a, b, ...) IN (subquery)`, planned as `(a, b, ...) = ANY (subquery)`.
-pub const ROW_IN_SUBLINK: &str = "row_in";
-
-/// `(a, b, ...) op (subquery)`, planned as a scalar subquery whose select list
-/// is the members of the row and then the comparison, over the subquery. The
-/// operator is under [`SUBLINK_OPERATOR_METADATA_KEY`].
-pub const ROW_COMPARE_SUBLINK: &str = "row_compare";
-
-/// Field metadata key, beside [`SUBLINK_METADATA_KEY`], of the operator a
-/// [`ROW_COMPARE_SUBLINK`] was written with.
-pub const SUBLINK_OPERATOR_METADATA_KEY: &str = "datafusion.sublink_operator";
 
 /// Field metadata key of the empty array an `ARRAY(subquery)` constructor
 /// projects when its query returns no row. The array is of the

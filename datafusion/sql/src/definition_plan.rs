@@ -35,7 +35,9 @@
 //! a query level that writes a WINDOW clause, where execution planning keeps
 //! only the windows its calls run over. A set-returning function called in an
 //! expression is a [`SetReturningCall`], where execution planning expands it
-//! into the lists an `Unnest` walks. The plan is for reading; nothing
+//! into the lists an `Unnest` walks, and a row compared with a sub-select is
+//! a [`RowSublink`](crate::row_sublink::RowSublink), where execution planning
+//! puts the subquery that compares them. The plan is for reading; nothing
 //! executes it.
 //!
 //! [`ContextProvider::plans_definitions_as_written`]: crate::planner::ContextProvider::plans_definitions_as_written

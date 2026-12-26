@@ -1398,7 +1398,6 @@ impl<'a> DFParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_common::assert_contains;
     use sqlparser::ast::Expr::Identifier;
     use sqlparser::ast::{
         BinaryOperator, DataType, ExactNumberInfo, Expr, Ident, ValueWithSpan,

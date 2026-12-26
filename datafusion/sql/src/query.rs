@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::cte::under_with_list;
 use crate::locking::plan_locking_level;
+use crate::outer_aggregates::columns_read_by_subqueries;
 use crate::planner::{PlannerContext, RowLimitingBound, RowLimitingTies, SqlToRel};
 
 use crate::expr::PositionClause;
@@ -124,6 +125,8 @@ impl SqlToRel<'_> {
         // its select list and ORDER BY hide anything from a nested query,
         // whose own FROM items its names reach first.
         planner_context.set_model_block_relations(Arc::from([]));
+        // Each query level completes the row sublinks it keeps itself.
+        planner_context.set_keeps_row_sublinks(false);
 
         // Combine FETCH clause with LIMIT/OFFSET handling
         let limit_info = self.combine_limit_and_fetch(
@@ -175,7 +178,7 @@ impl SqlToRel<'_> {
                     true,
                     None,
                 )?;
-                let plan = self.order_by(plan, order_by_rex)?;
+                let plan = self.order_by(plan, order_by_rex, None)?;
                 let plan = self.limit(
                     plan,
                     limit_info,
@@ -189,7 +192,8 @@ impl SqlToRel<'_> {
         // An aggregate this query handed to a query around it reaches that
         // query through the context this query was planned from.
         outer_planner_context.adopt_outer_level_aggregates(&mut query_plan_context);
-        Ok(under_with_list(query.with.as_deref(), with_items, plan?))
+        let plan = under_with_list(query.with.as_deref(), with_items, plan?);
+        outer_planner_context.read_hidden_columns(plan)
     }
 
     /// Refuse an ORDER BY item of a set operation that is neither a
@@ -653,11 +657,15 @@ impl SqlToRel<'_> {
         Ok(plan)
     }
 
-    /// Wrap the logical in a sort
+    /// Wrap the logical in a sort. `rows` has the columns the select list of
+    /// `plan` is computed from, which a subquery of a key reads as those of
+    /// the query around it; the ones `plan` does not output are carried to
+    /// the sort beside them.
     pub(super) fn order_by(
         &self,
         plan: LogicalPlan,
         order_by: Vec<Sort>,
+        rows: Option<&DFSchema>,
     ) -> Result<LogicalPlan> {
         if order_by.is_empty() {
             return Ok(plan);
@@ -670,7 +678,15 @@ impl SqlToRel<'_> {
             let distinct_on = distinct_on.clone().with_sort_expr(order_by)?;
             Ok(LogicalPlan::Distinct(Distinct::On(distinct_on)))
         } else {
-            LogicalPlanBuilder::from(plan).sort(order_by)?.build()
+            let mut read = Vec::new();
+            if let Some(rows) = rows {
+                for key in &order_by {
+                    read.extend(columns_read_by_subqueries(&key.expr, rows)?);
+                }
+            }
+            LogicalPlanBuilder::from(plan)
+                .sort_with_subquery_reads(order_by, read)?
+                .build()
         }
     }
 

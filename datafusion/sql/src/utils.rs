@@ -23,12 +23,13 @@ use arrow::datatypes::{
     DataType, DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DECIMAL_DEFAULT_SCALE,
 };
 use datafusion_common::error::sqlstate_datafusion_err;
+use datafusion_common::hash_map::Entry;
 use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
 };
 use datafusion_common::{
-    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, Column, DFSchema, DFSchemaRef, Diagnostic, HashMap, HashSet, Location, Result, Span,
+    assert_or_internal_err, exec_datafusion_err, exec_err, internal_err, Column, DFSchema, DFSchemaRef, Diagnostic, HashMap, Location, Result, Span,
 };
 use datafusion_expr::arguments::check_argument_notation;
 use datafusion_expr::builder::get_struct_unnested_columns;
@@ -40,6 +41,9 @@ use datafusion_expr::{col, ColumnUnnestList, Expr, ExprSchemable, LogicalPlan};
 
 use indexmap::IndexMap;
 use sqlparser::ast::{FunctionArg, Ident, Value};
+
+use crate::expr::expanded_calls::read_expanded_calls;
+use crate::outer_aggregates::columns_read_by_subqueries;
 
 /// Convert a parser source span at the SQL frontend boundary. Empty parser
 /// spans represent missing location information and are not propagated. An
@@ -105,7 +109,9 @@ pub(crate) fn resolve_columns(expr: &Expr, plan: &LogicalPlan) -> Result<Expr> {
         .data()
 }
 
-/// Rebuilds an `Expr` as a projection on top of a collection of `Expr`'s.
+/// Rebuilds an `Expr` as a projection on top of a collection of `Expr`'s,
+/// where `plan` computes each of `base_exprs` as the expression at its position
+/// in `computed`.
 ///
 /// For example, the expression `a + b < 1` would require, as input, the 2
 /// individual columns, `a` and `b`. But, if the base expressions already
@@ -119,16 +125,6 @@ pub(crate) fn resolve_columns(expr: &Expr, plan: &LogicalPlan) -> Result<Expr> {
 /// where post-aggregation, `a + b` need not be a projection against the
 /// individual columns `a` and `b`, but rather it is a projection against the
 /// `a + b` found in the GROUP BY.
-pub(crate) fn rebase_expr(
-    expr: &Expr,
-    base_exprs: &[Expr],
-    plan: &LogicalPlan,
-) -> Result<Expr> {
-    rebase_expr_onto(expr, base_exprs, base_exprs, plan)
-}
-
-/// [`rebase_expr`] where `plan` computes each of `base_exprs` as the
-/// expression at its position in `computed`.
 pub(crate) fn rebase_expr_onto(
     expr: &Expr,
     base_exprs: &[Expr],
@@ -148,27 +144,184 @@ pub(crate) fn rebase_expr_onto(
         .data()
 }
 
-/// The window calls `window_exprs` as the window nodes of their query block
-/// compute them, each under an output name of its own. A call's schema name
-/// leaves out its casts and the schema of its function, so `max(a::text)` and
-/// `max(a)` share one; the argument of the later call takes a name instead.
-pub(crate) fn distinctly_named_window_exprs(window_exprs: &[Expr]) -> Vec<Expr> {
-    let mut names = HashSet::new();
-    window_exprs
+/// What begins a name [`distinctly_named_calls`] and
+/// [`distinctly_named_keys`] give. An SQL identifier holds no NUL.
+const OWN_NAME: &str = "\0";
+
+/// The aggregate or window calls `calls` as the node of their query block
+/// computes them, each under an output name of its own. A call's schema name
+/// leaves out its casts, the schema of its function and what its subqueries
+/// read, so `max(a::text)` and `max(a)` share one, and so do two calls over
+/// `id IN (SELECT 1)` and `id IN (SELECT 2)`; what the later call has of its
+/// own takes a name instead.
+pub(crate) fn distinctly_named_calls(calls: &[Expr]) -> Vec<Expr> {
+    let mut named: HashMap<String, usize> = HashMap::new();
+    calls
         .iter()
         .enumerate()
-        .map(|(position, expr)| {
-            let mut expr = expr.clone();
-            if !names.insert(expr.schema_name().to_string())
-                && let Expr::WindowFunction(window) = &mut expr
-                && let Some(argument) = window.params.args.first_mut()
-            {
-                *argument = std::mem::take(argument)
-                    .alias(format!("\0window_argument_{position}"));
+        .map(|(position, call)| match named.entry(call.schema_name().to_string()) {
+            Entry::Vacant(name) => {
+                name.insert(position);
+                call.clone()
             }
-            expr
+            Entry::Occupied(first) => with_part_named(
+                call.clone(),
+                &calls[*first.get()],
+                format!("{OWN_NAME}part_of_call_{position}"),
+            ),
         })
         .collect()
+}
+
+/// `call` with the first of its parts that `other`, a call of the same schema
+/// name, has not under the name `name`: its first argument when the two
+/// differ in their function alone.
+fn with_part_named(mut call: Expr, other: &Expr, name: String) -> Expr {
+    fn parts(call: &mut Expr) -> Vec<&mut Expr> {
+        let (args, partition_by, order_by, filter) = match call {
+            Expr::AggregateFunction(aggregate) => {
+                let params = &mut aggregate.params;
+                (
+                    &mut params.args,
+                    None,
+                    &mut params.order_by,
+                    &mut params.filter,
+                )
+            }
+            Expr::WindowFunction(window) => {
+                let params = &mut window.params;
+                (
+                    &mut params.args,
+                    Some(&mut params.partition_by),
+                    &mut params.order_by,
+                    &mut params.filter,
+                )
+            }
+            _ => return Vec::new(),
+        };
+        args.iter_mut()
+            .chain(partition_by.into_iter().flatten())
+            .chain(order_by.iter_mut().map(|sort| &mut sort.expr))
+            .chain(filter.iter_mut().map(|filter| filter.as_mut()))
+            .collect()
+    }
+
+    let mut other = other.clone();
+    let position = parts(&mut call)
+        .iter()
+        .zip(parts(&mut other))
+        .position(|(part, same)| **part != *same)
+        .unwrap_or(0);
+    if let Some(part) = parts(&mut call).into_iter().nth(position) {
+        *part = std::mem::take(part).alias(name);
+    }
+    call
+}
+
+/// The grouping expressions `keys` as the aggregation computes them, each under
+/// an output name of its own: a name of two keys, `id IN (SELECT 1)` and
+/// `id IN (SELECT 2)` or `a::text` and `a`, stays that of a column among them,
+/// else that of the first. A key written in several grouping sets is one key.
+pub(crate) fn distinctly_named_keys(keys: &[Expr]) -> Vec<Expr> {
+    let mut distinct: Vec<Expr> = Vec::new();
+    for key in keys {
+        let elements: Vec<&Expr> = match key {
+            Expr::GroupingSet(set) => set.distinct_expr(),
+            key => vec![key],
+        };
+        for element in elements {
+            if !distinct.contains(element) {
+                distinct.push(element.clone());
+            }
+        }
+    }
+    // A column has the name whatever the order it is written in.
+    let mut named: HashMap<String, usize> = HashMap::new();
+    for columns in [true, false] {
+        for (position, key) in distinct.iter().enumerate() {
+            if matches!(key, Expr::Column(_)) == columns {
+                named
+                    .entry(key.schema_name().to_string())
+                    .or_insert(position);
+            }
+        }
+    }
+    let own_name = |key: Expr| match distinct.iter().position(|known| *known == key) {
+        Some(position) if named.get(&key.schema_name().to_string()) != Some(&position) => {
+            key.alias(format!("{OWN_NAME}grouping_key_{position}"))
+        }
+        _ => key,
+    };
+    let own_names = |keys: &[Expr]| keys.iter().cloned().map(own_name).collect::<Vec<_>>();
+    keys.iter()
+        .map(|key| match key {
+            Expr::GroupingSet(set) => Expr::GroupingSet(match set {
+                GroupingSet::Rollup(keys) => GroupingSet::Rollup(own_names(keys)),
+                GroupingSet::Cube(keys) => GroupingSet::Cube(own_names(keys)),
+                GroupingSet::GroupingSets(sets) => GroupingSet::GroupingSets(
+                    sets.iter().map(|keys| own_names(keys)).collect(),
+                ),
+            }),
+            key => own_name(key.clone()),
+        })
+        .collect()
+}
+
+/// `key`, one of [`distinctly_named_keys`], as the query writes it.
+pub(crate) fn key_as_written(key: &Expr) -> &Expr {
+    match key {
+        Expr::Alias(alias)
+            if alias.name.starts_with(&format!("{OWN_NAME}grouping_key_")) =>
+        {
+            alias.expr.as_ref()
+        }
+        key => key,
+    }
+}
+
+/// The aggregate calls `calls` of an aggregation by `keys`
+/// ([`distinctly_named_keys`]), the arguments of GROUPING, each of which is a
+/// key, being those keys.
+pub(crate) fn grouping_calls_over_keys(calls: &[Expr], keys: &[Expr]) -> Vec<Expr> {
+    let renamed: Vec<&Expr> = keys
+        .iter()
+        .flat_map(|key| match key {
+            Expr::GroupingSet(set) => set.distinct_expr(),
+            key => vec![key],
+        })
+        .filter(|key| key_as_written(key) != *key)
+        .collect();
+    calls
+        .iter()
+        .cloned()
+        .map(|mut call| {
+            if let Expr::AggregateFunction(aggregate) = &mut call
+                && aggregate.func.name() == "grouping"
+            {
+                for argument in &mut aggregate.params.args {
+                    if let Some(key) =
+                        renamed.iter().find(|key| key_as_written(key) == argument)
+                    {
+                        *argument = (*key).clone();
+                    }
+                }
+            }
+            call
+        })
+        .collect()
+}
+
+/// `rebased`, the select item `written` over the rows of an aggregation, under
+/// the name the item has: a column of such rows can have a name of its own
+/// ([`distinctly_named_keys`]).
+pub(crate) fn under_written_name(rebased: Expr, written: &Expr) -> Expr {
+    match &rebased {
+        Expr::Column(column) if column.name.starts_with(OWN_NAME) => {
+            let (relation, name) = written.qualified_name();
+            rebased.alias_qualified(relation, name)
+        }
+        _ => rebased,
+    }
 }
 
 /// [`check_argument_notation`] over a call's analyzed `args`. PostgreSQL judges
@@ -447,6 +600,34 @@ impl RecursiveUnnestRewriter<'_> {
             .collect()
     }
 
+    /// The label by which the placeholders of the list `expr`, expanded
+    /// `level` times, are named: its schema name, with a number where another
+    /// list of the projection, or one expanded before, has the name. A schema
+    /// name leaves out what tells some lists apart, as the arguments of the
+    /// call whose rows a subquery gathers.
+    fn placeholder_label(&self, expr: &Expr, level: usize) -> String {
+        let name = expr.schema_name().to_string();
+        let mut label = name.clone();
+        let mut repeats = 0;
+        while self.names_another_list(&label, expr, level) {
+            repeats += 1;
+            label = format!("{name}:{repeats}");
+        }
+        label
+    }
+
+    fn names_another_list(&self, label: &str, expr: &Expr, level: usize) -> bool {
+        let placeholder = format!("{UNNEST_PLACEHOLDER}({label})");
+        self.inner_projection_exprs.iter().any(|projected| {
+            matches!(
+                projected,
+                Expr::Alias(alias) if alias.name == placeholder && *alias.expr != *expr
+            )
+        }) || self.input_schema.has_column_with_unqualified_name(&format!(
+            "{UNNEST_PLACEHOLDER}({label},depth={level})"
+        ))
+    }
+
     fn transform(
         &mut self,
         level: usize,
@@ -454,7 +635,7 @@ impl RecursiveUnnestRewriter<'_> {
         expr_in_unnest: &Expr,
         struct_allowed: bool,
     ) -> Result<Vec<Expr>> {
-        let inner_expr_name = expr_in_unnest.schema_name().to_string();
+        let inner_expr_name = self.placeholder_label(expr_in_unnest, level);
 
         // Full context, we are trying to plan the execution as InnerProjection->Unnest->OuterProjection
         // inside unnest execution, each column inside the inner projection
@@ -640,6 +821,27 @@ impl TreeNodeRewriter for RecursiveUnnestRewriter<'_> {
     }
 }
 
+/// Add to `projection`, over the rows of `input`, the columns of `input` that
+/// `expr` reads, itself or in its subqueries.
+fn pass_through_columns(
+    expr: &Expr,
+    input: &DFSchema,
+    projection: &mut Vec<Expr>,
+) -> Result<()> {
+    expr.apply(|node| {
+        if let Expr::Column(column) = node
+            && input.has_column(column)
+        {
+            push_projection_dedupl(projection, node.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    for column in columns_read_by_subqueries(expr, input)? {
+        push_projection_dedupl(projection, Expr::Column(column));
+    }
+    Ok(())
+}
+
 fn push_projection_dedupl(projection: &mut Vec<Expr>, expr: Expr) {
     let schema_name = expr.schema_name().to_string();
     if !projection
@@ -657,13 +859,15 @@ fn push_projection_dedupl(projection: &mut Vec<Expr>, expr: Expr) {
 ///
 /// The transformed exprs will be used in the outer projection
 /// If along the path from root to bottom, there are multiple unnest expressions, the transformation
-/// is done only for the bottom expression
+/// is done only for the bottom expression. What the others read of the input, their subqueries
+/// included, passes through the inner projection to them.
 pub(crate) fn rewrite_recursive_unnest_bottom_up(
     input: &LogicalPlan,
     unnest_placeholder_columns: &mut IndexMap<Column, Option<Vec<ColumnUnnestList>>>,
     inner_projection_exprs: &mut Vec<Expr>,
     original_expr: &Expr,
 ) -> Result<Vec<Expr>> {
+    let original_expr = &read_expanded_calls(original_expr.clone(), input.schema())?;
     let mut rewriter = RecursiveUnnestRewriter {
         input_schema: input.schema(),
         root_expr: original_expr,
@@ -721,6 +925,7 @@ pub(crate) fn rewrite_recursive_unnest_bottom_up(
         if let Some(transformed_root_exprs) = rewriter.transformed_root_exprs {
             return Ok(transformed_root_exprs);
         }
+        pass_through_columns(&transformed_expr, input.schema(), inner_projection_exprs)?;
         Ok(vec![transformed_expr])
     }
 }

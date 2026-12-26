@@ -102,6 +102,7 @@ use sqlparser::ast::{
 };
 
 use crate::planner::{PlannerContext, SqlToRel};
+use crate::select::{has_unnest_expr_recursively, refuse_calls_over_rows};
 
 /// The column a pulled-up `IN` subquery's output is carried under.
 const SEMI_IN_COLUMN: &str = "__c_in";
@@ -1536,19 +1537,6 @@ impl<'a> ReturningWildcard<'a> {
     }
 }
 
-/// Whether a wildcard's `written` relation names `relation`, the name a
-/// relation of the statement goes by: each part written matches. An alias is
-/// a bare name, which a schema-qualified reference does not name.
-fn names_relation(written: &TableReference, relation: &TableReference) -> bool {
-    written.table() == relation.table()
-        && written
-            .schema()
-            .is_none_or(|schema| relation.schema() == Some(schema))
-        && written
-            .catalog()
-            .is_none_or(|catalog| relation.catalog() == Some(catalog))
-}
-
 /// PostgreSQL's RETURNING wildcard is the bare `*` or `relation.*`.
 fn reject_wildcard_options(options: Option<&WildcardAdditionalOptions>) -> Result<()> {
     if let Some(options) = options
@@ -1775,6 +1763,13 @@ impl SqlToRel<'_> {
         );
         planner_context.pop_outer_query_schema(depth);
         let (exprs, labels) = bound?;
+        // The before and after rows are one row each, as the target's own is.
+        if !planner_context.take_outer_level_aggregates(depth).is_empty() {
+            return Err(sqlstate_datafusion_err(
+                "42803",
+                "aggregate functions are not allowed in RETURNING",
+            ));
+        }
         if scope.statement != ReturningStatement::Merge
             && let Some(function) = self.merge_action_function()
         {
@@ -1846,25 +1841,38 @@ impl SqlToRel<'_> {
                     let relation = self.object_name_to_table_reference(name)?;
                     if rows.names_row(&relation) {
                         Some(target_columns(&relation))
-                    } else if names_relation(&relation, &scope.target) {
+                    } else if self.names_range_variable(
+                        &relation,
+                        &scope.target,
+                        planner_context.range_variables(),
+                    )? {
                         Some(target_columns(&scope.target))
                     } else {
-                        let columns = joined
-                            .iter()
-                            .filter(|column| {
-                                column.relation.as_ref().is_some_and(|qualifier| {
-                                    names_relation(&relation, qualifier)
-                                })
-                            })
-                            .cloned()
-                            .map(Expr::Column)
-                            .collect::<Vec<_>>();
+                        let mut columns = Vec::new();
+                        for column in &joined {
+                            if let Some(qualifier) = &column.relation
+                                && self.names_range_variable(
+                                    &relation,
+                                    qualifier,
+                                    planner_context.range_variables(),
+                                )?
+                            {
+                                columns.push(Expr::Column(column.clone()));
+                            }
+                        }
                         if !columns.is_empty() {
                             Some(columns)
                         } else if written_as_relation {
-                            return Err(Self::missing_wildcard_entry_error(
+                            let span = Self::wildcard_item_reference_span(item);
+                            self.check_from_entry_reference(
                                 &relation,
-                                Self::wildcard_item_reference_span(item),
+                                None,
+                                span,
+                                scope.binding.schema(),
+                                planner_context,
+                            )?;
+                            return Err(Self::missing_wildcard_entry_error(
+                                &relation, span,
                             ));
                         } else {
                             None
@@ -1888,6 +1896,17 @@ impl SqlToRel<'_> {
                 let SelectExpr::Expression(expr) = prepared else {
                     return internal_err!("RETURNING item {item} planned as a wildcard");
                 };
+                // Oracle's `RETURNING sum(c) INTO v` aggregates the rows the
+                // statement wrote, which PostgreSQL has no form of.
+                if !self.context_provider.oracle_select_list_positions() {
+                    refuse_calls_over_rows(&expr, "RETURNING", planner_context)?;
+                }
+                if has_unnest_expr_recursively(&expr) {
+                    return Err(sqlstate_datafusion_err(
+                        "0A000",
+                        "set-returning functions are not allowed in RETURNING",
+                    ));
+                }
                 let expr = rows_at_top_level(expr, rows)?;
                 labels.push(returning_label(&expr));
                 exprs.push(expr);

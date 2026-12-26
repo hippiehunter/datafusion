@@ -22,13 +22,17 @@ use std::sync::Arc;
 use crate::definition_plan::{EmptyGrouping, WindowClause, WindowDefinition};
 use crate::expr::PositionClause;
 use crate::expr::grouping_set::is_empty_grouping_element;
-use crate::outer_aggregates::hoist_outer_level_aggregates;
+use crate::outer_aggregates::{
+    columns_read_by_subqueries, has_column_as_named, hoist_outer_level_aggregates,
+    outer_reads,
+};
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel, WindowClauseEntry};
 use crate::query::{to_order_by_exprs_with_select, without_repeated_sort_keys};
 use crate::utils::{
-    check_columns_satisfy_exprs, distinctly_named_window_exprs, extract_aliases,
-    rebase_expr, rebase_expr_onto, resolve_aliases_to_exprs, resolve_columns,
-    rewrite_recursive_unnests_bottom_up,
+    check_columns_satisfy_exprs, distinctly_named_calls, distinctly_named_keys,
+    extract_aliases, grouping_calls_over_keys, key_as_written, rebase_expr_onto,
+    resolve_aliases_to_exprs, resolve_columns, rewrite_recursive_unnests_bottom_up,
+    under_written_name,
 };
 
 use arrow::datatypes::DataType;
@@ -46,8 +50,7 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
 };
 use datafusion_expr::expr::{
-    self, Alias, AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource, WildcardOptions,
-    WildcardRename, WildcardReplace, WindowReference,
+    self, Alias, WildcardOptions, WildcardRename, WildcardReplace, WindowReference,
 };
 use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
@@ -162,7 +165,7 @@ fn ordered_set_direct_arguments(aggregate: &Expr) -> &[Expr] {
 /// of the group's rows, the ones a subquery in it correlates on included.
 fn columns_read_of_a_group(expr: &Expr, columns: &mut HashSet<Column>) -> Result<()> {
     expr.apply(|expr| {
-        let subquery = match expr {
+        match expr {
             Expr::AggregateFunction(_) => {
                 for direct in ordered_set_direct_arguments(expr) {
                     columns_read_of_a_group(direct, columns)?;
@@ -171,30 +174,73 @@ fn columns_read_of_a_group(expr: &Expr, columns: &mut HashSet<Column>) -> Result
             }
             Expr::Column(column) => {
                 columns.insert(column.clone());
-                return Ok(TreeNodeRecursion::Continue);
             }
-            Expr::ScalarSubquery(subquery)
-            | Expr::Exists(Exists { subquery, .. })
-            | Expr::InSubquery(InSubquery { subquery, .. })
-            | Expr::AnyExpr(AnyExpr {
-                source: QuantifiedSource::Subquery(subquery),
-                ..
-            })
-            | Expr::AllExpr(AllExpr {
-                source: QuantifiedSource::Subquery(subquery),
-                ..
-            }) => subquery,
-            _ => return Ok(TreeNodeRecursion::Continue),
-        };
-        columns.extend(subquery.outer_ref_columns.iter().filter_map(
-            |outer| match outer {
-                Expr::OuterReferenceColumn(_, column) => Some(column.clone()),
-                _ => None,
-            },
-        ));
+            expr => {
+                if let Some(subquery) = expr.subquery() {
+                    columns.extend(outer_reads(subquery)?);
+                }
+            }
+        }
         Ok(TreeNodeRecursion::Continue)
     })
     .map(|_| ())
+}
+
+/// Refuse a subquery in `exprs`, which are evaluated once for each of the
+/// `groups` made of `rows`, that reads a column of the rows the groups do not
+/// have.
+fn check_subqueries_read_groups<'e>(
+    exprs: impl IntoIterator<Item = &'e Expr>,
+    rows: &DFSchema,
+    groups: &DFSchema,
+) -> Result<()> {
+    for expr in exprs {
+        let read = columns_read_by_subqueries(expr, rows)?;
+        if let Some(column) = read
+            .iter()
+            .find(|column| !has_column_as_named(groups, column))
+        {
+            let column = match &column.relation {
+                Some(relation) => format!("{}.{}", relation.table(), column.name),
+                None => column.name.clone(),
+            };
+            return Err(sqlstate_datafusion_err(
+                "42803",
+                format!("subquery uses ungrouped column \"{column}\" from outer query"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse in `value`, which the clause `clause` (as PostgreSQL names it)
+/// evaluates for each row by itself, a call that reads many rows. An aggregate
+/// that a subquery of the expression handed up, its arguments being columns of
+/// this query level, is one of the expression's.
+pub(crate) fn refuse_calls_over_rows(
+    value: &Expr,
+    clause: &str,
+    planner_context: &mut PlannerContext,
+) -> Result<()> {
+    let level = planner_context.outer_query_schema_stack().len();
+    let value = std::slice::from_ref(value);
+    if !planner_context
+        .take_outer_level_aggregates(level)
+        .is_empty()
+        || !find_aggregate_exprs(value).is_empty()
+    {
+        return Err(sqlstate_datafusion_err(
+            "42803",
+            format!("aggregate functions are not allowed in {clause}"),
+        ));
+    }
+    if !find_window_exprs(value).is_empty() {
+        return Err(sqlstate_datafusion_err(
+            "42P20",
+            format!("window functions are not allowed in {clause}"),
+        ));
+    }
+    Ok(())
 }
 
 /// A grouping error raised for an ordered-set aggregate's direct argument
@@ -565,7 +611,10 @@ impl SqlToRel<'_> {
         // The hierarchical operators of a query level bind to its own
         // CONNECT BY, never to an enclosing level's.
         let enclosing_hierarchy = planner_context.hierarchy.take();
+        // The FROM and WHERE clauses read rows that are settled.
+        let keeps_row_sublinks = planner_context.set_keeps_row_sublinks(false);
         let plan = self.select_level_to_plan(select, query_order_by, planner_context);
+        planner_context.set_keeps_row_sublinks(keeps_row_sublinks);
         planner_context.hierarchy = enclosing_hierarchy;
         planner_context.replace_outer_join_marks(enclosing_marks);
         planner_context.leave_select_scope(enclosing_relations);
@@ -670,6 +719,9 @@ impl SqlToRel<'_> {
             };
 
         let projection = select.projection.as_slice();
+        // The rows every later clause reads are settled when the level's
+        // aggregation and windows are planned.
+        planner_context.set_keeps_row_sublinks(true);
 
         // Process the SELECT expressions
         let prepared = self.prepare_select_exprs_ref(
@@ -813,6 +865,12 @@ impl SqlToRel<'_> {
                     base_plan.schema().as_ref(),
                     planner_context,
                 )?;
+                if !find_window_exprs([&having_expr]).is_empty() {
+                    return Err(sqlstate_datafusion_err(
+                        "42P20",
+                        "window functions are not allowed in HAVING",
+                    ));
+                }
                 // This step "dereferences" any aliases in the HAVING clause.
                 //
                 // This is how we support queries with HAVING expressions that
@@ -914,6 +972,12 @@ impl SqlToRel<'_> {
                     let group_by_expr =
                         resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
                     let group_by_expr = normalize_col(group_by_expr, &projected_plan)?;
+                    if !find_aggregate_exprs([&group_by_expr]).is_empty() {
+                        return Err(sqlstate_datafusion_err(
+                            "42803",
+                            "aggregate functions are not allowed in GROUP BY",
+                        ));
+                    }
                     if group_by_expr
                         .exists(|expr| Ok(matches!(expr, Expr::WindowFunction(_))))?
                     {
@@ -1128,9 +1192,7 @@ impl SqlToRel<'_> {
         if own_group_columns {
             for (sort, position) in order_by_rex.iter_mut().zip(&order_by_positions) {
                 if let Some(position) = position {
-                    let (relation, name) =
-                        select_exprs_post_aggr[*position].qualified_name();
-                    sort.expr = Expr::Column(Column::new(relation, name));
+                    sort.expr = output_or_computed(&select_exprs_post_aggr, *position);
                 }
             }
         }
@@ -1182,7 +1244,7 @@ impl SqlToRel<'_> {
         // All of the window expressions (deduplicated and rewritten to reference aggregates as
         // columns from input).
         let window_func_exprs = find_window_exprs(windows_expr_haystack);
-        let window_outputs = distinctly_named_window_exprs(&window_func_exprs);
+        let window_outputs = distinctly_named_calls(&window_func_exprs);
 
         // Process window functions after aggregation as they can reference
         // aggregate functions in their body
@@ -1267,6 +1329,7 @@ impl SqlToRel<'_> {
 
         let select_exprs_post_aggr =
             self.target_list(select_exprs_post_aggr, plan.schema(), resolve_unknowns)?;
+        let rows = Arc::clone(plan.schema());
 
         let (plan, order_by_rex) = match &select.distinct {
             Some(Distinct::On(_)) => {
@@ -1365,12 +1428,22 @@ impl SqlToRel<'_> {
                     &unnest_output_exprs,
                     order_by_rex,
                 )?;
+                let order_by_rex = keys_as_output_columns(
+                    &plan,
+                    &unnest_output_exprs,
+                    order_by_rex,
+                    distinct.is_some(),
+                )?;
                 (plan, order_by_rex)
             }
         };
 
-        let plan = self.order_by(plan, order_by_rex)?;
-        Ok(plan)
+        let plan = self.order_by(plan, order_by_rex, Some(&rows))?;
+        if planner_context.kept_row_sublink() {
+            self.plan_row_sublinks(plan)
+        } else {
+            Ok(plan)
+        }
     }
 
     /// Plan DISTINCT ON when the select list, a DISTINCT ON expression or an
@@ -1537,8 +1610,10 @@ impl SqlToRel<'_> {
         let enclosing_relations = planner_context.enter_select_scope();
         let enclosing_marks = planner_context.replace_outer_join_marks(None);
         let enclosing_hierarchy = planner_context.hierarchy.take();
+        let keeps_row_sublinks = planner_context.set_keeps_row_sublinks(false);
         let plan =
             self.select_items_over(input, carried, items, selection, planner_context);
+        planner_context.set_keeps_row_sublinks(keeps_row_sublinks);
         planner_context.hierarchy = enclosing_hierarchy;
         planner_context.replace_outer_join_marks(enclosing_marks);
         planner_context.leave_select_scope(enclosing_relations);
@@ -1556,6 +1631,7 @@ impl SqlToRel<'_> {
     ) -> Result<LogicalPlan> {
         let resolve_unknowns = planner_context.take_resolve_unknowns();
         let plan = self.plan_selection_ref(selection, input, planner_context)?;
+        planner_context.set_keeps_row_sublinks(true);
         let prepared =
             self.prepare_select_exprs_ref(&plan, items, false, planner_context)?;
         let select_exprs = carried
@@ -1589,7 +1665,12 @@ impl SqlToRel<'_> {
         }
         let select_exprs =
             self.target_list(select_exprs, plan.schema(), resolve_unknowns)?;
-        self.try_process_unnest(plan, select_exprs)
+        let plan = self.try_process_unnest(plan, select_exprs)?;
+        if planner_context.kept_row_sublink() {
+            self.plan_row_sublinks(plan)
+        } else {
+            Ok(plan)
+        }
     }
 
     /// Try converting Expr(Unnest(Expr)) to Projection/Unnest/Projection
@@ -2034,6 +2115,57 @@ impl SqlToRel<'_> {
         }
     }
 
+    /// The expression `plan` plans for `clause`, as PostgreSQL names it, a
+    /// clause that evaluates it for each row of `schema` by itself: a
+    /// condition, or a value the statement stores or returns. An aggregate of
+    /// the query level or a window function has no rows to run over there and
+    /// is refused, and so is a set-returning function, whose rows would
+    /// multiply the one it is evaluated for.
+    pub(crate) fn plan_for_each_row(
+        &self,
+        clause: &str,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+        plan: impl FnOnce(&mut PlannerContext) -> Result<Expr>,
+    ) -> Result<Expr> {
+        let value = self.plan_without_calls_over_rows(
+            clause,
+            schema,
+            planner_context,
+            plan,
+        )?;
+        if has_unnest_expr_recursively(&value) {
+            return Err(sqlstate_datafusion_err(
+                "0A000",
+                format!("set-returning functions are not allowed in {clause}"),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// [`Self::plan_for_each_row`] for a clause a set-returning function may
+    /// stand in, as the one row of VALUES.
+    pub(crate) fn plan_without_calls_over_rows(
+        &self,
+        clause: &str,
+        schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+        plan: impl FnOnce(&mut PlannerContext) -> Result<Expr>,
+    ) -> Result<Expr> {
+        // A row compared with a sub-select shows its members until the calls
+        // among them are judged.
+        let keeps_row_sublinks = planner_context.set_keeps_row_sublinks(true);
+        let value = plan(planner_context);
+        planner_context.set_keeps_row_sublinks(keeps_row_sublinks);
+        let value = hoist_outer_level_aggregates(value?, schema, planner_context)?;
+        refuse_calls_over_rows(&value, clause, planner_context)?;
+        if planner_context.kept_row_sublink() {
+            self.plan_row_sublinks_of_condition(value, schema)
+        } else {
+            Ok(value)
+        }
+    }
+
     /// A condition of the WHERE clause of a query level whose FROM clause
     /// is `plan`, planned over `plan`'s rows.
     fn plan_where_condition(
@@ -2049,29 +2181,14 @@ impl SqlToRel<'_> {
             .map(|schema| vec![schema])
             .unwrap_or_else(Vec::new);
 
-        let filter_expr =
-            self.sql_to_expr_ref(predicate_expr, plan.schema(), planner_context)?;
-        let filter_expr = hoist_outer_level_aggregates(
-            filter_expr,
-            plan.schema().as_ref(),
+        let filter_expr = self.plan_for_each_row(
+            "WHERE",
+            plan.schema(),
             planner_context,
+            |planner_context| {
+                self.sql_to_expr_ref(predicate_expr, plan.schema(), planner_context)
+            },
         )?;
-
-        // An aggregate of this query level — written here, or handed
-        // up by a subquery of this clause because its arguments are
-        // this level's columns — has no aggregation to run in.
-        let level = planner_context.outer_query_schema_stack().len();
-        let aggregate_exprs = find_aggregate_exprs(std::slice::from_ref(&filter_expr));
-        if !aggregate_exprs.is_empty()
-            || !planner_context
-                .take_outer_level_aggregates(level)
-                .is_empty()
-        {
-            return Err(sqlstate_datafusion_err(
-                "42803",
-                "aggregate functions are not allowed in WHERE",
-            ));
-        }
 
         let mut using_columns = HashSet::new();
         expr_to_columns(&filter_expr, &mut using_columns)?;
@@ -2152,8 +2269,9 @@ impl SqlToRel<'_> {
             // `rec.*` and `(rec.*)` of a record variable of the statement's
             // PL unit expand in place to the record's fields, as `(rec).*`
             // does, where the FROM item the wildcard's qualifier check reads
-            // does not outrank the record.
-            let record_wildcard = match expr {
+            // does not outrank the record. That of a FROM item of a query
+            // around this one expands to outer references.
+            let named_wildcard = match expr {
                 SelectItem::QualifiedWildcard(
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     options,
@@ -2164,8 +2282,21 @@ impl SqlToRel<'_> {
                 }
                 SelectItem::QualifiedWildcard(..) | SelectItem::Wildcard(_) => None,
             };
-            if let Some((name, options)) = record_wildcard {
-                match self.pl_record_wildcard_columns(name, options, plan.schema()) {
+            if let Some((name, options)) = named_wildcard {
+                let columns = match self.pl_record_wildcard_columns(
+                    name,
+                    options,
+                    plan.schema(),
+                ) {
+                    Ok(None) => self.outer_wildcard_columns(
+                        name,
+                        options,
+                        plan.schema(),
+                        planner_context,
+                    ),
+                    columns => columns,
+                };
+                match columns {
                     Ok(Some(columns)) => {
                         items.extend(columns.iter().map(|_| expr));
                         let width = columns.len();
@@ -2659,9 +2790,12 @@ impl SqlToRel<'_> {
                     .map(|column| column.flat_name())
                     .collect::<Vec<_>>(),
             );
+        let keys = distinctly_named_keys(group_by_exprs);
+        let computed_aggr_exprs =
+            distinctly_named_calls(&grouping_calls_over_keys(aggr_exprs, &keys));
         let plan = LogicalPlanBuilder::from(input.clone())
             .with_options(options)
-            .aggregate(group_by_exprs.to_vec(), aggr_exprs.to_vec())?
+            .aggregate(keys, computed_aggr_exprs.clone())?
             .build()?;
         let LogicalPlan::Aggregate(aggregate) = &plan else {
             return internal_err!("an aggregation plans as an aggregate, not {plan}");
@@ -2675,47 +2809,59 @@ impl SqlToRel<'_> {
 
         // combine the original grouping and aggregate expressions into one list (note that
         // we do not add the "having" expression since that is not part of the projection)
-        let mut aggr_projection_exprs = vec![];
+        let mut computed_exprs = vec![];
         for expr in group_by_exprs {
             match expr {
                 Expr::GroupingSet(GroupingSet::Rollup(exprs)) => {
-                    aggr_projection_exprs.extend_from_slice(exprs)
+                    computed_exprs.extend_from_slice(exprs)
                 }
                 Expr::GroupingSet(GroupingSet::Cube(exprs)) => {
-                    aggr_projection_exprs.extend_from_slice(exprs)
+                    computed_exprs.extend_from_slice(exprs)
                 }
                 Expr::GroupingSet(GroupingSet::GroupingSets(lists_of_exprs)) => {
                     for exprs in lists_of_exprs {
-                        aggr_projection_exprs.extend_from_slice(exprs)
+                        computed_exprs.extend_from_slice(exprs)
                     }
                 }
-                _ => aggr_projection_exprs.push(expr.clone()),
+                _ => computed_exprs.push(expr.clone()),
             }
         }
-        aggr_projection_exprs.extend_from_slice(&aggregate.dependents);
-        let grouped_count = aggr_projection_exprs.len();
-        aggr_projection_exprs.extend_from_slice(aggr_exprs);
+        computed_exprs.extend_from_slice(&aggregate.dependents);
+        let grouped_count = computed_exprs.len();
 
         // now attempt to resolve columns and replace with fully-qualified columns
-        let aggr_projection_exprs = aggr_projection_exprs
+        let aggr_projection_exprs = computed_exprs
+            .iter()
+            .map(key_as_written)
+            .chain(aggr_exprs)
+            .map(|expr| resolve_columns(expr, input))
+            .collect::<Result<Vec<Expr>>>()?;
+        // The same expressions as the aggregation computes them, under output
+        // names that tell them apart.
+        computed_exprs.extend(computed_aggr_exprs);
+        let computed_exprs = computed_exprs
             .iter()
             .map(|expr| resolve_columns(expr, input))
             .collect::<Result<Vec<Expr>>>()?;
 
         // next we replace any expressions that are not a column with a column referencing
         // an output column from the aggregate schema
-        let column_exprs_post_aggr = aggr_projection_exprs
+        let column_exprs_post_aggr = computed_exprs
             .iter()
             .map(|expr| expr_as_column_expr(expr, input))
             .collect::<Result<Vec<Expr>>>()?;
+        let over_groups = |expr: &Expr| {
+            rebase_expr_onto(expr, &aggr_projection_exprs, &computed_exprs, input)
+        };
 
         // The direct arguments of an ordered-set aggregate are evaluated once
         // per group rather than per row, so they read grouped columns only.
         for aggregate in aggr_exprs {
             for direct in ordered_set_direct_arguments(aggregate) {
-                let direct = rebase_expr(
+                let direct = rebase_expr_onto(
                     &resolve_columns(direct, input)?,
                     &aggr_projection_exprs[..grouped_count],
+                    &computed_exprs[..grouped_count],
                     input,
                 )?;
                 check_columns_satisfy_exprs(
@@ -2729,7 +2875,7 @@ impl SqlToRel<'_> {
         // next we re-write the projection
         let select_exprs_post_aggr = select_exprs
             .iter()
-            .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
+            .map(|expr| Ok(under_written_name(over_groups(expr)?, expr)))
             .collect::<Result<Vec<Expr>>>()?;
 
         // A client may read a select item of a grouped query that is neither
@@ -2793,8 +2939,7 @@ impl SqlToRel<'_> {
         // Rewrite the HAVING expression to use the columns produced by the
         // aggregation.
         let having_expr_post_aggr = if let Some(having_expr) = having_expr_opt {
-            let having_expr_post_aggr =
-                rebase_expr(having_expr, &aggr_projection_exprs, input)?;
+            let having_expr_post_aggr = over_groups(having_expr)?;
 
             check_columns_satisfy_exprs(
                 &column_exprs_post_aggr,
@@ -2809,8 +2954,7 @@ impl SqlToRel<'_> {
         // Rewrite the QUALIFY expression to use the columns produced by the
         // aggregation.
         let qualify_expr_post_aggr = if let Some(qualify_expr) = qualify_expr_opt {
-            let qualify_expr_post_aggr =
-                rebase_expr(qualify_expr, &aggr_projection_exprs, input)?;
+            let qualify_expr_post_aggr = over_groups(qualify_expr)?;
 
             check_columns_satisfy_exprs(
                 &column_exprs_post_aggr,
@@ -2826,7 +2970,7 @@ impl SqlToRel<'_> {
         // that run over them do, whether or not any call does.
         let window_clause_post_aggr = window_clause_exprs
             .iter()
-            .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
+            .map(over_groups)
             .collect::<Result<Vec<Expr>>>()?;
         check_columns_satisfy_exprs(&column_exprs_post_aggr, &window_clause_post_aggr)?;
 
@@ -2836,17 +2980,13 @@ impl SqlToRel<'_> {
         let output_alias_or = |rewritten_expr: Expr| {
             select_exprs_post_aggr
                 .iter()
-                .find_map(|select_expr| {
-                    if let Expr::Alias(alias) = select_expr
-                        && alias.expr.as_ref() == &rewritten_expr
-                    {
-                        return Some(Expr::Column(Column::new(
-                            alias.relation.clone(),
-                            alias.name.clone(),
-                        )));
-                    }
-                    None
+                .position(|select_expr| {
+                    matches!(
+                        select_expr,
+                        Expr::Alias(alias) if alias.expr.as_ref() == &rewritten_expr
+                    )
                 })
+                .map(|position| output_or_computed(&select_exprs_post_aggr, position))
                 .unwrap_or(rewritten_expr)
         };
 
@@ -2855,8 +2995,7 @@ impl SqlToRel<'_> {
         let order_by_post_aggr = order_by_exprs
             .iter()
             .map(|sort_expr| {
-                let rewritten_expr =
-                    rebase_expr(&sort_expr.expr, &aggr_projection_exprs, input)?;
+                let rewritten_expr = over_groups(&sort_expr.expr)?;
                 Ok(sort_expr.with_expr(output_alias_or(rewritten_expr)))
             })
             .collect::<Result<Vec<SortExpr>>>()?;
@@ -2864,9 +3003,7 @@ impl SqlToRel<'_> {
         // Rewrite the DISTINCT ON expressions the same way.
         let distinct_on_post_aggr = distinct_on_exprs
             .iter()
-            .map(|expr| {
-                rebase_expr(expr, &aggr_projection_exprs, input).map(&output_alias_or)
-            })
+            .map(|expr| over_groups(expr).map(&output_alias_or))
             .collect::<Result<Vec<Expr>>>()?;
 
         // ORDER BY and DISTINCT ON items may name a grouping column, an
@@ -2892,6 +3029,18 @@ impl SqlToRel<'_> {
         // DISTINCT ON groups the aggregated rows, so every column it names is
         // grouped or aggregated, with or without GROUP BY.
         check_columns_satisfy_exprs(&all_valid_exprs, &distinct_on_post_aggr)?;
+
+        check_subqueries_read_groups(
+            select_exprs_post_aggr
+                .iter()
+                .chain(&having_expr_post_aggr)
+                .chain(&qualify_expr_post_aggr)
+                .chain(&window_clause_post_aggr)
+                .chain(&distinct_on_post_aggr)
+                .chain(order_by_post_aggr.iter().map(|sort| &sort.expr)),
+            input.schema(),
+            plan.schema(),
+        )?;
 
         Ok(AggregatePlanResult {
             plan,
@@ -3387,7 +3536,7 @@ fn parenthesized_relation_wildcard(expr: &SQLExpr) -> Option<&ObjectName> {
 }
 
 /// Returns true if the expression recursively contains an `Expr::Unnest` expression
-fn has_unnest_expr_recursively(expr: &Expr) -> bool {
+pub(crate) fn has_unnest_expr_recursively(expr: &Expr) -> bool {
     let mut has_unnest = false;
     let _ = expr.apply(|e| {
         if let Expr::Unnest(_) = e {
@@ -3458,6 +3607,72 @@ fn bind_unnest_order_by_to_output(
 /// The `index`-th output column of `plan`, as a column reference.
 fn unnest_output_column(plan: &LogicalPlan, index: usize) -> Expr {
     Expr::Column(Column::from(plan.schema().qualified_field(index)))
+}
+
+/// How a sort key reads the item at `position` of the select list `items`: as
+/// the output column of its name, or, where another item has the name too, as
+/// what the item computes.
+fn output_or_computed(items: &[Expr], position: usize) -> Expr {
+    let name = items[position].qualified_name();
+    let repeated = items
+        .iter()
+        .enumerate()
+        .any(|(other, item)| other != position && item.qualified_name() == name);
+    if repeated {
+        items[position].clone().unalias()
+    } else {
+        Expr::Column(Column::new(name.0, name.1))
+    }
+}
+
+/// [`without_naming_aliases`] of a borrowed expression.
+fn beneath_naming_aliases(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(Alias {
+        expr: named,
+        metadata: None,
+        ..
+    }) = expr
+    {
+        expr = named.as_ref();
+    }
+    expr
+}
+
+/// The sort keys `order_by` over the output of `plan`, whose select list is
+/// `select_exprs`: a key that writes a select item again is that item's output
+/// column, as PostgreSQL reads it. Under DISTINCT the rows the key would be
+/// computed from are gone, a column of theirs included, and a subquery is
+/// evaluated once for the item and its key. Every other key stays an
+/// expression, which an order the rows already have can answer.
+fn keys_as_output_columns(
+    plan: &LogicalPlan,
+    select_exprs: &[Expr],
+    order_by: Vec<SortExpr>,
+    distinct: bool,
+) -> Result<Vec<SortExpr>> {
+    if select_exprs.iter().any(has_unnest_expr_recursively) {
+        return Ok(order_by);
+    }
+    order_by
+        .into_iter()
+        .map(|sort| {
+            let key = beneath_naming_aliases(&sort.expr);
+            let reads_output = match key {
+                Expr::Column(column) => !distinct || plan.schema().has_column(column),
+                key => !(distinct || key.exists(|node| Ok(node.subquery().is_some()))?),
+            };
+            if reads_output {
+                return Ok(sort);
+            }
+            let item = select_exprs
+                .iter()
+                .position(|item| beneath_naming_aliases(item) == key);
+            Ok(match item {
+                Some(index) => sort.with_expr(unnest_output_column(plan, index)),
+                None => sort,
+            })
+        })
+        .collect()
 }
 
 /// Rebind an expression over the rows an UNNEST expansion reads onto the

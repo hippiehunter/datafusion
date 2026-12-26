@@ -56,6 +56,7 @@ use crate::planner::{
 };
 
 mod binary_op;
+pub(crate) mod expanded_calls;
 mod function;
 pub use function::scalar_subquery_ordering;
 pub(crate) mod grouping_set;
@@ -66,7 +67,7 @@ pub(crate) use order_by::PositionClause;
 mod sql_json;
 mod subquery;
 pub(crate) use subquery::RowWidthRefusal;
-use subquery::{row_constructor_elements, written_subquery};
+use subquery::{RowElement, row_constructor_elements, written_subquery};
 mod substring;
 mod unary_op;
 mod value;
@@ -2282,12 +2283,24 @@ impl SqlToRel<'_> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<Expr>> {
-        values
-            .iter()
-            .map(|value| {
-                self.sql_expr_to_logical_expr(value, input_schema, planner_context)
-            })
-            .collect::<Result<Vec<_>>>()
+        let mut fields = Vec::with_capacity(values.len());
+        for value in values {
+            let columns = match RowElement::of(value) {
+                RowElement::Columns(relation) => {
+                    self.columns_of_relation(relation, input_schema, planner_context)?
+                }
+                RowElement::Value(_) => None,
+            };
+            match columns {
+                Some(columns) => fields.extend(columns),
+                None => fields.push(self.sql_expr_to_logical_expr(
+                    value,
+                    input_schema,
+                    planner_context,
+                )?),
+            }
+        }
+        Ok(fields)
     }
 
     fn sql_in_list_to_expr(

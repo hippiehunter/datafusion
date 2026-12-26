@@ -22,6 +22,7 @@ use sqlparser::ast::{
     CreateTableLikeDefaults, CreateTableLikeOption, TableLikeOptionKind,
 };
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -506,6 +507,21 @@ fn view_row_relation(
         (Some(target), None) => TableReference::bare(target.view_name.clone()),
         _ => target_relation.clone(),
     }
+}
+
+/// Record in `planner_context` the name `range_variable` under which the
+/// expressions of a write read the row of its target: an alias the statement
+/// gives it where `aliased`, and otherwise the name of the relation it writes,
+/// which is `table`, or the view of `view_target`.
+fn declare_target_row(
+    planner_context: &mut PlannerContext,
+    range_variable: &TableReference,
+    table: &TableReference,
+    view_target: Option<&ViewDmlTarget>,
+    aliased: bool,
+) {
+    let relation = view_target.map_or_else(|| table.clone(), ViewDmlTarget::view);
+    planner_context.set_base_relation(range_variable.clone(), relation, aliased);
 }
 
 /// Build a temporary read-only row shape for expressions written against a
@@ -1546,6 +1562,10 @@ impl SqlToRel<'_> {
             delete.selection.as_ref(),
             returning_clause_items(delete.returning.as_ref()).filter(|_| plans_returning),
             None,
+            matches!(
+                &table.relation,
+                TableFactor::Table { alias: Some(_), .. }
+            ),
             rule,
             planner_context,
         )
@@ -3234,6 +3254,7 @@ impl SqlToRel<'_> {
         self.qualify_dml_rows(scan, condition)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn delete_to_plan_ref(
         &self,
         table: &TableWithJoins,
@@ -3241,6 +3262,8 @@ impl SqlToRel<'_> {
         predicate_expr: Option<&SQLExpr>,
         returning: Option<ReturningList<'_>>,
         view_target: Option<&ViewDmlTarget>,
+        // Whether the statement as written gives its target an alias.
+        aliased: bool,
         rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
@@ -3268,6 +3291,7 @@ impl SqlToRel<'_> {
                 rewritten.predicate.as_ref(),
                 rewritten_returning(rewritten.returning.as_deref(), returning),
                 Some(&view_target),
+                aliased,
                 rule,
                 outer_planner_context,
             )?;
@@ -3304,6 +3328,13 @@ impl SqlToRel<'_> {
         // tables can be specified to form joins for the WHERE clause. The
         // rows a rule reads are read, not deleted.
         let mut scan = self.plan_table_with_joins_ref(table, &mut planner_context)?;
+        declare_target_row(
+            &mut planner_context,
+            &read_relation,
+            &table_ref,
+            view_target,
+            aliased,
+        );
         if !rule.plans_rows() {
             scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
         } else if let Some(target) = view_target {
@@ -3374,10 +3405,17 @@ impl SqlToRel<'_> {
                 let binding_schema = binding_scope
                     .as_ref()
                     .map_or_else(|| statement_scan.schema(), LogicalPlan::schema);
-                let mut filter_expr = self.sql_to_expr_ref(
-                    predicate_expr,
+                let mut filter_expr = self.plan_for_each_row(
+                    "WHERE",
                     binding_schema,
                     &mut planner_context,
+                    |planner_context| {
+                        self.sql_to_expr_ref(
+                            predicate_expr,
+                            binding_schema,
+                            planner_context,
+                        )
+                    },
                 )?;
                 filter_expr =
                     self.plan_condition_expr(filter_expr, "WHERE", binding_schema)?;
@@ -4158,6 +4196,13 @@ impl SqlToRel<'_> {
         if let Some(alias) = table_alias {
             target_plan = self.apply_table_alias(target_plan, alias)?;
         }
+        declare_target_row(
+            planner_context,
+            &target_relation,
+            &table_ref,
+            view_target.as_ref(),
+            aliased,
+        );
 
         // `USING a JOIN b ON ...` makes the whole join the source relation, so
         // dropping the joins would let rows the join excludes reach the WHEN
@@ -4205,9 +4250,18 @@ impl SqlToRel<'_> {
         // the whole join would make a name the two sides share ambiguous, and
         // would let a clause read a row that is not there.
         let mut target_read_columns = Vec::new();
+        // The part of the statement being bound, as PostgreSQL names it.
+        let part = Cell::new("JOIN conditions");
         let mut normalize_expr_in =
             |written: Written<'_>, schema: &DFSchema| -> Result<Expr> {
-                let expr = self.written_to_expr(written, schema, planner_context)?;
+                let expr = self.plan_for_each_row(
+                    part.get(),
+                    schema,
+                    planner_context,
+                    |planner_context| {
+                        self.written_to_expr(written, schema, planner_context)
+                    },
+                )?;
                 let mut using_columns = HashSet::new();
                 expr_to_columns(&expr, &mut using_columns)?;
                 let expr = normalize_col_with_schemas_and_ambiguity_check(
@@ -4281,6 +4335,7 @@ impl SqlToRel<'_> {
                     })
                     .map(|transformed| transformed.data)
             };
+            part.set("MERGE WHEN conditions");
             // `WHEN ... AND` requires a boolean; a bare `ON` is planned as
             // written, as PostgreSQL leaves it uncoerced.
             let predicate = match clause.predicate {
@@ -4294,6 +4349,7 @@ impl SqlToRel<'_> {
 
             let action = match clause.action {
                 ast::MergeAction::Insert(insert) => {
+                    part.set("WHERE");
                     let insert_predicate = insert
                         .where_clause
                         .map(|clause| normalize_expr(Written::Expr(&clause)))
@@ -4378,6 +4434,7 @@ impl SqlToRel<'_> {
                         }
                         named
                     };
+                    part.set("VALUES");
                     let kind = match insert.kind {
                         // DEFAULT VALUES is the whole row taken from defaults:
                         // an empty explicit row that the expansion below fills.
@@ -4447,6 +4504,7 @@ impl SqlToRel<'_> {
                     where_clause,
                     delete_where,
                 } => {
+                    part.set("UPDATE");
                     let SetList {
                         columns: set_columns,
                         rows: set_rows,
@@ -4542,6 +4600,7 @@ impl SqlToRel<'_> {
                         )?;
                         assignments.push(MergeAssignment { column, value });
                     }
+                    part.set("WHERE");
                     MergeAction::Update(MergeUpdateExpr {
                         assignments,
                         update_predicate: where_clause
@@ -4969,6 +5028,13 @@ impl SqlToRel<'_> {
         // Build scan, join with from table if it exists. The rows a rule
         // reads are read, not updated.
         let mut scan = self.plan_table_with_joins_ref(table, &mut planner_context)?;
+        declare_target_row(
+            &mut planner_context,
+            &read_relation,
+            &table_name,
+            view_target,
+            aliased,
+        );
         if !rule.plans_rows() {
             scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
         } else if let Some(target) = view_target {
@@ -5046,10 +5112,17 @@ impl SqlToRel<'_> {
                 let binding_schema = binding_scope
                     .as_ref()
                     .map_or_else(|| statement_scan.schema(), LogicalPlan::schema);
-                let mut filter_expr = self.sql_to_expr_ref(
-                    predicate_expr,
+                let mut filter_expr = self.plan_for_each_row(
+                    "WHERE",
                     binding_schema,
                     &mut planner_context,
+                    |planner_context| {
+                        self.sql_to_expr_ref(
+                            predicate_expr,
+                            binding_schema,
+                            planner_context,
+                        )
+                    },
                 )?;
                 filter_expr =
                     self.plan_condition_expr(filter_expr, "WHERE", binding_schema)?;
@@ -5134,11 +5207,15 @@ impl SqlToRel<'_> {
 
         // An expression of the SET list, over the rows the statement updates.
         let mut bind_set_expression = |written: Written<'_>| -> Result<Expr> {
-            let expr = read_rule_rows(self.written_to_expr(
-                written,
+            let expr = self.plan_for_each_row(
+                "UPDATE",
                 assignment_schema,
                 &mut planner_context,
-            )?)?;
+                |planner_context| {
+                    self.written_to_expr(written, assignment_schema, planner_context)
+                },
+            )?;
+            let expr = read_rule_rows(expr)?;
             target_select_rights =
                 target_select_rights.and(TargetSelectRights::reading_and_recording(
                     &read_relation,
@@ -6545,6 +6622,13 @@ impl SqlToRel<'_> {
                     .map_or(target_width, |target| target.read_expressions.len()),
                 statement: ReturningStatement::Insert,
             };
+            declare_target_row(
+                outer_planner_context,
+                &row_relation,
+                &table_name,
+                view_target,
+                table_alias.is_some(),
+            );
             let bound = self.bind_returning(&scope, returning, outer_planner_context)?;
             target_select_rights = target_select_rights
                 .and(bound.record_target_reads(&row_relation, &mut target_read_columns)?);
@@ -6647,6 +6731,13 @@ impl SqlToRel<'_> {
             (None, Some(target)) => TableReference::bare(target.view_name.as_str()),
             (None, None) => TableReference::bare(table_name.table()),
         };
+        declare_target_row(
+            planner_context,
+            &table_ref,
+            table_name,
+            view_target,
+            table_alias.is_some(),
+        );
         // PostgreSQL looks a constraint up among those of the relation the
         // statement names, before it reads the action. A view has none.
         let constraint = match &conflict.conflict_target {
@@ -6712,9 +6803,17 @@ impl SqlToRel<'_> {
                     _ => None,
                 };
                 let clause_schema = view_schema.as_ref().unwrap_or(&combined_schema);
+                // The part of the clause being bound, as PostgreSQL names it.
+                let part = Cell::new("UPDATE");
                 let mut bind = |written: Written<'_>| -> Result<Expr> {
-                    let expr =
-                        self.written_to_expr(written, clause_schema, planner_context)?;
+                    let expr = self.plan_for_each_row(
+                        part.get(),
+                        clause_schema,
+                        planner_context,
+                        |planner_context| {
+                            self.written_to_expr(written, clause_schema, planner_context)
+                        },
+                    )?;
                     let mut using_columns = HashSet::new();
                     expr_to_columns(&expr, &mut using_columns)?;
                     let expr = normalize_col_with_schemas_and_ambiguity_check(
@@ -6895,6 +6994,7 @@ impl SqlToRel<'_> {
                 }
 
                 // Plan the optional WHERE clause
+                part.set("WHERE");
                 let selection = match &do_update.selection {
                     Some(selection) => Some(self.plan_condition_expr(
                         bind(Written::Expr(selection))?,

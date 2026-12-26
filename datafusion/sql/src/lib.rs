@@ -60,6 +60,7 @@ mod query;
 mod relation;
 pub mod resolve;
 mod row_presence;
+pub mod row_sublink;
 pub mod rule_action;
 mod select;
 mod set_expr;

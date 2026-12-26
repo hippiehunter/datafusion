@@ -33,7 +33,6 @@ use crate::planner::{
     PlannedRelation, PlannerContext, WholeRowSource,
     RelationPlannerContext,
     RelationPlanning, SqlToRel, TableSampleMethod as LogicalTableSampleMethod,
-    columns_in_reach,
 };
 
 use arrow::datatypes::{DataType, Field};
@@ -1100,20 +1099,24 @@ impl SqlToRel<'_> {
         let old_from_schema = planner_context
             .set_outer_from_schema(None)
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
-        let new_query_schema = match planner_context.outer_query_schema() {
-            Some(old_query_schema) => Some(Arc::new(columns_in_reach(
-                old_from_schema.as_ref(),
-                old_query_schema,
-            )?)),
-            None => Some(Arc::clone(&old_from_schema)),
-        };
-        let old_query_schema = planner_context.set_outer_query_schema(new_query_schema);
+        // The items written before this one are the rows of the query it is
+        // in, which a name reaches before those of the queries around that.
+        let level =
+            planner_context.push_outer_query_schema(Arc::clone(&old_from_schema));
 
         let plan = self.create_relation_ref(subquery, planner_context)?;
         let outer_ref_columns = plan.all_out_ref_exprs();
 
-        planner_context.set_outer_query_schema(old_query_schema);
+        planner_context.pop_outer_query_schema(level);
         planner_context.set_outer_from_schema(Some(old_from_schema));
+        // An aggregate over those items alone belongs to the query whose FROM
+        // clause this is, which has not grouped its rows yet.
+        if !planner_context.take_outer_level_aggregates(level).is_empty() {
+            return refusal_err!(
+                "42803",
+                "aggregate functions are not allowed in FROM clause of their own query level"
+            );
+        }
 
         // We can omit the subquery wrapper if there are no columns
         // referencing the outer scope. A definition planned to be printed

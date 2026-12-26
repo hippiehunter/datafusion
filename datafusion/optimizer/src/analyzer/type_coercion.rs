@@ -67,7 +67,7 @@ use datafusion_expr::{
 /// and performing the expression rewrites.
 #[derive(Default, Debug)]
 pub struct TypeCoercion {
-    set_operation_inputs_as_written: bool,
+    queries_as_written: bool,
 }
 
 impl TypeCoercion {
@@ -78,10 +78,12 @@ impl TypeCoercion {
     /// Coercion of a plan to be printed back as SQL rather than executed. As
     /// in PostgreSQL's parse tree, the inputs of a set operation keep the
     /// expressions and the column names their queries wrote; only the
-    /// operation's output takes their common types.
-    pub fn keeping_set_operation_inputs() -> Self {
+    /// operation's output takes their common types. A sub-select compared by
+    /// `IN`, `ANY` or `ALL` keeps its column too, and the operand beside it
+    /// its type: the operator of the comparison says what it reads them as.
+    pub fn keeping_queries_as_written() -> Self {
         Self {
-            set_operation_inputs_as_written: true,
+            queries_as_written: true,
         }
     }
 }
@@ -118,7 +120,7 @@ impl AnalyzerRule for TypeCoercion {
                 analyze_internal(
                     &empty_schema,
                     plan,
-                    self.set_operation_inputs_as_written,
+                    self.queries_as_written,
                 )
             })?
             .data;
@@ -134,7 +136,7 @@ impl AnalyzerRule for TypeCoercion {
 fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
-    set_operation_inputs_as_written: bool,
+    queries_as_written: bool,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -160,7 +162,7 @@ fn analyze_internal(
             let right = coerced_over_current_outer_types(
                 Arc::unwrap_or_clone(join.right),
                 join.left.schema(),
-                set_operation_inputs_as_written,
+                queries_as_written,
             )?;
             join.right = Arc::new(right);
             LogicalPlan::Join(join)
@@ -178,7 +180,7 @@ fn analyze_internal(
 
     let plan = match plan {
         LogicalPlan::Dml(dml) => {
-            coerce_conflict_update(dml, set_operation_inputs_as_written)?
+            coerce_conflict_update(dml, queries_as_written)?
                 .update_data(LogicalPlan::Dml)
         }
         other => Transformed::no(other),
@@ -186,7 +188,7 @@ fn analyze_internal(
 
     let mut expr_rewrite = TypeCoercionRewriter {
         schema: &schema,
-        set_operation_inputs_as_written,
+        queries_as_written,
     };
 
     let name_preserver = NamePreserver::new(&plan.data);
@@ -211,14 +213,14 @@ fn analyze_internal(
 /// is compared with the rows of one.
 fn coerce_conflict_update(
     dml: DmlStatement,
-    set_operation_inputs_as_written: bool,
+    queries_as_written: bool,
 ) -> Result<Transformed<DmlStatement>> {
     let Some(rows) = dml.conflict_update_scope()? else {
         return Ok(Transformed::no(dml));
     };
     let mut rewriter = TypeCoercionRewriter {
         schema: &rows,
-        set_operation_inputs_as_written,
+        queries_as_written,
     };
     dml.map_conflict_update(|expr| rewriter.coerce_expr(expr))
 }
@@ -233,7 +235,7 @@ fn coerce_conflict_update(
 fn coerced_over_current_outer_types(
     subquery: LogicalPlan,
     outer: &DFSchema,
-    set_operation_inputs_as_written: bool,
+    queries_as_written: bool,
 ) -> Result<LogicalPlan> {
     let typed = with_current_outer_types(subquery, outer, &mut Vec::new())?;
     if !typed.transformed {
@@ -243,7 +245,7 @@ fn coerced_over_current_outer_types(
     typed
         .data
         .transform_up_with_subqueries(|plan| {
-            analyze_internal(&empty_schema, plan, set_operation_inputs_as_written)
+            analyze_internal(&empty_schema, plan, queries_as_written)
         })
         .map(|coerced| coerced.data)
 }
@@ -336,8 +338,8 @@ fn with_current_outer_types(
 /// Rewrite expressions to apply type coercion.
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
-    /// See [`TypeCoercion::keeping_set_operation_inputs`].
-    set_operation_inputs_as_written: bool,
+    /// See [`TypeCoercion::keeping_queries_as_written`].
+    queries_as_written: bool,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -346,7 +348,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     pub fn new(schema: &'a DFSchema) -> Self {
         Self {
             schema,
-            set_operation_inputs_as_written: false,
+            queries_as_written: false,
         }
     }
 
@@ -358,7 +360,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// the subquery reads, its outer references are typed again and its
     /// operators coerced again over them.
     fn analyze_subquery(&self, subquery: Arc<LogicalPlan>) -> Result<LogicalPlan> {
-        let as_written = self.set_operation_inputs_as_written;
+        let as_written = self.queries_as_written;
         let subquery = coerced_over_current_outer_types(
             Arc::unwrap_or_clone(subquery),
             self.schema,
@@ -374,7 +376,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     pub fn coerce_plan(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
         match plan {
             LogicalPlan::Join(join) => self.coerce_join(join),
-            LogicalPlan::Union(union) if self.set_operation_inputs_as_written => {
+            LogicalPlan::Union(union) if self.queries_as_written => {
                 Self::coerce_union_output(union)
             }
             LogicalPlan::Union(union) => Self::coerce_union(union),
@@ -535,6 +537,38 @@ impl TypeCoercionRewriter<'_> {
         transform_up_by_type(expr, schema, &mut |node| self.coerce_node(node))
     }
 
+    /// `operand` and the sub-select whose one column `construct` compares it
+    /// with, both of their common type, the sub-select coerced itself. A plan
+    /// that keeps its queries as written keeps the types of both.
+    fn coerce_subquery_comparison(
+        &self,
+        operand: Box<Expr>,
+        subquery: Subquery,
+        construct: &str,
+    ) -> Result<(Box<Expr>, Subquery)> {
+        let subquery = Subquery {
+            subquery: Arc::new(self.analyze_subquery(subquery.subquery)?),
+            outer_ref_columns: subquery.outer_ref_columns,
+            spans: subquery.spans,
+        };
+        if self.queries_as_written {
+            return Ok((operand, subquery));
+        }
+        let operand_type = operand.get_type(self.schema)?;
+        let column_type = subquery.subquery.schema().field(0).data_type();
+        let common_type =
+            comparison_coercion(&operand_type, column_type).ok_or_else(|| {
+                refusal_datafusion_err!(
+                    "42883",
+                    "expr type {operand_type} can't cast to {column_type} in {construct}"
+                )
+            })?;
+        Ok((
+            Box::new(operand.cast_to(&common_type, self.schema)?),
+            cast_subquery(subquery, &common_type)?,
+        ))
+    }
+
     /// Coerce the operands of `expr`, which are coerced themselves.
     fn coerce_node(&mut self, expr: Expr) -> Result<Transformed<Expr>> {
         match expr {
@@ -569,23 +603,10 @@ impl TypeCoercionRewriter<'_> {
                 subquery,
                 negated,
             }) => {
-                let new_plan = self.analyze_subquery(subquery.subquery)?;
-                let expr_type = expr.get_type(self.schema)?;
-                let subquery_type = new_plan.schema().field(0).data_type();
-                let common_type = comparison_coercion(&expr_type, subquery_type).ok_or(
-                    refusal_datafusion_err!("42883",
-                    "expr type {expr_type} can't cast to {subquery_type} in InSubquery"
-                ),
-                )?;
-                let new_subquery = Subquery {
-                    subquery: Arc::new(new_plan),
-                    outer_ref_columns: subquery.outer_ref_columns,
-                    spans: subquery.spans,
-                };
+                let (expr, subquery) =
+                    self.coerce_subquery_comparison(expr, subquery, "InSubquery")?;
                 Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
-                    Box::new(expr.cast_to(&common_type, self.schema)?),
-                    cast_subquery(new_subquery, &common_type)?,
-                    negated,
+                    expr, subquery, negated,
                 ))))
             }
             Expr::Not(expr) => Ok(Transformed::yes(not(get_casted_expr_for_bool_op(
@@ -813,27 +834,12 @@ impl TypeCoercionRewriter<'_> {
             }
             Expr::AnyExpr(AnyExpr { expr, op, source }) => match source {
                 QuantifiedSource::Subquery(subquery) => {
-                    let new_plan = self.analyze_subquery(subquery.subquery)?;
-                    let expr_type = expr.get_type(self.schema)?;
-                    let subquery_type = new_plan.schema().field(0).data_type();
-                    let common_type =
-                        comparison_coercion(&expr_type, subquery_type).ok_or(
-                            refusal_datafusion_err!("42883",
-                                "expr type {expr_type} can't cast to {subquery_type} in AnyExpr"
-                            ),
-                        )?;
-                    let new_subquery = Subquery {
-                        subquery: Arc::new(new_plan),
-                        outer_ref_columns: subquery.outer_ref_columns,
-                        spans: subquery.spans,
-                    };
+                    let (expr, subquery) =
+                        self.coerce_subquery_comparison(expr, subquery, "AnyExpr")?;
                     Ok(Transformed::yes(Expr::AnyExpr(AnyExpr::new(
-                        Box::new(expr.cast_to(&common_type, self.schema)?),
+                        expr,
                         op,
-                        QuantifiedSource::Subquery(cast_subquery(
-                            new_subquery,
-                            &common_type,
-                        )?),
+                        QuantifiedSource::Subquery(subquery),
                     ))))
                 }
                 // An array source, and each comparison of a list (already
@@ -845,27 +851,12 @@ impl TypeCoercionRewriter<'_> {
             },
             Expr::AllExpr(AllExpr { expr, op, source }) => match source {
                 QuantifiedSource::Subquery(subquery) => {
-                    let new_plan = self.analyze_subquery(subquery.subquery)?;
-                    let expr_type = expr.get_type(self.schema)?;
-                    let subquery_type = new_plan.schema().field(0).data_type();
-                    let common_type =
-                        comparison_coercion(&expr_type, subquery_type).ok_or(
-                            refusal_datafusion_err!("42883",
-                                "expr type {expr_type} can't cast to {subquery_type} in AllExpr"
-                            ),
-                        )?;
-                    let new_subquery = Subquery {
-                        subquery: Arc::new(new_plan),
-                        outer_ref_columns: subquery.outer_ref_columns,
-                        spans: subquery.spans,
-                    };
+                    let (expr, subquery) =
+                        self.coerce_subquery_comparison(expr, subquery, "AllExpr")?;
                     Ok(Transformed::yes(Expr::AllExpr(AllExpr::new(
-                        Box::new(expr.cast_to(&common_type, self.schema)?),
+                        expr,
                         op,
-                        QuantifiedSource::Subquery(cast_subquery(
-                            new_subquery,
-                            &common_type,
-                        )?),
+                        QuantifiedSource::Subquery(subquery),
                     ))))
                 }
                 // An array source, and each comparison of a list (already
@@ -1934,7 +1925,7 @@ mod test {
             EmptyRelation: rows=1
         ");
         let printed =
-            TypeCoercion::keeping_set_operation_inputs().analyze(union, &options)?;
+            TypeCoercion::keeping_queries_as_written().analyze(union, &options)?;
         assert_snapshot!(printed, @r"
         Union
           Projection: Int32(1) AS a
@@ -3578,6 +3569,51 @@ mod test {
           EmptyRelation: rows=0
         "
         )
+    }
+
+    /// A plan to be printed holds the sub-select of `IN`, `ANY` and `ALL` and
+    /// the operand beside it as the query wrote them.
+    #[test]
+    fn a_plan_kept_as_written_casts_neither_side_of_a_subquery_comparison() -> Result<()>
+    {
+        let members = || Subquery {
+            subquery: empty_with_type(DataType::Int32),
+            outer_ref_columns: vec![],
+            spans: Spans::new(),
+        };
+        let operand = || Box::new(col("a"));
+        for comparison in [
+            Expr::InSubquery(InSubquery::new(operand(), members(), false)),
+            Expr::AnyExpr(expr::AnyExpr::new(
+                operand(),
+                Operator::Eq,
+                expr::QuantifiedSource::Subquery(members()),
+            )),
+            Expr::AllExpr(expr::AllExpr::new(
+                operand(),
+                Operator::Lt,
+                expr::QuantifiedSource::Subquery(members()),
+            )),
+        ] {
+            let plan = LogicalPlan::Filter(Filter::try_new(
+                comparison.clone(),
+                empty_with_type(DataType::Int64),
+            )?);
+            let options = ConfigOptions::default();
+            let written = TypeCoercion::keeping_queries_as_written()
+                .analyze(plan.clone(), &options)?;
+            let LogicalPlan::Filter(written) = written else {
+                panic!("expected the filter");
+            };
+            assert_eq!(written.predicate, comparison);
+            let LogicalPlan::Filter(executed) =
+                TypeCoercion::new().analyze(plan, &options)?
+            else {
+                panic!("expected the filter");
+            };
+            assert_ne!(executed.predicate, comparison);
+        }
+        Ok(())
     }
 
     /// A column computed from two integer widths takes the wider when its

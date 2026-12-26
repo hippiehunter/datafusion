@@ -35,7 +35,8 @@ use std::sync::Arc;
 use arrow::datatypes::Field;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, Result};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion_expr::bound_row::{column_of_its_query, hidden_level};
+use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Subquery};
 
 use crate::planner::PlannerContext;
 
@@ -103,13 +104,7 @@ fn outer_aggregate_level(
             }
             expr => {
                 if let Some(subquery) = expr.subquery() {
-                    let mut escaping = Vec::new();
-                    escaping_outer_references(
-                        subquery.subquery.as_ref(),
-                        &mut Vec::new(),
-                        &mut escaping,
-                    )?;
-                    for column in &escaping {
+                    for column in &outer_reads(subquery)? {
                         // The query being planned is the nearest one around
                         // the subquery, so its columns are found first.
                         if local_schema.has_column(column) {
@@ -131,10 +126,55 @@ fn outer_aggregate_level(
     Ok(if local { None } else { level })
 }
 
+/// The columns `subquery` reads of the queries around it, a subquery nested in
+/// it included.
+pub(crate) fn outer_reads(subquery: &Subquery) -> Result<Vec<Column>> {
+    let mut escaping = Vec::new();
+    escaping_outer_references(
+        subquery.subquery.as_ref(),
+        &mut Vec::new(),
+        &mut escaping,
+    )?;
+    Ok(escaping)
+}
+
+/// The columns of `rows`, those `expr` is evaluated over, that its subqueries
+/// read. An outer reference names a column as its query has it, so one
+/// without a relation is to no relation's column of the same name.
+pub(crate) fn columns_read_by_subqueries(
+    expr: &Expr,
+    rows: &DFSchema,
+) -> Result<Vec<Column>> {
+    let mut reads = Vec::new();
+    expr.apply(|node| {
+        if let Some(subquery) = node.subquery() {
+            reads.extend(
+                outer_reads(subquery)?
+                    .into_iter()
+                    .filter(|column| has_column_as_named(rows, column)),
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(reads)
+}
+
+/// Whether `schema` has `column` under exactly the name an outer reference
+/// gives it.
+pub(crate) fn has_column_as_named(schema: &DFSchema, column: &Column) -> bool {
+    match &column.relation {
+        Some(_) => schema.has_column(column),
+        None => schema
+            .iter()
+            .any(|(relation, field)| relation.is_none() && field.name() == &column.name),
+    }
+}
+
 /// Collect into `escaping` the columns `plan`, a subquery, reads from outside
 /// itself. `enclosing` holds, for each subquery between the outermost one
 /// walked and `plan`, the schemas of that subquery's own relations: an outer
-/// reference found in one of them stays inside the outermost subquery.
+/// reference found in one of them stays inside the outermost subquery. A
+/// LATERAL item reads the items to its left as the query around it.
 fn escaping_outer_references(
     plan: &LogicalPlan,
     enclosing: &mut Vec<Vec<DFSchemaRef>>,
@@ -146,6 +186,13 @@ fn escaping_outer_references(
         Ok(TreeNodeRecursion::Continue)
     })?;
     plan.apply(|node| {
+        if let LogicalPlan::Subquery(lateral) = node {
+            enclosing.push(own.clone());
+            let read =
+                escaping_outer_references(&lateral.subquery, enclosing, escaping);
+            enclosing.pop();
+            return read.map(|()| TreeNodeRecursion::Jump);
+        }
         for expr in node.expressions() {
             expr.apply(|expr| {
                 match expr {
@@ -178,14 +225,18 @@ fn escaping_outer_references(
     Ok(())
 }
 
-/// The innermost enclosing query whose schema carries `column`.
+/// The innermost enclosing query whose schema carries `column`, or the one a
+/// column read past a relation of the same name states
+/// ([`hidden_level`]).
 fn column_level(column: &Column, stack: &[DFSchemaRef]) -> Option<usize> {
-    stack
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, schema)| schema.has_column(column))
-        .map(|(index, _)| index)
+    hidden_level(column).or_else(|| {
+        stack
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, schema)| schema.has_column(column))
+            .map(|(index, _)| index)
+    })
 }
 
 /// Rewrite the aggregate as the query at `level` sees it: references to that
@@ -197,7 +248,7 @@ fn rebase_to_level(aggregate: Expr, level: usize, stack: &[DFSchemaRef]) -> Resu
             Expr::OuterReferenceColumn(_, ref column)
                 if column_level(column, stack) == Some(level) =>
             {
-                Ok(Transformed::yes(Expr::Column(column.clone())))
+                Ok(Transformed::yes(Expr::Column(column_of_its_query(column))))
             }
             other => Ok(Transformed::no(other)),
         })

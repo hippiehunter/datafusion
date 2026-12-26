@@ -142,10 +142,17 @@ impl SqlToRel<'_> {
             JoinConstraint::On(sql_expr) => {
                 let join_schema = left.schema().join(right.schema())?;
                 // parse ON expression
-                let expr = self.plan_ansi_join_condition(
-                    sql_expr.as_ref(),
+                let expr = self.plan_for_each_row(
+                    "JOIN conditions",
                     &join_schema,
                     planner_context,
+                    |planner_context| {
+                        self.plan_ansi_join_condition(
+                            sql_expr.as_ref(),
+                            &join_schema,
+                            planner_context,
+                        )
+                    },
                 )?;
                 let expr = self.plan_condition_expr(expr, "JOIN/ON", &join_schema)?;
                 LogicalPlanBuilder::from(left)

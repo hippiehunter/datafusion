@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use common::{MockContextProvider, MockSessionState};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{DFSchema, Result, ScalarValue, TableReference, plan_err};
@@ -38,12 +38,13 @@ use datafusion_expr::{
 use datafusion_sql::parser::{DFParser, Statement as DfStatement};
 use datafusion_sql::planner::{
     ContextProvider, ExprPlanner, FUNCTION_ROW_TYPE_METADATA_KEY, PlannedRelation,
-    PlannerResult, RelationPlanner, RelationPlannerContext, RelationPlanning,
+    PlannerContext, PlannerResult, RelationPlanner, RelationPlannerContext, RelationPlanning,
     SetReturningColumns, SqlToRel, WholeRowSource,
 };
 use datafusion_sql::definition_plan::FunctionRelationCall;
 use sqlparser::ast::{SetExpr, Statement as SqlStatement, TableFactor};
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NamedStruct(Signature, bool);
@@ -100,12 +101,12 @@ impl ExprPlanner for RowPlanner {
     }
 }
 
-struct SystemColumnSource(Arc<arrow::datatypes::Schema>);
+struct SystemColumnSource(Arc<Schema>);
 impl TableSource for SystemColumnSource {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn schema(&self) -> Arc<arrow::datatypes::Schema> {
+    fn schema(&self) -> Arc<Schema> {
         Arc::clone(&self.0)
     }
 }
@@ -164,7 +165,7 @@ impl ContextProvider for OwnerContext {
                 )),
             ));
             return Ok(Arc::new(SystemColumnSource(Arc::new(
-                arrow::datatypes::Schema::new(fields),
+                Schema::new(fields),
             ))));
         }
         self.inner.get_table_source(name)
@@ -256,6 +257,7 @@ impl ContextProvider for OwnerContext {
         }
         let source = source.map(|source| match source {
             WholeRowSource::Relation(relation) => relation.to_string(),
+            WholeRowSource::RowOf(relation) => format!("row of {relation}"),
             WholeRowSource::FunctionResult(identity) => format!("type {identity}"),
         });
         self.calls
@@ -558,6 +560,43 @@ fn whole_row_of_an_enclosing_query_is_a_record_of_its_outer_references() {
             panic!("{sql}: an enclosing query's whole row must be a record")
         };
         assert_eq!(fields.len(), 2, "{sql}");
+    }
+}
+
+/// An expression over one row of a relation reads the row as that relation's,
+/// from a subquery of its own too, while a FROM item of the row's name is
+/// what it reads.
+#[test]
+fn whole_row_of_an_expression_over_one_row_is_of_its_relation() {
+    let row = Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("j", DataType::Utf8, true),
+    ]);
+    let schema = DFSchema::try_from_qualified_schema("r", &row).unwrap();
+    for (sql, source) in [
+        ("r IS NOT NULL", Some("row of s.r")),
+        ("(SELECT r FROM typed_columns t)", Some("row of s.r")),
+        ("(SELECT r FROM (SELECT * FROM typed_columns) r)", None),
+        ("(SELECT r FROM typed_columns r)", Some("typed_columns")),
+    ] {
+        let context = OwnerContext::new();
+        let expression = Parser::new(&PostgreSqlDialect {})
+            .try_with_sql(sql)
+            .unwrap()
+            .parse_expr()
+            .unwrap();
+        let mut planner_context = PlannerContext::new().with_row_of(
+            TableReference::bare("r"),
+            TableReference::partial("s", "r"),
+        );
+        SqlToRel::new(&context)
+            .sql_to_expr(expression, &schema, &mut planner_context)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(
+            *context.calls.borrow(),
+            vec![("r".into(), source.map(str::to_owned))],
+            "{sql}"
+        );
     }
 }
 

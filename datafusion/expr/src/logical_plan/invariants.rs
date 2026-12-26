@@ -23,10 +23,8 @@ use datafusion_common::descent::check_descent;
 use datafusion_common::refusal_err;
 
 use crate::{
-    Aggregate, Expr, Filter, Join, JoinType, LogicalPlan, Window,
+    Aggregate, Expr, Filter, Join, JoinType, LogicalPlan,
     expr::{Exists, InSubquery},
-    expr_rewriter::strip_outer_reference,
-    utils::{collect_subquery_cols, split_conjunction},
 };
 
 use super::Extension;
@@ -174,35 +172,9 @@ pub fn check_subquery_expr(
         if subquery.subquery.schema().fields().len() > 1 {
             return refusal_err!("42601", "subquery must return only one column");
         }
-        // Correlated scalar subquery must be aggregated to return at most one row
+        // Any query may be read as a value: a second row for one row of the
+        // outer plan is an error of the evaluation.
         if !subquery.outer_ref_columns.is_empty() {
-            match strip_inner_query(inner_plan) {
-                LogicalPlan::Aggregate(agg) => {
-                    check_aggregation_in_scalar_subquery(inner_plan, agg)
-                }
-                LogicalPlan::Filter(Filter { input, .. })
-                    if matches!(input.as_ref(), LogicalPlan::Aggregate(_)) =>
-                {
-                    if let LogicalPlan::Aggregate(agg) = input.as_ref() {
-                        check_aggregation_in_scalar_subquery(inner_plan, agg)
-                    } else {
-                        Ok(())
-                    }
-                }
-                _ => {
-                    if inner_plan
-                        .max_rows()
-                        .filter(|max_row| *max_row <= 1)
-                        .is_some()
-                    {
-                        Ok(())
-                    } else {
-                        refusal_err!("0A000",
-                            "Correlated scalar subquery must be aggregated to return at most one row"
-                        )
-                    }
-                }
-            }?;
             match outer_plan {
                 LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => Ok(()),
                 LogicalPlan::Aggregate(Aggregate {
@@ -269,15 +241,8 @@ fn check_inner_plan(inner_plan: &LogicalPlan) -> Result<()> {
             Ok(())
         }
         LogicalPlan::Filter(Filter { input, .. }) => check_inner_plan(input),
-        LogicalPlan::Window(window) => {
-            check_mixed_out_refer_in_window(window)?;
-            inner_plan.apply_children(|plan| {
-                check_inner_plan(plan)?;
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            Ok(())
-        }
         LogicalPlan::Projection(_)
+        | LogicalPlan::Window(_)
         | LogicalPlan::Distinct(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Union(_)
@@ -340,79 +305,6 @@ fn check_no_outer_references(inner_plan: &LogicalPlan) -> Result<()> {
         refusal_err!("0A000",
             "Accessing outer reference columns is not allowed in the plan: {}",
             inner_plan.display()
-        )
-    } else {
-        Ok(())
-    }
-}
-
-fn check_aggregation_in_scalar_subquery(
-    inner_plan: &LogicalPlan,
-    agg: &Aggregate,
-) -> Result<()> {
-    if agg.aggr_expr.is_empty() {
-        return refusal_err!("0A000",
-            "Correlated scalar subquery must be aggregated to return at most one row"
-        );
-    }
-    if !agg.group_expr.is_empty() {
-        let correlated_exprs = get_correlated_expressions(inner_plan)?;
-        let inner_subquery_cols =
-            collect_subquery_cols(&correlated_exprs, agg.input.schema())?;
-        let mut group_columns = agg
-            .group_expr
-            .iter()
-            .map(|group| Ok(group.column_refs().into_iter().cloned().collect::<Vec<_>>()))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten();
-
-        if !group_columns.all(|group| inner_subquery_cols.contains(&group)) {
-            // Group BY columns must be a subset of columns in the correlated expressions
-            return refusal_err!("0A000",
-                "A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns"
-            );
-        }
-    }
-    Ok(())
-}
-
-fn strip_inner_query(inner_plan: &LogicalPlan) -> &LogicalPlan {
-    match inner_plan {
-        LogicalPlan::Projection(projection) => {
-            strip_inner_query(projection.input.as_ref())
-        }
-        LogicalPlan::SubqueryAlias(alias) => strip_inner_query(alias.input.as_ref()),
-        other => other,
-    }
-}
-
-fn get_correlated_expressions(inner_plan: &LogicalPlan) -> Result<Vec<Expr>> {
-    let mut exprs = vec![];
-    inner_plan.apply_with_subqueries(|plan| {
-        if let LogicalPlan::Filter(Filter { predicate, .. }) = plan {
-            let (correlated, _): (Vec<_>, Vec<_>) = split_conjunction(predicate)
-                .into_iter()
-                .partition(|e| e.contains_outer());
-
-            for expr in correlated {
-                exprs.push(strip_outer_reference(expr.clone())?);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(exprs)
-}
-
-/// Check whether the window expressions contain a mixture of out reference columns and inner columns
-fn check_mixed_out_refer_in_window(window: &Window) -> Result<()> {
-    let mixed = window
-        .window_expr
-        .iter()
-        .any(|win_expr| win_expr.contains_outer() && win_expr.any_column_refs());
-    if mixed {
-        refusal_err!("0A000",
-            "Window expressions should not contain a mixed of outer references and inner columns"
         )
     } else {
         Ok(())

@@ -10568,12 +10568,11 @@ mod planner_recorded_facts {
     use datafusion_common::metadata::FieldMetadata;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_common::{
-        DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue,
+        Column, DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue,
         TableReference,
     };
     use datafusion_expr::expr::{
-        ARRAY_SUBLINK, ROW_IN_SUBLINK, SUBLINK_METADATA_KEY, WindowFunction,
-        WindowReference,
+        ARRAY_SUBLINK, SUBLINK_METADATA_KEY, WindowFunction, WindowReference,
     };
     use datafusion_expr::logical_plan::{SetOperation, SetOperationKind};
     use datafusion_expr::expr::SortComparison;
@@ -10583,6 +10582,7 @@ mod planner_recorded_facts {
     };
     use datafusion_functions_aggregate::array_agg::array_agg_udaf;
     use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_functions_aggregate::min_max::max_udaf;
     use datafusion_functions_aggregate::percentile_cont::percentile_cont_udaf;
     use datafusion_sql::definition_plan::{WindowClause, as_definition_node};
     use datafusion_sql::parser::DFParser;
@@ -10590,6 +10590,7 @@ mod planner_recorded_facts {
         ContextProvider, CreateTableLikeOptions, CreateTableLikeSource, ExprPlanner,
         OrderingOperator, SqlToRel, TypePlanner,
     };
+    use datafusion_sql::row_sublink::{RowComparison, RowMember, RowSublink};
     use sqlparser::dialect::PostgreSqlDialect;
 
     use super::{logical_plan, make_udf};
@@ -11084,14 +11085,8 @@ mod planner_recorded_facts {
     }
 
     #[test]
-    fn row_in_and_array_sublinks_record_their_kind() -> Result<()> {
-        let row_in =
-            "SELECT id FROM person WHERE (id, age) IN (SELECT id, age FROM person)";
+    fn array_sublinks_record_their_kind() -> Result<()> {
         let array = "SELECT ARRAY(SELECT age FROM person)";
-        assert_eq!(
-            sublink_kinds(&plan_in(row_in, definition_state())?),
-            vec![ROW_IN_SUBLINK.to_string()]
-        );
         assert_eq!(
             sublink_kinds(&plan_in(array, definition_state())?),
             vec![ARRAY_SUBLINK.to_string()]
@@ -11099,9 +11094,153 @@ mod planner_recorded_facts {
         // A plan to run carries no mark.
         let state = MockSessionState::default().with_aggregate_function(array_agg_udaf());
         assert!(sublink_kinds(&plan_in(array, state)?).is_empty());
-        let state =
-            MockSessionState::default().with_expr_planner(Arc::new(RowLiteralPlanner));
-        assert!(sublink_kinds(&plan_in(row_in, state)?).is_empty());
+        Ok(())
+    }
+
+    fn row_state() -> MockSessionState {
+        MockSessionState::default()
+            .with_aggregate_function(max_udaf())
+            .with_expr_planner(Arc::new(RowLiteralPlanner))
+    }
+
+    fn refusal(sql: &str) -> (String, String) {
+        let error = plan_in(sql, row_state()).unwrap_err();
+        let state = sql_state_error(&error).expect("a SQLSTATE error");
+        (state.sqlstate.clone(), state.message.clone())
+    }
+
+    /// A definition keeps a row compared with a sub-select, each member as
+    /// its operator reads it, and a plan to run has the subquery instead.
+    #[test]
+    fn a_definition_keeps_a_row_compared_with_a_sub_select() -> Result<()> {
+        for (written, comparison, operator) in [
+            ("IN", RowComparison::Any, "="),
+            ("= ANY", RowComparison::Any, "="),
+            ("<> ALL", RowComparison::All, "<>"),
+            ("<", RowComparison::One, "<"),
+        ] {
+            let sql = format!(
+                "SELECT id FROM person WHERE (id, age) {written} (SELECT id, age FROM person)"
+            );
+            let kept = all_exprs(&plan_in(&sql, definition_state())?);
+            let calls = kept.iter().filter_map(RowSublink::of).collect::<Vec<_>>();
+            let [call] = calls.as_slice() else {
+                panic!("{sql}: one comparison, not {calls:?}");
+            };
+            assert_eq!(call.comparison, comparison, "{sql}");
+            assert_eq!(call.operator.to_string(), operator, "{sql}");
+            assert_eq!(call.query.subquery.schema().fields().len(), 2, "{sql}");
+            let members = call
+                .members
+                .iter()
+                .map(|member| match member {
+                    RowMember::Compared(Expr::BinaryExpr(compared)) => {
+                        assert!(matches!(*compared.right, Expr::QuantifiedOperand(_)));
+                        compared.left.to_string()
+                    }
+                    other => panic!("{sql}: a member compared by an operator, not {other:?}"),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(members, ["person.id", "person.age"], "{sql}");
+        }
+        let executed = plan_in(
+            "SELECT (id, age) IN (SELECT id, age FROM person) FROM person",
+            row_state(),
+        )?;
+        let executed = all_exprs(&executed);
+        assert!(executed.iter().all(|expr| RowSublink::of(expr).is_none()));
+        assert!(executed.iter().any(|expr| matches!(expr, Expr::Exists(_))));
+        Ok(())
+    }
+
+    /// The members of a row are expressions of the query level that writes
+    /// it: the sub-select's subquery reads what the level's aggregation makes
+    /// of them.
+    #[test]
+    fn a_row_compared_with_a_sub_select_reads_the_groups_of_its_level() -> Result<()> {
+        let row = "(id, max(age)) IN (SELECT id, age FROM person)";
+        for sql in [
+            format!("SELECT {row} FROM person GROUP BY id"),
+            format!("SELECT id FROM person GROUP BY id HAVING {row}"),
+            format!("SELECT id FROM person GROUP BY id ORDER BY {row}"),
+        ] {
+            let exprs = all_exprs(&plan_in(&sql, row_state())?);
+            assert!(exprs.iter().all(|expr| RowSublink::of(expr).is_none()));
+            let aggregates = exprs
+                .iter()
+                .filter(|expr| matches!(expr, Expr::AggregateFunction(_)))
+                .count();
+            assert_eq!(aggregates, 1, "{sql}");
+            assert!(
+                exprs.iter().any(|expr| matches!(
+                    expr,
+                    Expr::OuterReferenceColumn(_, column)
+                        if column.name == "max(person.age)"
+                )),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            refusal(&format!("SELECT id FROM person WHERE {row}")),
+            (
+                "42803".to_string(),
+                "aggregate functions are not allowed in WHERE".to_string()
+            )
+        );
+        assert_eq!(
+            refusal(
+                "SELECT (id, age) IN (SELECT id, age FROM person) FROM person GROUP BY id"
+            )
+            .0,
+            "42803"
+        );
+        assert_eq!(
+            refusal(
+                "SELECT id, (SELECT p.age FROM person AS p WHERE p.id = person.age) FROM \
+                 person GROUP BY id"
+            ),
+            (
+                "42803".to_string(),
+                "subquery uses ungrouped column \"person.age\" from outer query"
+                    .to_string()
+            )
+        );
+        Ok(())
+    }
+
+    /// A sort key whose subquery reads a column the select list does not
+    /// output finds it beside the output, and one that repeats a select item
+    /// is that item's column.
+    #[test]
+    fn a_sort_key_finds_what_its_subquery_reads() -> Result<()> {
+        let sort = |sql: &str| -> Result<(LogicalPlan, LogicalPlan)> {
+            let plan = plan_in(sql, row_state())?;
+            let mut sort = None;
+            plan.apply(|node| {
+                if matches!(node, LogicalPlan::Sort(_)) {
+                    sort = Some(node.clone());
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            Ok((plan, sort.expect("a sort")))
+        };
+        let (plan, sorted) = sort(
+            "SELECT id FROM person ORDER BY (SELECT p.age FROM person AS p WHERE p.id = \
+             person.age)",
+        )?;
+        let read = Column::new(Some("person"), "age");
+        assert!(sorted.schema().has_column(&read));
+        assert_eq!(plan.schema().fields().len(), 1);
+        for item in ["age + 1", "(id, age) IN (SELECT id, age FROM person)"] {
+            let (plan, sorted) =
+                sort(&format!("SELECT DISTINCT {item} FROM person ORDER BY {item}"))?;
+            let LogicalPlan::Sort(sorted) = sorted else {
+                panic!("{item}: a sort");
+            };
+            assert!(matches!(sorted.expr[0].expr, Expr::Column(_)), "{item}");
+            assert_eq!(plan.schema().fields().len(), 1);
+        }
         Ok(())
     }
 

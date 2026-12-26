@@ -1237,6 +1237,63 @@ fn an_unaliased_relation_answers_to_its_qualified_name() {
     }
 }
 
+/// A name with its schema passes by an alias, a derived table and a common
+/// table expression of the relation's name, and names the relation of a query
+/// further out, whose columns the bare name qualifies too.
+#[test]
+fn a_qualified_name_finds_its_relation_past_an_alias_of_the_name() {
+    for sql in [
+        "SELECT 1 FROM person WHERE EXISTS \
+         (SELECT 1 FROM orders AS person WHERE person.order_id = public.person.id)",
+        "SELECT 1 FROM person WHERE EXISTS \
+         (WITH person AS (SELECT 1 AS id) SELECT 1 FROM person WHERE person.id = public.person.id)",
+        "SELECT 1 FROM person WHERE EXISTS \
+         (SELECT 1 FROM (SELECT 1 AS id) person WHERE person.id = public.person.id)",
+        "SELECT 1 FROM person WHERE EXISTS \
+         (SELECT 1 FROM orders AS person, LATERAL (SELECT public.person.id) q)",
+    ] {
+        let plan = planned(postgres(sql), sql).display_indent().to_string();
+        assert!(plan.contains("outer_ref(person.id)"), "{sql}: {plan}");
+    }
+    // A write joins its target's rows with what the sub-select reads.
+    for sql in [
+        "UPDATE person SET age = 1 WHERE EXISTS \
+         (SELECT 1 FROM orders AS person WHERE person.order_id = public.person.id)",
+        "DELETE FROM person WHERE EXISTS \
+         (SELECT 1 FROM orders AS person WHERE person.order_id = public.person.id)",
+    ] {
+        let plan = planned(postgres(sql), sql).display_indent().to_string();
+        assert!(
+            plan.contains("Filter: __carried_semi_0.__c0 = person.id"),
+            "{sql}: {plan}"
+        );
+    }
+    // The wildcard of a relation of the query around is that relation's
+    // columns.
+    let sql = "SELECT 1 FROM j1 WHERE EXISTS (SELECT public.j1.* FROM orders AS j1)";
+    let plan = planned(postgres(sql), sql).display_indent().to_string();
+    assert!(plan.contains("outer_ref(j1.j1_string)"), "{sql}: {plan}");
+    // Of a query between the two the reference would read, the relation gives
+    // up the name.
+    let sql = "SELECT 1 FROM person WHERE EXISTS \
+               (SELECT 1 FROM (SELECT order_id AS id FROM orders) AS person \
+               WHERE EXISTS (SELECT 1 FROM j1 WHERE j1_id = public.person.id \
+               AND j1_id = person.id))";
+    let plan = planned(postgres(sql), sql).display_indent().to_string();
+    assert!(plan.contains("outer_ref(person.id)"), "{sql}: {plan}");
+    assert!(plan.contains("outer_ref(inner\0person.id)"), "{sql}: {plan}");
+}
+
+/// The items to the left of a LATERAL one are nearer than the queries around
+/// its own: a name both have is that of the item.
+#[test]
+fn a_lateral_item_reads_its_siblings_before_the_queries_around() {
+    let sql = "SELECT (SELECT q.k FROM j1, LATERAL (SELECT j1_id AS k) q) FROM j1 AS o";
+    let plan = planned(postgres(sql), sql).display_indent().to_string();
+    assert!(plan.contains("outer_ref(j1.j1_id)"), "{plan}");
+    assert!(!plan.contains("outer_ref(o.j1_id)"), "{plan}");
+}
+
 /// An earlier item of a comma list is not in scope of a later JOIN's ON
 /// clause; the WHERE clause sees it.
 #[test]

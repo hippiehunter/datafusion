@@ -28,14 +28,22 @@
 //!
 //! [`rewrite_row_reads`] moves an expression from one row to another, at
 //! every depth.
+//!
+//! The binder can meet the same clash. `schema.relation.column` passes by a
+//! relation that has the name as an alias alone and reads the row of a query
+//! further out, whose columns may be named by that same bare name. It names
+//! such a column by [`hidden_column`] until the nearer relations are renamed
+//! ([`read_hidden_columns`]).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::FieldRef;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchemaRef, Result, TableReference, internal_err};
+use datafusion_common::{
+    Column, DFSchemaRef, Result, Spans, TableReference, internal_err,
+};
 
 use crate::expr::Alias;
 use crate::expr_rewriter::NamePreserver;
@@ -49,6 +57,105 @@ pub const BOUND_ROW: &str = "row\0";
 /// What begins the name [`renamed_apart`] gives a subquery's relation. An SQL
 /// identifier holds no NUL.
 const RENAMED_APART: &str = "inner\0";
+
+/// What begins the schema a [`hidden_column`] names its relation in. An SQL
+/// identifier holds no NUL.
+const HIDDEN: &str = "outer\0";
+
+/// The name the query gave the relation named `name`: `name` itself, unless the
+/// relation was renamed because its name hid a row read past it.
+pub fn written_relation_name(name: &str) -> &str {
+    name.strip_prefix(RENAMED_APART).unwrap_or(name)
+}
+
+/// `column`, a column of the enclosing query at `level` (the outermost is 0),
+/// as a query inside a nearer one reads it that has a relation of the same
+/// name. The name stands until the query read at `level` is complete, whose
+/// nearer relations [`read_hidden_columns`] then renames.
+pub fn hidden_column(level: usize, column: &Column) -> Column {
+    let relation = column.relation.as_ref().map(|relation| {
+        TableReference::partial(format!("{HIDDEN}{level}"), relation.table())
+    });
+    Column::new(relation, column.name.as_str())
+}
+
+/// The level of the enclosing query a [`hidden_column`] is of, `None` for any
+/// other column.
+pub fn hidden_level(column: &Column) -> Option<usize> {
+    let schema = column.relation.as_ref()?.schema()?;
+    schema.strip_prefix(HIDDEN)?.parse().ok()
+}
+
+/// `column` as the query it is of names it: a [`hidden_column`] under its
+/// relation's own name, and any other column as it is.
+pub fn column_of_its_query(column: &Column) -> Column {
+    match &column.relation {
+        Some(relation) if hidden_level(column).is_some() => Column::new(
+            Some(TableReference::bare(relation.table())),
+            column.name.as_str(),
+        ),
+        _ => column.clone(),
+    }
+}
+
+/// `plan`, a query that the one at `level` reads, with every
+/// [`hidden_column`] of that level under its own name, and the relations of
+/// `plan` that have the name renamed as [`renamed_apart`] renames them.
+pub fn read_hidden_columns(plan: LogicalPlan, level: usize) -> Result<LogicalPlan> {
+    let mut hidden: HashSet<TableReference> = HashSet::new();
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expression| {
+            expression.apply(|node| {
+                if let Expr::OuterReferenceColumn(_, column) = node
+                    && hidden_level(column) == Some(level)
+                {
+                    hidden.extend(column_of_its_query(column).relation);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    if hidden.is_empty() {
+        return Ok(plan);
+    }
+    // A reference with no relation of the name between it and the row of
+    // `level` reads that row by the name as it is. It is marked too, so that
+    // the renaming leaves it alone.
+    let captured = Cell::new(false);
+    let is_row = |column: &Column| {
+        column
+            .relation
+            .as_ref()
+            .is_some_and(|relation| hidden.contains(relation))
+    };
+    let outer = |field: &FieldRef, column: &Column| {
+        Ok(Expr::OuterReferenceColumn(
+            Arc::clone(field),
+            hidden_column(level, column),
+        ))
+    };
+    let mut query = Subquery {
+        subquery: Arc::new(plan),
+        outer_ref_columns: Vec::new(),
+        spans: Spans::new(),
+    };
+    RowWalk {
+        is_row: &is_row,
+        outer: &outer,
+        captured: &captured,
+    }
+    .subquery(&mut query, &mut Vec::new())?;
+    let marker = format!("{HIDDEN}{level}");
+    rename_relations(Arc::unwrap_or_clone(query.subquery), &|relation| {
+        if hidden.contains(relation) {
+            apart(relation)
+        } else if relation.schema() == Some(marker.as_str()) {
+            Some(TableReference::bare(relation.table()))
+        } else {
+            None
+        }
+    })
+}
 
 /// Whether `column`, an outer reference of a subquery, reads the row the
 /// expression holding the subquery is over by the name [`BOUND_ROW`].
@@ -372,8 +479,11 @@ fn apart(relation: &TableReference) -> Option<TableReference> {
         .then(|| TableReference::bare(format!("{RENAMED_APART}{relation}")))
 }
 
-fn rename_column(column: &mut Column) -> bool {
-    let Some(name) = column.relation.as_ref().and_then(apart) else {
+/// The new name of a relation, `None` for one that keeps its name.
+type NewName<'a> = &'a dyn Fn(&TableReference) -> Option<TableReference>;
+
+fn rename_column(column: &mut Column, names: NewName<'_>) -> bool {
+    let Some(name) = column.relation.as_ref().and_then(names) else {
         return false;
     };
     column.relation = Some(name);
@@ -382,24 +492,27 @@ fn rename_column(column: &mut Column) -> bool {
 
 /// The outer references `subquery` declares, under their relations' new
 /// names.
-fn rename_declared(subquery: &mut Subquery) {
+fn rename_declared(subquery: &mut Subquery, names: NewName<'_>) {
     for reference in &mut subquery.outer_ref_columns {
         if let Expr::OuterReferenceColumn(_, column) = reference {
-            rename_column(column);
+            rename_column(column, names);
         }
     }
 }
 
-fn rename_references(expression: Expr) -> Result<Transformed<Expr>> {
+fn rename_references(
+    expression: Expr,
+    names: NewName<'_>,
+) -> Result<Transformed<Expr>> {
     expression.transform_down(|mut node| {
         let changed = match &mut node {
             Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => {
-                rename_column(column)
+                rename_column(column, names)
             }
             Expr::Alias(Alias {
                 relation: Some(relation),
                 ..
-            }) => match apart(relation) {
+            }) => match names(relation) {
                 Some(name) => {
                     *relation = name;
                     true
@@ -408,7 +521,7 @@ fn rename_references(expression: Expr) -> Result<Transformed<Expr>> {
             },
             node => match node.subquery_mut() {
                 Some(subquery) => {
-                    rename_declared(subquery);
+                    rename_declared(subquery, names);
                     true
                 }
                 None => false,
@@ -418,12 +531,12 @@ fn rename_references(expression: Expr) -> Result<Transformed<Expr>> {
     })
 }
 
-/// `plan`, a subquery, and the subqueries inside it, with every relation
-/// they read renamed.
-fn rename_relations(plan: LogicalPlan) -> Result<LogicalPlan> {
+/// `plan`, a subquery, and the subqueries inside it, with each relation they
+/// read that `names` gives a new name renamed.
+fn rename_relations(plan: LogicalPlan, names: NewName<'_>) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| match node {
         LogicalPlan::TableScan(scan) => {
-            let name = apart(&scan.table_name);
+            let name = names(&scan.table_name);
             let scan = LogicalPlan::TableScan(scan);
             match name {
                 Some(name) => LogicalPlanBuilder::from(scan)
@@ -433,17 +546,17 @@ fn rename_relations(plan: LogicalPlan) -> Result<LogicalPlan> {
                 None => Ok(Transformed::no(scan)),
             }
         }
-        LogicalPlan::SubqueryAlias(alias) => match apart(&alias.alias) {
+        LogicalPlan::SubqueryAlias(alias) => match names(&alias.alias) {
             Some(name) => SubqueryAlias::try_new(alias.input, name)
                 .map(|alias| Transformed::yes(LogicalPlan::SubqueryAlias(alias))),
             None => Ok(Transformed::no(LogicalPlan::SubqueryAlias(alias))),
         },
         LogicalPlan::Subquery(mut lateral) => {
-            rename_declared(&mut lateral);
+            rename_declared(&mut lateral, names);
             Ok(Transformed::yes(LogicalPlan::Subquery(lateral)))
         }
         node => {
-            let names = NamePreserver::new(&node);
+            let outputs = NamePreserver::new(&node);
             node.map_expressions(|expression| {
                 // A column is output under its relation's new name; any
                 // other expression keeps the name it had.
@@ -455,8 +568,8 @@ fn rename_relations(plan: LogicalPlan) -> Result<LogicalPlan> {
                             ..
                         })
                 );
-                let name = names.save(&expression);
-                rename_references(expression)?.map_data(|expression| {
+                let name = outputs.save(&expression);
+                rename_references(expression, names)?.map_data(|expression| {
                     Ok(if follows_relation {
                         expression
                     } else {
@@ -479,7 +592,7 @@ fn renamed_apart(expression: Expr) -> Result<Expr> {
             let changed = match node.subquery_mut() {
                 Some(subquery) => {
                     let plan = subquery.subquery.as_ref().clone();
-                    subquery.subquery = Arc::new(rename_relations(plan)?);
+                    subquery.subquery = Arc::new(rename_relations(plan, &apart)?);
                     true
                 }
                 None => false,
@@ -727,6 +840,44 @@ mod tests {
         let to_n = rewrite_row_reads(kept, &to_scan("n")).unwrap();
         assert_eq!(references(&to_n), ["n.id"]);
         assert_eq!(relation(&to_n), "inner\0n");
+    }
+
+    /// `SELECT * FROM h AS t WHERE EXISTS (SELECT * FROM ok WHERE ok.id =
+    /// s.t.id AND ok.id = t.id) AND EXISTS (SELECT * FROM ok WHERE ok.id =
+    /// u.id)`, read by a query over the `t` of `s`: the relation nearer the
+    /// reader gives up the name, and the one further out keeps it.
+    #[test]
+    fn a_column_read_past_a_relation_of_its_name_is_told_apart() {
+        let column = Column::new(Some("t"), "id");
+        let hidden = hidden_column(0, &column);
+        assert_eq!(hidden_level(&hidden), Some(0));
+        assert_eq!(hidden_level(&column), None);
+        assert_eq!(column_of_its_query(&hidden), column);
+        let field = Arc::new(Field::new("id", DataType::Int32, false));
+        let nested = table("ok")
+            .filter(
+                col("ok.id")
+                    .eq(Expr::OuterReferenceColumn(field, hidden))
+                    .and(col("ok.id").eq(out_ref_col(DataType::Int32, "t.id"))),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let plan = table("h")
+            .alias("t")
+            .unwrap()
+            .filter(exists(Arc::new(nested)).and(reading("ok", "u.id")))
+            .unwrap()
+            .build()
+            .unwrap();
+        let read = read_hidden_columns(plan.clone(), 0).unwrap();
+        assert_eq!(
+            references(&exists(Arc::new(read))),
+            ["t.id", "inner\0t.id", "u.id"]
+        );
+        assert_eq!(read_hidden_columns(plan.clone(), 1).unwrap(), plan);
+        assert_eq!(written_relation_name("inner\0t"), "t");
+        assert_eq!(written_relation_name("t"), "t");
     }
 
     #[test]
