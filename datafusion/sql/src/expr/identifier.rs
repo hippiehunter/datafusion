@@ -751,6 +751,8 @@ impl SqlToRel<'_> {
         let resolved = self
             .context_provider
             .resolve_table_reference(relation.clone())?;
+        // The target of a write is recorded as it is written, without its
+        // schema where the statement leaves that out.
         let names_source = |range_variable: &TableReference, scope: &NameScope<'_>| {
             resolved.schema().is_some()
                 && scope
@@ -758,8 +760,7 @@ impl SqlToRel<'_> {
                     .whole_row_source(range_variable)
                     .is_some_and(|source| {
                         matches!(source, WholeRowSource::Relation(source)
-                            if source.schema().is_some()
-                                && source.resolved_eq(&resolved)
+                            if source.resolved_eq(&resolved)
                                 && resolved.resolved_eq(source))
                     })
         };

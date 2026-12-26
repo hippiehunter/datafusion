@@ -808,6 +808,28 @@ mod tests {
         }
     }
 
+    /// Output columns of one name are told apart by their positions, over
+    /// grouped rows too, where a grouping column can have the name.
+    #[test]
+    fn a_position_is_its_own_column_among_others_of_the_name() {
+        let provider = Positions::new(false);
+        for (sql, keys) in [
+            ("SELECT a AS x, b AS x FROM t ORDER BY 1, 2", ["x", "x:1"]),
+            ("SELECT a AS x, b AS x FROM t ORDER BY 2, 1", ["x:1", "x"]),
+            ("SELECT a AS x, b AS x FROM t GROUP BY 1, 2 ORDER BY 1, 2", ["x", "x:1"]),
+            ("SELECT a AS x, b AS x FROM t GROUP BY 1, 2 ORDER BY 2, 1", ["x:1", "x"]),
+            ("SELECT a AS x, b AS x FROM t GROUP BY a, b ORDER BY 2, 1", ["x:1", "x"]),
+            ("SELECT DISTINCT a AS x, b AS x FROM t GROUP BY 1, 2 ORDER BY 2, 1", ["x:1", "x"]),
+        ] {
+            let plan = provider.plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            let sorted = sort_keys(&plan);
+            assert_eq!(sorted.len(), 2, "{sql}: {sorted:?}");
+            for (key, column) in sorted.iter().zip(keys) {
+                assert!(reads_only(key, column), "{sql}: {sorted:?}");
+            }
+        }
+    }
+
     #[test]
     fn set_operation_and_wildcard_positions_are_checked_against_the_output_width() {
         let provider = Positions::new(false);

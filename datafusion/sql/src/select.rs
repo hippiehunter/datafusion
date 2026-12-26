@@ -1170,7 +1170,6 @@ impl SqlToRel<'_> {
 
         // A select item whose output column groups on its own reads that
         // grouping column, under the name the item already has.
-        let own_group_columns = !group_output_positions.is_empty();
         for position in group_output_positions {
             let column = Expr::Column(Column::from_name(format!(
                 "{GROUP_OUTPUT_PREFIX}{position}"
@@ -1186,14 +1185,13 @@ impl SqlToRel<'_> {
                 }
             };
         }
-        // Output columns computing one expression are then told apart only by
-        // position, so a sort key naming an output column reads the column at
-        // its position rather than the expression the two share.
-        if own_group_columns {
-            for (sort, position) in order_by_rex.iter_mut().zip(&order_by_positions) {
-                if let Some(position) = position {
-                    sort.expr = output_or_computed(&select_exprs_post_aggr, *position);
-                }
+        // A sort key that names an output column reads the column at its
+        // position. Its name can be that of a grouping column too, one that
+        // another item of the same name is, and output columns computing one
+        // expression are told apart only by position.
+        for (sort, position) in order_by_rex.iter_mut().zip(&order_by_positions) {
+            if let Some(position) = position {
+                sort.expr = output_or_computed(&select_exprs_post_aggr, *position);
             }
         }
 
