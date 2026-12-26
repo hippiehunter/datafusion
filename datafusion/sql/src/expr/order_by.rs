@@ -820,6 +820,8 @@ mod tests {
             ("SELECT a AS x, b AS x FROM t GROUP BY 1, 2 ORDER BY 2, 1", ["x:1", "x"]),
             ("SELECT a AS x, b AS x FROM t GROUP BY a, b ORDER BY 2, 1", ["x:1", "x"]),
             ("SELECT DISTINCT a AS x, b AS x FROM t GROUP BY 1, 2 ORDER BY 2, 1", ["x:1", "x"]),
+            ("SELECT a + 1 AS x, b + 1 AS x FROM t GROUP BY 1, 2 ORDER BY 1, 2", ["x", "x:1"]),
+            ("SELECT a + 1 AS x, b + 1 AS x FROM t GROUP BY 1, 2 ORDER BY 2, 1", ["x:1", "x"]),
         ] {
             let plan = provider.plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
             let sorted = sort_keys(&plan);

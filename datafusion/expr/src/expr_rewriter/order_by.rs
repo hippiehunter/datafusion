@@ -52,6 +52,13 @@ pub fn rewrite_sort_cols_by_aggs(
 }
 
 fn rewrite_sort_col_by_aggs(expr: Expr, plan: &LogicalPlan) -> Result<Expr> {
+    // A key that is a column of the output reads that column. The input of a
+    // projection can have another of the name, which a second item computes.
+    if let Expr::Column(column) = &expr
+        && plan.schema().has_column(column)
+    {
+        return Ok(expr);
+    }
     let plan_inputs = plan.inputs();
 
     // Joins, and Unions are not yet handled (should have a projection
@@ -256,6 +263,26 @@ mod test {
 
         for case in cases {
             case.run(&agg)
+        }
+    }
+
+    /// `x` is the first column of the output, whatever the input calls `x`.
+    #[test]
+    fn an_output_column_is_no_input_column_of_its_name() {
+        let plan = make_input()
+            .project(vec![col("c1"), col("c3").alias("x")])
+            .unwrap()
+            .project(vec![col("c1").alias("x"), col("x").alias("x:1")])
+            .unwrap()
+            .build()
+            .unwrap();
+        for name in ["x", "x:1"] {
+            TestCase {
+                desc: "an output column --> itself",
+                input: sort(Expr::Column(Column::new_unqualified(name))),
+                expected: sort(Expr::Column(Column::new_unqualified(name))),
+            }
+            .run(&plan)
         }
     }
 
