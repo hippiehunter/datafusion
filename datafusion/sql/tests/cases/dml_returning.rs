@@ -28,10 +28,10 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Result, SchemaError,
-    internal_err,
+    TableReference, internal_err,
 };
 use datafusion_expr::dml::ReturningContext;
 use datafusion_expr::{
@@ -334,6 +334,77 @@ fn a_subquery_reads_its_own_relations_and_the_rows_through_outer_references() {
     let outer = reads(&planned.exprs[1]);
     assert_eq!(outer.len(), 1, "the subquery reads `new` from outside");
     assert_eq!(outer[0].relation.as_ref().map(|r| r.table()), Some("new"));
+}
+
+/// Whoever visits a statement with its subqueries, its row security, its
+/// privileges and its views among them, meets the subqueries of RETURNING
+/// beside those of its other clauses, and a rewrite of them reaches the list
+/// the statement evaluates.
+#[test]
+fn a_walk_over_a_statements_subqueries_visits_those_of_returning() {
+    for sql in [
+        "INSERT INTO j1 VALUES (1, 'a') RETURNING (SELECT max(j3_id) FROM j3)",
+        "INSERT INTO j1 VALUES (1, 'a') RETURNING old.j1_id, (SELECT max(j3_id) FROM j3)",
+        "UPDATE j1 SET j1_id = 2 RETURNING (SELECT max(j3_id) FROM j3 WHERE j3_id < j1_id)",
+        "UPDATE j1 SET j1_id = 2 RETURNING old.j1_id, (SELECT max(j3_id) FROM j3)",
+        "DELETE FROM j1 RETURNING j1_id, EXISTS (SELECT 1 FROM j3 WHERE j3_id = j1_id)",
+        "DELETE FROM j1 RETURNING j1_id IN (SELECT j3_id FROM j3)",
+        "MERGE INTO j1 USING j2 ON j1.j1_id = j2.j2_id WHEN MATCHED THEN DELETE \
+         RETURNING (SELECT max(j3_id) FROM j3)",
+    ] {
+        let read = |plan: &LogicalPlan| {
+            let mut relations = Vec::new();
+            plan.apply_with_subqueries(|node| {
+                if let LogicalPlan::TableScan(scan) = node {
+                    relations.push(scan.table_name.table().to_string());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            relations
+        };
+        let planned = plan(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let relations = read(&planned);
+        assert_eq!(
+            relations.iter().filter(|relation| *relation == "j3").count(),
+            1,
+            "{sql}: {relations:?}"
+        );
+        let rewritten = planned
+            .transform_down_with_subqueries(|node| match node {
+                LogicalPlan::TableScan(mut scan) if scan.table_name.table() == "j3" => {
+                    scan.table_name = TableReference::bare("seen");
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+                }
+                other => Ok(Transformed::no(other)),
+            })
+            .unwrap();
+        assert!(rewritten.transformed, "{sql}");
+        let relations = read(&rewritten.data);
+        assert!(!relations.iter().any(|relation| relation == "j3"), "{sql}");
+        assert!(relations.iter().any(|relation| relation == "seen"), "{sql}");
+    }
+}
+
+/// A subquery of an UPDATE's or DELETE's list stays in the list, where it
+/// reads the row the statement leaves, or removes: nothing of it is computed
+/// with the rows the statement reads.
+#[test]
+fn a_subquery_of_returning_reads_the_row_the_statement_leaves() {
+    for sql in [
+        "UPDATE j1 SET j1_id = j1_id + 1 \
+         RETURNING (SELECT max(j3_id) FROM j3 WHERE j3_id < j1.j1_id)",
+        "DELETE FROM j1 RETURNING (SELECT max(j3_id) FROM j3 WHERE j3_id < j1.j1_id)",
+    ] {
+        let planned = returning(sql);
+        assert!(planned.context.is_none(), "{sql}");
+        assert_evaluable(&planned, sql);
+        assert_eq!(
+            reads(&planned.exprs[0]),
+            [Column::new_unqualified("j1_id")],
+            "{sql}"
+        );
+    }
 }
 
 #[test]

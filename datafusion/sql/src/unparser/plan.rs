@@ -1668,6 +1668,7 @@ impl Unparser<'_> {
                         .transpose()?;
                     ast::MergeAction::Insert(ast::MergeInsertExpr {
                         columns,
+                        column_targets: None,
                         kind,
                         where_clause,
                         overriding: insert.overriding.map(|kind| match kind {

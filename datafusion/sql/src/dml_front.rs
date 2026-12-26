@@ -89,9 +89,8 @@ pub(crate) fn check_insert_rows(
         if !is_generated && !is_identity {
             continue;
         }
-        // A named generated column is a write whatever the value; a
-        // positional row reaches it only when it is long enough, and must
-        // spell DEFAULT there.
+        // A VALUES row leaves the column alone where it says DEFAULT, and
+        // where a row written without a column list is too short to reach it.
         let written = match rows {
             Some(rows) => rows.iter().any(|row| {
                 row.get(position)
@@ -99,7 +98,7 @@ pub(crate) fn check_insert_rows(
             }),
             None => !columns.is_empty(),
         };
-        if is_generated && (!columns.is_empty() || written) {
+        if is_generated && written {
             return Err(provider.generated_column_write_error(column, true));
         }
         if is_identity && written {
@@ -273,6 +272,39 @@ pub(crate) fn insert_written_columns(
             })
             .collect(),
     )
+}
+
+/// Refuse the statement that writes `table`, the relation it names, when
+/// `writes_default` says that it writes `DEFAULT` for a column and that
+/// relation takes none.
+pub(crate) fn refuse_explicit_default(
+    provider: &dyn ContextProvider,
+    table: &ObjectName,
+    writes_default: impl FnOnce() -> bool,
+) -> Result<()> {
+    match provider.explicit_default_refusal(table)? {
+        Some(refusal) if writes_default() => Err(refusal),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a row of a VALUES list writes `DEFAULT`.
+pub(crate) fn rows_write_default(rows: &[Vec<SQLExpr>]) -> bool {
+    rows.iter().flatten().any(is_default_identifier_expr)
+}
+
+/// Whether an action of a MERGE writes `DEFAULT` for a column.
+pub(crate) fn merge_writes_default(clauses: &[MergeClause]) -> bool {
+    clauses.iter().any(|clause| match &clause.action {
+        MergeAction::Insert(insert) => match &insert.kind {
+            MergeInsertKind::Values(values) => rows_write_default(&values.rows),
+            MergeInsertKind::DefaultValues | MergeInsertKind::Row => false,
+        },
+        MergeAction::Update { assignments, .. } => assignments
+            .iter()
+            .any(|assignment| is_default_identifier_expr(&assignment.value)),
+        MergeAction::Delete | MergeAction::DoNothing => false,
+    })
 }
 
 /// Whether a value slot holds the keyword `DEFAULT`.

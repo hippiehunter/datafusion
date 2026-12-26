@@ -922,19 +922,20 @@ impl SqlToRel<'_> {
                     None
                 };
             let srf_args = self.resolve_named_arguments(&name, srf_args, arg_names)?;
-            let written_args = self
+            // The provider records the routine it binds the call to and the
+            // arguments as that routine takes them, as it does for a FROM
+            // call: an untyped constant is the value its parameter's type
+            // reads.
+            let mut definition = self
                 .context_provider
                 .plans_definitions_as_written()
-                .then(|| srf_args.clone());
-            // The provider records the routine it binds the call to, as it
-            // does for a FROM call.
-            let mut definition = written_args.as_ref().map(|args| FunctionRelationCall {
-                name: name.clone(),
-                function: None,
-                routine,
-                args: args.clone(),
-                column_definitions: Vec::new(),
-            });
+                .then(|| FunctionRelationCall {
+                    name: name.clone(),
+                    function: None,
+                    routine,
+                    args: srf_args.clone(),
+                    column_definitions: Vec::new(),
+                });
             let expanded = match self.context_provider.plan_set_returning_function(
                 &name_parts,
                 &srf_args,
@@ -957,8 +958,8 @@ impl SqlToRel<'_> {
                     definition.as_mut(),
                 )?,
             };
-            return match written_args.zip(definition) {
-                Some((args, definition)) => {
+            return match definition {
+                Some(definition) => {
                     let (_, row) = expanded.to_field(schema)?;
                     // A routine of any other schema than `pg_catalog` is
                     // named with it: the definition is read where no other
@@ -968,7 +969,8 @@ impl SqlToRel<'_> {
                     } else {
                         definition.name
                     };
-                    let call = SetReturningCall::new(bound, row).call(routine, args);
+                    let call =
+                        SetReturningCall::new(bound, row).call(routine, definition.args);
                     match written_positions {
                         Some(written) => self.plan_written_named_call(call, &written),
                         None => Ok(call),
@@ -2246,7 +2248,7 @@ impl SqlToRel<'_> {
             query,
             array_agg_fn,
             Vec::new(),
-            None,
+            |element, schema| self.plan_array_element(element, schema),
             schema,
             planner_context,
         )?
@@ -2304,10 +2306,10 @@ impl SqlToRel<'_> {
     /// `extra_args` follow the aggregated column in the aggregate's argument
     /// list, for aggregates that take options after their value.
     ///
-    /// `value_wrapper` is a scalar function the projected column passes
-    /// through first, which is how an aggregate whose members are
-    /// type-dependent text gets its arguments rendered before they reach the
-    /// accumulator.
+    /// `member` makes the aggregated value of the projected column, over the
+    /// subquery's schema: an aggregate whose members are type-dependent text
+    /// gets them rendered before they reach the accumulator, and an array its
+    /// elements as it holds them.
     /// Returns the scalar expression and its original input field, before
     /// any member renderer erases the input's semantic type.
     pub(super) fn plan_scalar_subquery_aggregate(
@@ -2315,7 +2317,7 @@ impl SqlToRel<'_> {
         query: &sqlparser::ast::Query,
         aggregate: Arc<AggregateUDF>,
         extra_args: Vec<Expr>,
-        value_wrapper: Option<Arc<ScalarUDF>>,
+        member: impl FnOnce(Expr, &DFSchema) -> Result<Expr>,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<(Expr, FieldRef)> {
@@ -2353,15 +2355,10 @@ impl SqlToRel<'_> {
         };
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
         let (qualifier, field) = sub_plan.schema().qualified_field(0);
-        let agg_arg = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+        let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
         let input_field = Arc::clone(&sub_plan.schema().fields()[0]);
 
-        let agg_arg = match value_wrapper {
-            Some(func) => {
-                Expr::ScalarFunction(ScalarFunction::new_udf(func, vec![agg_arg]))
-            }
-            None => agg_arg,
-        };
+        let agg_arg = member(column, sub_plan.schema().as_ref())?;
         let mut aggregate_args = vec![agg_arg];
         aggregate_args.extend(extra_args);
         let aggregate_expr = expr::AggregateFunction::new_udf(

@@ -91,6 +91,9 @@ pub(crate) struct MockSessionState {
     pub row_stream_function: Option<Arc<ScalarUDF>>,
     pub plans_definitions_as_written: bool,
     pub insert_targets_every_column: bool,
+    /// Whether the name of a statement's target comes before a column's in a
+    /// `SET` list.
+    pub set_target_name_before_column: bool,
     pub implicit_output_names: Option<fn(&sqlparser::ast::Expr) -> Option<String>>,
     /// The host's plan of a `::` cast ([`ContextProvider::plan_double_colon_cast`]).
     pub double_colon_cast: Option<DoubleColonCast>,
@@ -384,6 +387,7 @@ impl ContextProvider for MockContextProvider {
         _table: &ObjectName,
         event: DmlViewEvent,
         written_columns: &[Ident],
+        _rule_relation: Option<&str>,
     ) -> Result<Option<ViewDmlTarget>> {
         let written = written_columns.iter().map(|column| column.value.clone());
         self.state
@@ -392,6 +396,10 @@ impl ContextProvider for MockContextProvider {
             .unwrap()
             .push((event, written.collect()));
         Ok(None)
+    }
+
+    fn set_target_name_before_column(&self) -> bool {
+        self.state.set_target_name_before_column
     }
 
     fn insert_targets_every_column(&self) -> bool {

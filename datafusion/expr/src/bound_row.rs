@@ -170,11 +170,20 @@ fn read_by_subquery(reads: &dyn RowReads, column: &Column) -> Result<Expr> {
 /// it, outermost first.
 type Enclosing = Vec<Vec<DFSchemaRef>>;
 
+/// Whether a query of `enclosing` has the column an outer reference to
+/// `column` names. The binder names an outer column as its query has it, so a
+/// reference without a relation is to a column without one, and to no
+/// relation's column of the same name.
 fn found_in(enclosing: &Enclosing, column: &Column) -> bool {
     enclosing
         .iter()
         .flatten()
-        .any(|schema| schema.has_column(column))
+        .any(|schema| match &column.relation {
+            Some(_) => schema.has_column(column),
+            None => schema.iter().any(|(relation, field)| {
+                relation.is_none() && field.name() == &column.name
+            }),
+        })
 }
 
 /// The relations of the query `plan`, under the names its expressions read
@@ -603,6 +612,36 @@ mod tests {
         exists(Arc::new(
             table(relation).filter(condition).unwrap().build().unwrap(),
         ))
+    }
+
+    /// The row a statement leaves, whose columns have no relation, moved to
+    /// the row of `n`.
+    struct WrittenToScan;
+
+    impl RowReads for WrittenToScan {
+        fn is_row(&self, column: &Column) -> bool {
+            column.relation.is_none()
+        }
+
+        fn read(&self, column: &Column) -> Result<Expr> {
+            Ok(Expr::Column(Column::new(Some("n"), column.name.as_str())))
+        }
+
+        fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+            Ok((
+                Arc::new(Field::new(column.name.as_str(), DataType::Int32, false)),
+                Column::new(Some("n"), column.name.as_str()),
+            ))
+        }
+    }
+
+    /// `h` and `ok` have a column `id`, and the reference is to neither: it
+    /// names none of them.
+    #[test]
+    fn a_reference_without_a_relation_is_to_no_column_of_one() {
+        let kept = around("h", reading("ok", "id"));
+        let moved = rewrite_row_reads(kept, &WrittenToScan).unwrap();
+        assert_eq!(references(&moved), ["n.id"]);
     }
 
     #[test]

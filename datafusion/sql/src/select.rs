@@ -23,7 +23,7 @@ use crate::definition_plan::{EmptyGrouping, WindowClause, WindowDefinition};
 use crate::expr::PositionClause;
 use crate::expr::grouping_set::is_empty_grouping_element;
 use crate::outer_aggregates::hoist_outer_level_aggregates;
-use crate::planner::{PlannerContext, SqlToRel, WindowClauseEntry};
+use crate::planner::{ContextProvider, PlannerContext, SqlToRel, WindowClauseEntry};
 use crate::query::{to_order_by_exprs_with_select, without_repeated_sort_keys};
 use crate::utils::{
     check_columns_satisfy_exprs, distinctly_named_window_exprs, extract_aliases, rebase_expr, rebase_expr_onto, resolve_aliases_to_exprs,
@@ -50,6 +50,7 @@ use datafusion_expr::expr::{
 use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
 };
+use datafusion_expr::logical_plan::builder::projection_output_name;
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
     enumerate_grouping_sets, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
@@ -261,21 +262,104 @@ fn output_column_element(
     element: Expr,
     named_outputs: &[(String, usize)],
     select_exprs: &[Expr],
+    naming: &OutputNaming<'_>,
 ) -> Result<Expr> {
     if let Expr::Column(Column {
         relation: None,
         name,
         ..
     }) = &element
-        && let Some((_, position)) =
-            named_outputs.iter().find(|(output, _)| output == name)
+        && let Some(position) = one_output_column(
+            "GROUP BY",
+            name,
+            named_outputs
+                .iter()
+                .filter(|(output, _)| output == name)
+                .map(|(_, position)| *position),
+            select_exprs,
+            naming,
+        )?
     {
         return Ok(group_output(
-            select_exprs[*position].clone().unalias(),
-            *position,
+            select_exprs[position].clone().unalias(),
+            position,
         ));
     }
     Ok(element)
+}
+
+/// How a clause finds the output column a bare name names.
+struct OutputNaming<'a> {
+    provider: &'a dyn ContextProvider,
+    /// The columns the select list reads.
+    input: &'a DFSchema,
+}
+
+impl<'a> OutputNaming<'a> {
+    fn new(provider: &'a dyn ContextProvider, input: &'a DFSchema) -> Self {
+        Self { provider, input }
+    }
+
+    /// Whether two output columns of one name always leave it ambiguous, as
+    /// in Oracle, whatever they compute.
+    fn names_are_unique(&self) -> bool {
+        self.provider.oracle_select_list_positions()
+    }
+
+    /// What `expr`, of the select list, computes: without the names it is
+    /// planned under and the casts to the type its value has.
+    fn computed<'e>(&self, mut expr: &'e Expr) -> &'e Expr {
+        loop {
+            expr = match expr {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                Expr::Cast(cast)
+                    if cast.expr.to_field(self.input).is_ok_and(|(_, from)| {
+                        self.provider.cast_keeps_type(&from, &cast.field)
+                    }) =>
+                {
+                    cast.expr.as_ref()
+                }
+                _ => return expr,
+            };
+        }
+    }
+}
+
+/// The first of `positions`, those of the output columns `name` names in
+/// `clause`. More than one leave the name ambiguous unless they are of one
+/// expression, whatever names they are planned under.
+fn one_output_column(
+    clause: &str,
+    name: &str,
+    mut positions: impl Iterator<Item = usize>,
+    select_exprs: &[Expr],
+    naming: &OutputNaming<'_>,
+) -> Result<Option<usize>> {
+    let Some(first) = positions.next() else {
+        return Ok(None);
+    };
+    let names_are_unique = naming.names_are_unique();
+    let computed = |position: usize| naming.computed(&select_exprs[position]);
+    if positions.any(|other| names_are_unique || computed(other) != computed(first)) {
+        return Err(ambiguous_output_column(clause, name, names_are_unique));
+    }
+    Ok(Some(first))
+}
+
+/// The refusal of `name` in `clause`, where it names several output columns.
+pub(crate) fn ambiguous_output_column(
+    clause: &str,
+    name: &str,
+    names_are_unique: bool,
+) -> DataFusionError {
+    sqlstate_datafusion_err(
+        "42702",
+        if names_are_unique {
+            "ORA-00960: ambiguous column naming in select list".to_owned()
+        } else {
+            format!("{clause} \"{name}\" is ambiguous")
+        },
+    )
 }
 
 /// `expr`, one GROUP BY item, with every element that names an output
@@ -284,12 +368,13 @@ fn group_elements_as_output_columns(
     expr: Expr,
     named_outputs: &[(String, usize)],
     select_exprs: &[Expr],
+    naming: &OutputNaming<'_>,
 ) -> Result<Expr> {
+    let output_column = |element: Expr| {
+        output_column_element(element, named_outputs, select_exprs, naming)
+    };
     let elements = |exprs: Vec<Expr>| -> Result<Vec<Expr>> {
-        exprs
-            .into_iter()
-            .map(|element| output_column_element(element, named_outputs, select_exprs))
-            .collect()
+        exprs.into_iter().map(&output_column).collect()
     };
     Ok(match expr {
         Expr::GroupingSet(GroupingSet::Rollup(exprs)) => {
@@ -305,7 +390,7 @@ fn group_elements_as_output_columns(
                     .collect::<Result<Vec<_>>>()?,
             ))
         }
-        other => output_column_element(other, named_outputs, select_exprs)?,
+        other => output_column(other)?,
     })
 }
 
@@ -599,11 +684,13 @@ impl SqlToRel<'_> {
         // Having and group by clause may reference aliases defined in select projection
         let projected_plan = self.project(base_plan.clone(), select_exprs)?;
         let select_exprs = projected_plan.expressions();
-        let output_names = self.select_output_names(projection, &select_exprs);
+        let output_names =
+            self.select_output_names(projection, &select_exprs, projected_plan.schema());
 
         let order_by = self.output_column_positions(
             to_order_by_exprs_with_select(query_order_by, Some(&select_exprs))?,
             "ORDER BY",
+            base_plan.schema(),
             &output_names,
             &select_exprs,
         )?;
@@ -650,6 +737,7 @@ impl SqlToRel<'_> {
                     let as_order_by = self.output_column_positions(
                         Cow::Owned(as_order_by),
                         "DISTINCT ON",
+                        base_plan.schema(),
                         &output_names,
                         &select_exprs,
                     )?;
@@ -789,10 +877,11 @@ impl SqlToRel<'_> {
                     }
                     let named_outputs: Vec<(String, usize)> = select_exprs
                         .iter()
+                        .zip(&output_names)
                         .enumerate()
-                        .filter_map(|(position, item)| match item {
-                            Expr::Alias(alias) if alias_map.contains_key(&alias.name) => {
-                                Some((alias.name.clone(), position))
+                        .filter_map(|(position, (item, name))| match (item, name) {
+                            (Expr::Alias(_), Some(name)) if alias_map.contains_key(name) => {
+                                Some((name.clone(), position))
                             }
                             _ => None,
                         })
@@ -801,6 +890,7 @@ impl SqlToRel<'_> {
                         group_by_expr,
                         &named_outputs,
                         &select_exprs,
+                        &OutputNaming::new(self.context_provider, base_plan.schema()),
                     )?;
                     let group_by_expr =
                         resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
@@ -2775,20 +2865,24 @@ impl SqlToRel<'_> {
     /// column reference names its column, and an unaliased expression takes
     /// the name the provider's dialect gives it. A wildcard expands to a
     /// number of columns the written list does not show, so a list with one
-    /// is named from its planned expressions alone.
+    /// is named from its planned expressions alone, whose output is `schema`.
     ///
     /// The written alias is the name, not the planned expression's: a schema
     /// cannot hold two fields of one name, so planning renames the second of
     /// two columns aliased alike. Reading the planned name back would hide
-    /// exactly the collision that makes a bare name ambiguous.
+    /// exactly the collision that makes a bare name ambiguous; the schema
+    /// labels such a column with the name it was given.
     fn select_output_names(
         &self,
         projection: &[SelectItem],
         select_exprs: &[Expr],
+        schema: &DFSchema,
     ) -> Vec<Option<String>> {
-        let planned_name = |planned: &Expr| match planned {
-            Expr::Alias(alias) => Some(alias.name.clone()),
-            Expr::Column(column) => Some(column.name.clone()),
+        let planned_name = |(position, planned): (usize, &Expr)| match planned {
+            Expr::Alias(_) | Expr::Column(_) => schema
+                .fields()
+                .get(position)
+                .map(|field| projection_output_name(field).to_owned()),
             _ => None,
         };
         let aligned = projection.len() == select_exprs.len()
@@ -2799,11 +2893,11 @@ impl SqlToRel<'_> {
                 )
             });
         if !aligned {
-            return select_exprs.iter().map(planned_name).collect();
+            return select_exprs.iter().enumerate().map(planned_name).collect();
         }
         projection
             .iter()
-            .zip(select_exprs)
+            .zip(select_exprs.iter().enumerate())
             .map(|(item, planned)| match item {
                 SelectItem::UnnamedExpr(expr) => self
                     .context_provider
@@ -2824,6 +2918,7 @@ impl SqlToRel<'_> {
         &self,
         mut items: Cow<'a, [OrderByExpr]>,
         clause: &str,
+        input_schema: &DFSchema,
         output_names: &[Option<String>],
         select_exprs: &[Expr],
     ) -> Result<Cow<'a, [OrderByExpr]>> {
@@ -2831,8 +2926,13 @@ impl SqlToRel<'_> {
             let SQLExpr::Identifier(ident) = &items[index].expr else {
                 continue;
             };
-            let Some(position) =
-                self.output_column_named(ident, clause, output_names, select_exprs)?
+            let Some(position) = self.output_column_named(
+                ident,
+                clause,
+                input_schema,
+                output_names,
+                select_exprs,
+            )?
             else {
                 continue;
             };
@@ -2862,36 +2962,97 @@ impl SqlToRel<'_> {
         if input_schema.has_column_with_unqualified_name(&name) {
             return Ok(None);
         }
-        self.output_column_named(ident, "GROUP BY", output_names, select_exprs)
+        self.output_column_named(
+            ident,
+            "GROUP BY",
+            input_schema,
+            output_names,
+            select_exprs,
+        )
     }
 
     /// The position of the output column a bare name names, or `None` when no
-    /// output column has the name. Output columns of different expressions
-    /// sharing the name leave it ambiguous.
+    /// output column has the name ([`one_output_column`]).
     fn output_column_named(
         &self,
         ident: &Ident,
         clause: &str,
+        input_schema: &DFSchema,
         output_names: &[Option<String>],
         select_exprs: &[Expr],
     ) -> Result<Option<usize>> {
         let name = self.ident_normalizer.normalize(ident.clone());
-        let mut positions = output_names
+        let positions = output_names
             .iter()
             .enumerate()
             .filter(|(_, output)| output.as_deref() == Some(name.as_str()))
             .map(|(position, _)| position);
-        let Some(first) = positions.next() else {
-            return Ok(None);
+        one_output_column(
+            clause,
+            &name,
+            positions,
+            select_exprs,
+            &OutputNaming::new(self.context_provider, input_schema),
+        )
+    }
+
+    /// Refuse an ORDER BY item of the set operation `body` that names several
+    /// of its columns, `plan`'s: each is a column of its own, whatever
+    /// expressions its inputs compute it from. The leftmost input names them,
+    /// as it writes them where it lists its columns one by one, else as they
+    /// are labelled in the plan.
+    pub(crate) fn check_set_operation_names(
+        &self,
+        items: &[OrderByExpr],
+        body: &SetExpr,
+        plan: &LogicalPlan,
+    ) -> Result<()> {
+        let mut naming = body;
+        let mut combines = false;
+        let projection: &[SelectItem] = loop {
+            match naming {
+                SetExpr::Query(query) => naming = query.body.as_ref(),
+                SetExpr::SetOperation { left, .. } => {
+                    combines = true;
+                    naming = left.as_ref();
+                }
+                SetExpr::Select(select) => break select.projection.as_slice(),
+                _ => break &[],
+            }
         };
-        let expression = select_exprs[first].clone().unalias();
-        if positions.any(|other| select_exprs[other].clone().unalias() != expression) {
-            return Err(sqlstate_datafusion_err(
-                "42702",
-                format!("{clause} \"{name}\" is ambiguous"),
-            ));
+        if !combines {
+            return Ok(());
         }
-        Ok(Some(first))
+        let columns = plan
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect::<Vec<_>>();
+        let names = self.select_output_names(projection, &columns, plan.schema());
+        for item in items {
+            let mut written = &item.expr;
+            while let SQLExpr::Nested(inner, _) = written {
+                written = inner;
+            }
+            let SQLExpr::Identifier(ident) = written else {
+                continue;
+            };
+            let name = self.ident_normalizer.normalize(ident.clone());
+            if names
+                .iter()
+                .filter(|output| output.as_deref() == Some(name.as_str()))
+                .count()
+                > 1
+            {
+                return Err(ambiguous_output_column(
+                    "ORDER BY",
+                    &name,
+                    self.context_provider.oracle_select_list_positions(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The select list of one query level as the host plans it, each item

@@ -282,7 +282,10 @@ impl SqlToRel<'_> {
         values: Vec<Expr>,
         schema: &DFSchema,
     ) -> Result<Expr> {
-        let mut exprs = values;
+        let mut exprs = values
+            .into_iter()
+            .map(|value| self.plan_array_element(value, schema))
+            .collect::<Result<Vec<_>>>()?;
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_array_literal(exprs, schema)? {
                 PlannerResult::Planned(expr) => {
@@ -295,6 +298,24 @@ impl SqlToRel<'_> {
         not_impl_err!(
             "Could not plan array literal. Hint: Please try with `nested_expressions` DataFusion feature enabled"
         )
+    }
+
+    /// `element`, a value over `schema`, as the array constructor over it
+    /// holds it ([`ExprPlanner::plan_array_element`]).
+    ///
+    /// [`ExprPlanner::plan_array_element`]: crate::planner::ExprPlanner::plan_array_element
+    pub(super) fn plan_array_element(
+        &self,
+        mut element: Expr,
+        schema: &DFSchema,
+    ) -> Result<Expr> {
+        for planner in self.context_provider.get_expr_planners() {
+            match planner.plan_array_element(element, schema)? {
+                PlannerResult::Planned(planned) => return Ok(planned),
+                PlannerResult::Original(original) => element = original,
+            }
+        }
+        Ok(element)
     }
 
     /// Convert a SQL interval expression to a DataFusion logical plan

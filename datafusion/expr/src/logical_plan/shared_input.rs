@@ -31,6 +31,12 @@
 //! that one evaluation too, as the copies of one data-modifying WITH item are
 //! one write. A predicate above a [`SharedInput`] stays above it: below it,
 //! it would also remove rows from every read.
+//!
+//! The one evaluation is one for each evaluation of the plan that holds the
+//! input. An input of the statement ([`SharedInput::of_statement`]), a WITH
+//! item or an uncorrelated sub-select PostgreSQL computes as an initplan, has
+//! one for the whole statement, also where a subquery that reads it is
+//! evaluated for each row, unless it reads something of that row itself.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -64,6 +70,7 @@ pub fn reads_result_relation(plan: &LogicalPlan) -> Result<bool> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SharedInput {
     identity: usize,
+    of_statement: bool,
     input: LogicalPlan,
 }
 
@@ -81,11 +88,37 @@ impl SharedInput {
     /// Evaluate `input` under a new identity.
     pub fn new(input: LogicalPlan) -> Self {
         let identity = NEXT_IDENTITY
-            .fetch_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |next| {
+            .try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .unwrap_or_else(|_| panic!("shared input identity space exhausted"));
-        Self { identity, input }
+        Self {
+            identity,
+            of_statement: false,
+            input,
+        }
+    }
+
+    /// This input as one the statement evaluates once.
+    pub fn of_statement(self) -> Self {
+        Self {
+            of_statement: true,
+            ..self
+        }
+    }
+
+    /// Whether the statement evaluates this input once, however often it
+    /// evaluates a subquery that reads it.
+    pub fn is_of_statement(&self) -> bool {
+        self.of_statement
+    }
+
+    /// The same subplan under a new identity: an evaluation of its own.
+    pub fn evaluated_apart(&self) -> Self {
+        Self {
+            of_statement: self.of_statement,
+            ..Self::new(self.input.clone())
+        }
     }
 
     /// Restore a producer's persisted identity before rewriting its plan.
@@ -93,13 +126,18 @@ impl SharedInput {
     /// the allocator must not hand out the restored identity.
     pub fn with_identity(identity: usize, input: LogicalPlan) -> Self {
         NEXT_IDENTITY.fetch_max(identity.saturating_add(1), AtomicOrdering::Relaxed);
-        Self { identity, input }
+        Self {
+            identity,
+            of_statement: false,
+            input,
+        }
     }
 
     /// Replace the input during a rewrite without changing its binding.
     pub fn with_input(&self, input: LogicalPlan) -> Self {
         Self {
             identity: self.identity,
+            of_statement: self.of_statement,
             input,
         }
     }
@@ -330,5 +368,19 @@ mod tests {
             .unwrap();
         let rebuilt = shared.with_exprs_and_inputs(vec![], vec![filtered]).unwrap();
         assert_eq!(rebuilt.identity(), shared.identity());
+        assert!(!rebuilt.is_of_statement());
+    }
+
+    /// An input of the statement stays one through a rewrite and under
+    /// another identity.
+    #[test]
+    fn an_input_of_the_statement_stays_one() {
+        let shared = SharedInput::new(scan()).of_statement();
+        let rebuilt = shared.with_exprs_and_inputs(vec![], vec![scan()]).unwrap();
+        assert_eq!(rebuilt, shared);
+        assert!(rebuilt.is_of_statement());
+        let apart = shared.evaluated_apart();
+        assert!(apart.is_of_statement());
+        assert_ne!(apart.identity(), shared.identity());
     }
 }

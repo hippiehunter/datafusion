@@ -41,6 +41,7 @@ use crate::planner::{
 };
 use crate::relation::model::column_not_allowed;
 use crate::row_presence::row_presence_field;
+use crate::rule_action::{RULE_NEW_RELATION, RULE_OLD_RELATION};
 use datafusion_expr::UNNAMED_TABLE;
 
 /// A relation's qualifier in a schema and the qualified columns its
@@ -196,12 +197,29 @@ impl SqlToRel<'_> {
             }
         }
 
+        // Several columns of the query answer to the name: it is one of them,
+        // and no column of a query around it. The reference is settled or
+        // refused as ambiguous where it is bound.
+        if schema.has_column_with_unqualified_name(&normalize_ident) {
+            return Ok((None, normalize_ident));
+        }
+
         // Check the outer query schema stack (supports multi-level correlation)
         // Search from innermost to outermost ancestor
         for outer in planner_context.outer_query_schema_stack().iter().rev() {
-            if let Ok((qualifier, field)) =
-                outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
-            {
+            let found =
+                outer.qualified_field_with_unqualified_name(normalize_ident.as_str());
+            // The innermost query that has a column of the name decides, also
+            // where it has several.
+            if found.is_err() && has_bare_column(outer, &normalize_ident) {
+                let error = ambiguous_column_error(&normalize_ident);
+                let message = error.message().into_owned();
+                return Err(error.with_diagnostic(Diagnostic::new_error(
+                    message,
+                    crate::utils::convert_parser_span(id_span),
+                )));
+            }
+            if let Ok((qualifier, field)) = found {
                 refuse_ambiguous_column(qualifier, &normalize_ident, planner_context)?;
                 // Found an exact match on a qualified name in an outer plan schema, so this is an outer reference column
                 return Ok((
@@ -1297,6 +1315,20 @@ fn column_named_in_scope(
             .any(|outer| outer.has_column_with_unqualified_name(name))
 }
 
+/// Whether a column of `scope`, the rows of an enclosing query, answers to the
+/// bare name `name`. The rows a rule reads as `old` and `new` are named by
+/// their relation alone.
+fn has_bare_column(scope: &DFSchema, name: &str) -> bool {
+    scope.iter().any(|(relation, field)| {
+        field.name() == name
+            && !matches!(
+                relation,
+                Some(TableReference::Bare { table })
+                    if matches!(table.as_ref(), RULE_NEW_RELATION | RULE_OLD_RELATION)
+            )
+    })
+}
+
 /// PostgreSQL's refusal (42702) of a reference to `name`, a column of the
 /// FROM item whose range variable is `relation`, where that item gives
 /// several columns the name: a derived table or common table expression
@@ -1308,13 +1340,19 @@ fn refuse_ambiguous_column(
 ) -> Result<()> {
     match relation {
         Some(relation) if planner_context.names_ambiguous_column(relation, name) => {
-            Err(datafusion_common::sqlstate_datafusion_err(
-                "42702",
-                format!("column reference \"{name}\" is ambiguous"),
-            ))
+            Err(ambiguous_column_error(name))
         }
         _ => Ok(()),
     }
+}
+
+/// PostgreSQL's refusal (42702) of a reference several columns of one query
+/// answer to.
+fn ambiguous_column_error(name: &str) -> DataFusionError {
+    datafusion_common::sqlstate_datafusion_err(
+        "42702",
+        format!("column reference \"{name}\" is ambiguous"),
+    )
 }
 
 /// PL/pgSQL's refusal under `variable_conflict = error` of a name that both

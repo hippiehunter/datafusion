@@ -1017,7 +1017,7 @@ impl SqlToRel<'_> {
             query.as_ref(),
             aggregate,
             vec![lit(absent_on_null)],
-            Some(self.sql_json_form(SqlJsonFunction::MemberValue)?),
+            |value, _| self.sql_json_form_call(SqlJsonFunction::MemberValue, vec![value]),
             schema,
             planner_context,
         )?;

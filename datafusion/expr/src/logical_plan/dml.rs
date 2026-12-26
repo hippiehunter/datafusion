@@ -392,6 +392,13 @@ pub struct DmlStatement {
     /// An UPDATE's projection cannot say which columns it assigns, since
     /// `SET a = a` projects the stored column unchanged.
     pub target_columns: Option<Vec<String>>,
+    /// The columns an INSERT names, in its column list or by the position of
+    /// its values, where it records its `target_columns`: the columns it needs
+    /// the privilege on. One it writes `DEFAULT` for in every row is named and
+    /// not provided, and one the default of a view it writes through or into
+    /// gives the value of is provided and not named. Authorization consumes
+    /// this recipe before executable lowering.
+    pub named_columns: Option<Vec<String>>,
     /// Columns requested by a RETURNING clause
     pub returning_columns: Option<Vec<String>>,
     /// Expressions requested by a RETURNING clause
@@ -507,6 +514,7 @@ impl Hash for DmlStatement {
         self.input.hash(state);
         self.output_schema.hash(state);
         self.target_columns.hash(state);
+        self.named_columns.hash(state);
         self.returning_columns.hash(state);
         self.returning_exprs.hash(state);
         self.returning_context.hash(state);
@@ -527,6 +535,7 @@ impl PartialEq for DmlStatement {
             && self.input == other.input
             && self.output_schema == other.output_schema
             && self.target_columns == other.target_columns
+            && self.named_columns == other.named_columns
             && self.returning_columns == other.returning_columns
             && self.returning_exprs == other.returning_exprs
             && self.returning_context == other.returning_context
@@ -549,6 +558,7 @@ impl Debug for DmlStatement {
             .field("input", &self.input)
             .field("output_schema", &self.output_schema)
             .field("target_columns", &self.target_columns)
+            .field("named_columns", &self.named_columns)
             .field("returning_columns", &self.returning_columns)
             .field("returning_exprs", &self.returning_exprs)
             .field("returning_context", &self.returning_context)
@@ -577,6 +587,7 @@ impl DmlStatement {
             input,
             output_schema: make_count_schema(),
             target_columns: None,
+            named_columns: None,
             returning_columns: None,
             returning_exprs: None,
             returning_context: None,
@@ -685,16 +696,32 @@ impl DmlStatement {
         }
     }
 
+    /// This statement with each value and the condition of its ON CONFLICT DO
+    /// UPDATE action as `f` rewrites it (see
+    /// [`DoUpdateAction::map_expressions`]). A statement without such an
+    /// action is returned as it is.
+    pub fn map_conflict_update(
+        mut self,
+        f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
+    ) -> Result<Transformed<Self>> {
+        let Some(update) = self.conflict_update_mut() else {
+            return Ok(Transformed::no(self));
+        };
+        let action = DoUpdateAction::new(
+            std::mem::take(&mut update.assignments),
+            update.selection.take(),
+        );
+        let mapped = action.map_expressions(f)?;
+        *update = mapped.data;
+        Ok(Transformed::new(self, mapped.transformed, mapped.tnr))
+    }
+
     /// The row an ON CONFLICT DO UPDATE action's assignments and condition
-    /// read, or `None` without such an action: the conflicting target row
-    /// under the name the action's expressions give it beside the proposed
-    /// row as `excluded`. Both carry the target's columns; `excluded` also
-    /// carries each sub-select the planner computed on the INSERT source
-    /// (the input columns named with [`CONFLICT_SOURCE_COLUMN_PREFIX`]),
-    /// which follow the target's columns in the input row. Both rows carry
-    /// the target's stored columns; the conflicting row's system columns,
-    /// which no image holds, follow everything else, and the proposed row
-    /// has none.
+    /// read, their subqueries included, or `None` without such an action: the
+    /// conflicting target row under the name the action's expressions give it
+    /// beside the proposed row as `excluded`. Both carry the target's stored
+    /// columns; the conflicting row's system columns, which no image holds,
+    /// follow both, and the proposed row has none.
     pub fn conflict_update_scope(&self) -> Result<Option<DFSchemaRef>> {
         let Some(update) = self.conflict_update() else {
             return Ok(None);
@@ -723,20 +750,8 @@ impl DmlStatement {
         let target_system =
             DFSchema::try_from_qualified_schema(target_row.clone(), &system)?;
         let target_row = DFSchema::try_from_qualified_schema(target_row, &stored)?;
-        let excluded = Schema::new(
-            stored
-                .fields()
-                .iter()
-                .chain(self.input.schema().fields().iter().filter(|field| {
-                    field.name().starts_with(CONFLICT_SOURCE_COLUMN_PREFIX)
-                }))
-                .cloned()
-                .collect::<Vec<_>>(),
-        );
-        let excluded = DFSchema::try_from_qualified_schema(
-            TableReference::bare(EXCLUDED),
-            &excluded,
-        )?;
+        let excluded =
+            DFSchema::try_from_qualified_schema(TableReference::bare(EXCLUDED), &stored)?;
         Ok(Some(Arc::new(
             target_row.join(&excluded)?.join(&target_system)?,
         )))
@@ -966,17 +981,47 @@ impl DoUpdateAction {
         }
     }
 
-    /// The name the action's expressions give the conflicting target row:
-    /// the one relation other than `excluded` their columns are qualified
-    /// with, or `None` when they read no column of it.
-    fn target_row_relation(&self) -> Result<Option<TableReference>> {
-        let mut relation: Option<TableReference> = None;
-        for expr in self
-            .assignments
+    /// The values the action assigns, in the order it assigns them, and then
+    /// its condition.
+    pub fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.assignments
             .iter()
             .map(|assignment| &assignment.value)
             .chain(&self.selection)
+    }
+
+    /// This action with each of [`Self::expressions`] as `f` rewrites it, in
+    /// that order until `f` stops.
+    pub fn map_expressions(
+        mut self,
+        mut f: impl FnMut(Expr) -> Result<Transformed<Expr>>,
+    ) -> Result<Transformed<Self>> {
+        let mut changed = false;
+        let mut tnr = TreeNodeRecursion::Continue;
+        for expr in self
+            .assignments
+            .iter_mut()
+            .map(|assignment| &mut assignment.value)
+            .chain(&mut self.selection)
         {
+            let rewritten = f(std::mem::take(expr))?;
+            *expr = rewritten.data;
+            changed |= rewritten.transformed;
+            tnr = rewritten.tnr;
+            if tnr == TreeNodeRecursion::Stop {
+                break;
+            }
+        }
+        Ok(Transformed::new(self, changed, tnr))
+    }
+
+    /// The name the action's expressions give the conflicting target row:
+    /// the one relation other than `excluded` their columns are qualified
+    /// with, or `None` when they read no column of it themselves. What a
+    /// subquery of theirs reads of the row it names by the same name.
+    fn target_row_relation(&self) -> Result<Option<TableReference>> {
+        let mut relation: Option<TableReference> = None;
+        for expr in self.expressions() {
             expr.apply(|node| {
                 let Expr::Column(Column {
                     relation: Some(qualifier),
@@ -1006,11 +1051,6 @@ impl DoUpdateAction {
 
 /// The name an ON CONFLICT DO UPDATE action gives the proposed row.
 pub const EXCLUDED: &str = "excluded";
-
-/// The name prefix of an INSERT source column the planner adds for a DO
-/// UPDATE sub-select. The sub-select is computed on the source and the action
-/// reads it back as a column of `excluded`.
-pub const CONFLICT_SOURCE_COLUMN_PREFIX: &str = "__conflict_src_";
 
 /// A column assignment in an ON CONFLICT DO UPDATE clause.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]

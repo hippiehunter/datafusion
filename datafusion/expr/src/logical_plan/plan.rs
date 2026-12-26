@@ -1390,6 +1390,7 @@ impl LogicalPlan {
                 );
                 new_dml.output_schema = Arc::clone(&dml.output_schema);
                 new_dml.target_columns = dml.target_columns.clone();
+                new_dml.named_columns = dml.named_columns.clone();
                 new_dml.target_read_columns = dml.target_read_columns.clone();
                 new_dml.returning_columns = dml.returning_columns.clone();
                 new_dml.returning_exprs = dml.returning_exprs.clone();

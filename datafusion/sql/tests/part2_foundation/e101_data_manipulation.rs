@@ -36,7 +36,10 @@
 //!
 //! Tests that fail indicate gaps in DataFusion's SQL:2016 conformance.
 
-use crate::{assert_feature_supported, assert_plans};
+use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_expr::LogicalPlan;
+
+use crate::{assert_feature_supported, assert_plan_error, assert_plans, logical_plan};
 
 // ============================================================================
 // E101-01: INSERT statement
@@ -409,6 +412,42 @@ fn t641_update_tuple_subquery() {
         "T641",
         "UPDATE tuple with subquery"
     );
+}
+
+/// T641: the sub-select of a tuple assignment is one row the columns are
+/// assigned from, whatever form its query has: it is in the plan once, not once
+/// for each column.
+#[test]
+fn t641_update_tuple_subquery_is_evaluated_once() {
+    for query in [
+        "SELECT MAX(a), MIN(b) FROM t2",
+        "SELECT t2.a, t2.b FROM t2 WHERE t2.c = t.c",
+        "SELECT DISTINCT t2.a, t2.b FROM t2 ORDER BY 2",
+        "SELECT * FROM (SELECT a, b FROM t2) AS q",
+        "WITH w AS (SELECT a, b FROM t2) SELECT a, b FROM w",
+        "SELECT a, b FROM t2 UNION SELECT 1, 2",
+    ] {
+        let sql = format!("UPDATE t SET (a, b) = ({query})");
+        let plan = logical_plan(&sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let mut scans = 0;
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node
+                && scan.table_name.table() == "t2"
+            {
+                scans += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(scans, 1, "{sql}");
+    }
+    assert_plans!("UPDATE t SET (a, b) = (VALUES (1, 2))");
+    for sql in [
+        "UPDATE t SET (a, b) = (SELECT a FROM t2)",
+        "UPDATE t SET (a, b) = (SELECT a, b, c FROM t2)",
+    ] {
+        assert_plan_error!(sql, "number of columns does not match number of values");
+    }
 }
 
 /// T641: UPDATE with tuple assignment and WHERE

@@ -349,6 +349,9 @@ pub struct PlannerContext {
     /// Counter for generating unique IDs for anonymous placeholders (?)
     /// Each ? is converted to $1, $2, etc.
     next_anonymous_placeholder: Cell<usize>,
+    /// The columns of the relation it names that a statement planned as its
+    /// rules' rows reads.
+    fired_target_reads: Vec<String>,
     /// Aggregates a subquery handed to an enclosing query, keyed by that
     /// query's depth (its `outer_query_schema_stack` length while it plans
     /// its own expressions). The enclosing query evaluates them alongside
@@ -476,6 +479,7 @@ impl PlannerContext {
             values_defaults: None,
             values_assembly: None,
             next_anonymous_placeholder: Cell::new(1),
+            fired_target_reads: Vec::new(),
             outer_level_aggregates: Vec::new(),
             in_graph_table: false,
             in_row_pattern: false,
@@ -497,6 +501,16 @@ impl PlannerContext {
         with: Option<crate::cte::StatementWith>,
     ) -> Option<crate::cte::StatementWith> {
         std::mem::replace(&mut self.statement_with, with)
+    }
+
+    /// Record that a statement planned as its rules' rows reads `columns` of
+    /// the relation it names.
+    pub(crate) fn set_fired_target_reads(&mut self, columns: Vec<String>) {
+        self.fired_target_reads = columns;
+    }
+
+    pub(crate) fn take_fired_target_reads(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.fired_target_reads)
     }
 
     /// The WITH list the statement being planned carries itself.

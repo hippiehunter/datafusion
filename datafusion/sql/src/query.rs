@@ -162,6 +162,7 @@ impl SqlToRel<'_> {
                 }?;
                 let oby_exprs = to_order_by_exprs(query.order_by.as_ref())?;
                 self.check_set_operation_order_by(&oby_exprs, plan.schema().fields().len())?;
+                self.check_set_operation_names(&oby_exprs, other, &plan)?;
                 let order_by_rex = self.order_by_to_sort_expr(
                     oby_exprs,
                     plan.schema(),

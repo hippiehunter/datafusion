@@ -26,17 +26,18 @@
 //! remain user syntax until the statement planner binds them against the
 //! view's semantic read scope and substitutes those bound expressions onto the
 //! base row. Column defaults and hidden row identity then resolve through the
-//! ordinary base-relation write path.
+//! ordinary base-relation write path. The base relation is a view where one
+//! beneath the written view takes the write by triggers or rules of its own.
 //!
 //! [`ContextProvider::resolve_dml_view_target`]: crate::planner::ContextProvider::resolve_dml_view_target
 
 use crate::ast_walk::Walk as AstWalk;
-use crate::planner::ViewDmlTarget;
+use crate::planner::{ViewColumnDefault, ViewDmlTarget};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::Result;
 use datafusion_expr::{BoundSqlExpression, LogicalPlan};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
+    Assignment, AssignmentTarget, ColumnTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
     MergeInsertKind, ObjectName, ObjectNamePart, SelectItem, SetExpr, TableAlias,
     TableFactor, TableWithJoins, Visitor,
 };
@@ -57,7 +58,12 @@ pub(crate) fn stamp_check_options(
     plan.transform_down(|node| match node {
         LogicalPlan::Dml(mut dml) => {
             dml.check_options = target.check_options.clone();
-            Ok(Transformed::yes(LogicalPlan::Dml(dml)))
+            // A write nested in the input has a target of its own.
+            Ok(Transformed::new(
+                LogicalPlan::Dml(dml),
+                true,
+                TreeNodeRecursion::Jump,
+            ))
         }
         other => Ok(Transformed::no(other)),
     })
@@ -107,13 +113,43 @@ pub(crate) fn stamp_base_source(
     .map(|transformed| transformed.data)
 }
 
+/// `scan`, the scan of the base relation whose rows a statement written
+/// against the view finds, with the source the host stamps for that relation,
+/// where the statement is planned as those rows and not as their write.
+pub(crate) fn read_base_source(
+    scan: LogicalPlan,
+    target: &ViewDmlTarget,
+) -> Result<LogicalPlan> {
+    let Some(base_source) = &target.base_source else {
+        return Ok(scan);
+    };
+    scan.transform_down(|node| match node {
+        LogicalPlan::TableScan(mut scan) => {
+            scan.source = base_source.stamp(scan.source)?;
+            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|transformed| transformed.data)
+}
+
 /// Why the columns a statement writes of a view do not retarget.
 pub(crate) enum RewriteFailure {
-    /// No base column backs the column; the host words the refusal through
+    /// No base column backs the column of `view_name`, the view the statement
+    /// names or one beneath it; the host words the refusal through
     /// [`ViewDmlError`](crate::planner::ViewDmlError).
-    NotUpdatable { verb: &'static str, column: String },
+    NotUpdatable {
+        verb: &'static str,
+        view_name: String,
+        column: String,
+    },
     /// The view has no column of this name.
     UnknownColumn(Ident),
+    /// Two of the view's columns the statement writes show this one column of
+    /// the relation it writes them to.
+    WrittenTwice(String),
+    /// The statement's column list names this column of the view twice.
+    NamedTwice(Ident),
 }
 
 /// The relation spellings a qualified column reference in the statement may
@@ -136,7 +172,7 @@ pub(crate) fn view_reference_qualifiers(
 pub(crate) struct RewrittenInsert {
     pub table: ObjectName,
     pub columns: Vec<Ident>,
-    /// The view's own defaults, already mapped onto the final base relation.
+    /// The views' own defaults, already mapped onto the final base relation.
     /// The INSERT planner applies these semantic expressions wherever a
     /// column takes a default: the statement leaves it out, or writes
     /// `DEFAULT` for it.
@@ -146,19 +182,22 @@ pub(crate) struct RewrittenInsert {
 
 /// Retarget an INSERT's pieces onto the base relation. Without a column list
 /// the write covers the view's columns in order, as many as `source_width`
-/// says the source has, or all of them without one; naming them explicitly is
-/// what lets the base relation's own defaults fill the rest. Base column names are the catalog's resolved spellings, so the
-/// rewritten list quotes them and identifier normalization leaves them as
+/// says the source has, none for `DEFAULT VALUES`, or all of them without
+/// one; naming them explicitly is what lets the base relation's own defaults
+/// fill the rest. Base column names are the catalog's resolved spellings, so
+/// the rewritten list quotes them and identifier normalization leaves them as
 /// they are.
 pub(crate) fn rewrite_insert(
     target: &ViewDmlTarget,
     _written_table: &ObjectName,
     columns: &[Ident],
+    column_targets: Option<&[ColumnTarget]>,
     source_width: Option<usize>,
     returning: Option<&[SelectItem]>,
 ) -> Result<RewrittenInsert, RewriteFailure> {
     let width = source_width.unwrap_or(target.columns.len());
-    let rewritten_columns = base_insert_columns(target, columns, width, "insert into")?;
+    let rewritten_columns =
+        base_insert_columns(target, columns, column_targets, width, "insert into")?;
 
     let column_defaults = base_column_defaults(target, "insert into")?;
 
@@ -173,29 +212,38 @@ pub(crate) fn rewrite_insert(
     })
 }
 
-/// The view's own defaults, keyed by the base column each one fills. They
+/// The views' own defaults, keyed by the base column each one fills. They
 /// override the base relation's for a column an INSERT leaves out or writes
-/// as `DEFAULT`. They stay semantic: no expression is appended to the
-/// statement's syntax. A default on a computed view column has no base column
-/// to fill, so an INSERT that would take it is refused.
+/// as `DEFAULT`, and an outer view's overrides that of a view beneath it,
+/// which is given the outer one's value. They stay semantic: no expression is
+/// appended to the statement's syntax. A default on a computed column of one
+/// of the views has no base column to fill, so an INSERT that would take it is
+/// refused.
 fn base_column_defaults(
     target: &ViewDmlTarget,
     verb: &'static str,
 ) -> Result<Vec<(String, BoundSqlExpression)>, RewriteFailure> {
-    target
-        .column_defaults
-        .iter()
-        .map(|(view_column, expression)| {
-            let base_column =
-                target.base_column(view_column).flatten().ok_or_else(|| {
-                    RewriteFailure::NotUpdatable {
-                        verb,
-                        column: view_column.clone(),
-                    }
-                })?;
-            Ok((base_column.to_string(), expression.clone()))
-        })
-        .collect()
+    let mut defaults: Vec<(String, BoundSqlExpression)> = Vec::new();
+    for view in target.defaults.iter().flatten() {
+        for ViewColumnDefault {
+            column,
+            base_column,
+            default,
+        } in &view.columns
+        {
+            let Some(base_column) = base_column else {
+                return Err(RewriteFailure::NotUpdatable {
+                    verb,
+                    view_name: view.view_name.clone(),
+                    column: column.clone(),
+                });
+            };
+            if !defaults.iter().any(|(filled, _)| filled == base_column) {
+                defaults.push((base_column.clone(), default.clone()));
+            }
+        }
+    }
+    Ok(defaults)
 }
 
 /// How many columns the rows of `body` have, where its syntax tells: a
@@ -222,10 +270,13 @@ pub(crate) fn written_width(body: &SetExpr) -> Option<usize> {
 /// The base columns an INSERT through the view writes, quoted so identifier
 /// normalization keeps the catalog's spelling. A written list maps column by
 /// column; without one the row covers the view's first `width` columns in
-/// order. A computed view column cannot be written.
+/// order. A computed view column cannot be written, and two view columns
+/// cannot write one base column as a whole; `column_targets` says which of
+/// `columns` are written in part.
 fn base_insert_columns(
     target: &ViewDmlTarget,
     columns: &[Ident],
+    column_targets: Option<&[ColumnTarget]>,
     width: usize,
     verb: &'static str,
 ) -> Result<Vec<Ident>, RewriteFailure> {
@@ -235,25 +286,50 @@ fn base_insert_columns(
             let Some(base_column) = base_column else {
                 return Err(RewriteFailure::NotUpdatable {
                     verb,
+                    view_name: target.view_name.clone(),
                     column: view_column.clone(),
                 });
             };
-            rewritten.push(Ident::with_quote('"', base_column.as_str()));
+            let base_column = Ident::with_quote('"', base_column.as_str());
+            if rewritten.contains(&base_column) {
+                return Err(RewriteFailure::WrittenTwice(base_column.value));
+            }
+            rewritten.push(base_column);
         }
         return Ok(rewritten);
     }
-    let mut rewritten = Vec::with_capacity(columns.len());
-    for column in columns {
+    let in_part = |index: usize| {
+        column_targets
+            .and_then(|targets| targets.get(index))
+            .is_some_and(|target| !target.indirection.is_empty())
+    };
+    let mut rewritten: Vec<Ident> = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
         let base_column = match target.base_column(&column.value) {
             Some(Some(base_column)) => base_column,
             Some(None) => {
                 return Err(RewriteFailure::NotUpdatable {
                     verb,
+                    view_name: target.view_name.clone(),
                     column: column.value.clone(),
                 });
             }
             None => return Err(RewriteFailure::UnknownColumn(column.clone())),
         };
+        let written_before = columns[..index]
+            .iter()
+            .zip(&rewritten)
+            .enumerate()
+            .find(|(earlier, (_, written))| {
+                written.value == base_column && !(in_part(*earlier) && in_part(index))
+            });
+        if let Some((_, (named, _))) = written_before {
+            return Err(if named.value == column.value {
+                RewriteFailure::NamedTwice(column.clone())
+            } else {
+                RewriteFailure::WrittenTwice(base_column.to_string())
+            });
+        }
         let mut renamed = column.clone();
         renamed.value = base_column.to_string();
         renamed.quote_style = Some('"');
@@ -265,7 +341,7 @@ fn base_insert_columns(
 /// Retarget a MERGE's INSERT arms onto the base relation: an arm's column
 /// list names base columns, and an arm without one names the view columns
 /// its row covers. An UPDATE arm keeps naming the view's columns. Returns,
-/// per arm, the view's own defaults for an INSERT arm, keyed by the base
+/// per arm, the views' own defaults for an INSERT arm, keyed by the base
 /// column; they take the place of the base relation's defaults. As in
 /// PostgreSQL, every failure names the verb `merge into`.
 pub(crate) fn rewrite_merge_clauses(
@@ -286,8 +362,13 @@ pub(crate) fn rewrite_merge_clauses(
                     MergeInsertKind::Row => target.columns.len(),
                 };
                 arm_defaults = base_column_defaults(target, VERB)?;
-                insert.columns =
-                    base_insert_columns(target, &insert.columns, width, VERB)?;
+                insert.columns = base_insert_columns(
+                    target,
+                    &insert.columns,
+                    insert.column_targets.as_deref(),
+                    width,
+                    VERB,
+                )?;
             }
             MergeAction::Update { .. } | MergeAction::Delete | MergeAction::DoNothing => {}
         }
@@ -493,7 +574,7 @@ mod tests {
             row_restrictions: Vec::new(),
             check_options: Vec::new(),
             view_name: "v".to_string(),
-            column_defaults: Vec::new(),
+            defaults: Some(Vec::new()),
             base_source,
         }
     }

@@ -836,8 +836,9 @@ impl UserDefinedLogicalNodeCore for WindowClause {
 /// A call of the set-returning function `name` in an expression, as the
 /// query wrote it: the function's name and its arguments before the
 /// provider expands the call into lists, typed as one row of the function's
-/// result. Its arguments take no coercion here; they are the call's as
-/// written. It is never evaluated.
+/// result. Its arguments are those the provider bound to the function's
+/// parameters, as a [`FunctionRelationCall`]'s are, and take no coercion
+/// here. It is never evaluated.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SetReturningCall {
     name: String,
@@ -1916,11 +1917,19 @@ impl SqlToRel<'_> {
                     &mut planner_context,
                 )?),
                 MergeAction::Insert(MergeInsertExpr {
+                    column_targets: Some(_),
+                    ..
+                }) => {
+                    return not_impl_err!(
+                        "a MERGE action writing a subscript or a field of a column, planned as written"
+                    );
+                }
+                MergeAction::Insert(MergeInsertExpr {
                     columns,
+                    column_targets: None,
                     overriding,
                     kind: insert_kind,
                     where_clause: None,
-                    ..
                 }) => self.written_merge_insert(
                     columns,
                     overriding.as_ref(),

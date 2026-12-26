@@ -257,6 +257,7 @@ impl TreeNode for LogicalPlan {
                 input,
                 output_schema,
                 target_columns,
+                named_columns,
                 returning_columns,
                 returning_exprs,
                 returning_context,
@@ -274,6 +275,7 @@ impl TreeNode for LogicalPlan {
                     input,
                     output_schema,
                     target_columns,
+                    named_columns,
                     returning_columns,
                     returning_exprs,
                     returning_context,
@@ -928,15 +930,10 @@ impl LogicalPlan {
             LogicalPlan::Dml(dml) => {
                 if let Some(scope) = dml.conflict_update_scope()?
                     && let Some(update) = dml.conflict_update()
+                    && visit(&mut update.expressions(), &scope)?
+                        == TreeNodeRecursion::Stop
                 {
-                    let mut exprs = update
-                        .assignments
-                        .iter()
-                        .map(|assignment| &assignment.value)
-                        .chain(&update.selection);
-                    if visit(&mut exprs, &scope)? == TreeNodeRecursion::Stop {
-                        return Ok(TreeNodeRecursion::Stop);
-                    }
+                    return Ok(TreeNodeRecursion::Stop);
                 }
                 match &dml.returning_exprs {
                     Some(exprs) => {
@@ -954,10 +951,25 @@ impl LogicalPlan {
         }
     }
 
+    /// The expressions [`Self::apply_scoped_expressions`] visits, without the
+    /// rows they are over.
+    fn scoped_expressions(&self) -> Vec<&Expr> {
+        let (update, returning) = match self {
+            LogicalPlan::Dml(dml) => (dml.conflict_update(), &dml.returning_exprs),
+            LogicalPlan::Merge(merge) => (None, &merge.returning_exprs),
+            _ => return Vec::new(),
+        };
+        update
+            .into_iter()
+            .flat_map(|update| update.expressions())
+            .chain(returning.iter().flatten())
+            .collect()
+    }
+
     /// Rewrites each expression [`Self::apply_scoped_expressions`] visits
-    /// with `f`, against the same schema. A rewritten `RETURNING` expression
-    /// keeps its output name, and the node's output schema takes the type a
-    /// rewrite gives one.
+    /// with `f`, against the same schema, until `f` stops. A rewritten
+    /// `RETURNING` expression keeps its output name, and the node's output
+    /// schema takes the type a rewrite gives one.
     pub fn map_scoped_expressions<
         F: FnMut(Expr, &DFSchema) -> Result<Transformed<Expr>>,
     >(
@@ -967,45 +979,38 @@ impl LogicalPlan {
         match self {
             LogicalPlan::Dml(mut dml) => {
                 let mut transformed = false;
-                if let Some(scope) = dml.conflict_update_scope()?
-                    && let Some(update) = dml.conflict_update_mut()
-                {
-                    for assignment in &mut update.assignments {
-                        let value = f(assignment.value.clone(), &scope)?;
-                        transformed |= value.transformed;
-                        assignment.value = value.data;
-                    }
-                    if let Some(selection) = update.selection.take() {
-                        let selection = f(selection, &scope)?;
-                        transformed |= selection.transformed;
-                        update.selection = Some(selection.data);
-                    }
+                let mut tnr = TreeNodeRecursion::Continue;
+                if let Some(scope) = dml.conflict_update_scope()? {
+                    let mapped = dml.map_conflict_update(|expr| f(expr, &scope))?;
+                    transformed = mapped.transformed;
+                    tnr = mapped.tnr;
+                    dml = mapped.data;
                 }
-                if dml.returning_exprs.is_some() {
+                if tnr != TreeNodeRecursion::Stop && dml.returning_exprs.is_some() {
                     let scope = dml.returning_eval_schema()?;
-                    transformed |= map_returning(
+                    let (changed, returning_tnr) = map_returning(
                         &mut dml.returning_exprs,
                         &mut dml.output_schema,
                         &scope,
                         &mut f,
                     )?;
+                    transformed |= changed;
+                    tnr = returning_tnr;
                 }
-                Ok(Transformed::new_transformed(
-                    LogicalPlan::Dml(dml),
-                    transformed,
-                ))
+                Ok(Transformed::new(LogicalPlan::Dml(dml), transformed, tnr))
             }
             LogicalPlan::Merge(mut merge) => {
                 let scope = merge_returning_scope(&merge);
-                let transformed = map_returning(
+                let (transformed, tnr) = map_returning(
                     &mut merge.returning_exprs,
                     &mut merge.output_schema,
                     &scope,
                     &mut f,
                 )?;
-                Ok(Transformed::new_transformed(
+                Ok(Transformed::new(
                     LogicalPlan::Merge(merge),
                     transformed,
+                    tnr,
                 ))
             }
             other => Ok(Transformed::no(other)),
@@ -1105,11 +1110,14 @@ impl LogicalPlan {
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.
     ///
-    /// The check options of a MERGE are over the row an action writes, while
-    /// every expression [`Self::apply_expressions`] visits is over the target
-    /// and source rows. They are no expressions of the node there, but the
-    /// relations their subqueries read are read by the statement, so their
-    /// subqueries are visited here.
+    /// The check options of a MERGE are over the row an action writes, and a
+    /// `RETURNING` list and an ON CONFLICT DO UPDATE action are over a row of
+    /// their own ([`Self::apply_scoped_expressions`]), while every expression
+    /// [`Self::apply_expressions`] visits is over the rows of the node's
+    /// inputs. They are no expressions of the node there, but the relations
+    /// their subqueries read are read by the statement, so their subqueries
+    /// are visited here: whatever has to know all of a statement's subqueries
+    /// asks this.
     pub fn apply_subqueries<F: FnMut(&Self) -> Result<TreeNodeRecursion>>(
         &self,
         mut f: F,
@@ -1130,6 +1138,11 @@ impl LogicalPlan {
                     .iter()
                     .apply_until_stop(|check| subqueries_of(check.predicate.expression())),
                 _ => Ok(TreeNodeRecursion::Continue),
+            })?
+            .visit_sibling(|| {
+                self.scoped_expressions()
+                    .into_iter()
+                    .apply_until_stop(&mut subqueries_of)
             })
     }
 
@@ -1210,6 +1223,17 @@ impl LogicalPlan {
                         Ok(LogicalPlan::Merge(merge))
                     }),
                 plan => Ok(Transformed::no(plan)),
+            })?
+            .transform_sibling(|plan| {
+                let mut holds_subquery = false;
+                for expr in plan.scoped_expressions() {
+                    holds_subquery = holds_subquery
+                        || expr.exists(|inner| Ok(inner.subquery().is_some()))?;
+                }
+                if !holds_subquery {
+                    return Ok(Transformed::no(plan));
+                }
+                plan.map_scoped_expressions(|expr, _| subqueries_of(expr))
             })
     }
 }
@@ -1225,15 +1249,16 @@ fn merge_returning_scope(merge: &Merge) -> DFSchemaRef {
 
 /// Rewrite a `RETURNING` list in place over `scope`, keeping each
 /// expression's output name and updating `output_schema` for a type a
-/// rewrite changes. Whether anything changed.
+/// rewrite changes, until `f` stops. Whether anything changed, and whether
+/// `f` stopped.
 fn map_returning<F: FnMut(Expr, &DFSchema) -> Result<Transformed<Expr>>>(
     returning_exprs: &mut Option<Vec<Expr>>,
     output_schema: &mut DFSchemaRef,
     scope: &DFSchema,
     f: &mut F,
-) -> Result<bool> {
+) -> Result<(bool, TreeNodeRecursion)> {
     let Some(exprs) = returning_exprs else {
-        return Ok(false);
+        return Ok((false, TreeNodeRecursion::Continue));
     };
     let preserver = NamePreserver::new_for_projection();
     let mut columns = output_schema
@@ -1241,19 +1266,23 @@ fn map_returning<F: FnMut(Expr, &DFSchema) -> Result<Transformed<Expr>>>(
         .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
         .collect::<Vec<_>>();
     let mut changed = false;
+    let mut tnr = TreeNodeRecursion::Continue;
     for (index, expr) in exprs.iter_mut().enumerate() {
         let name = preserver.save(expr);
         let rewritten = f(expr.clone(), scope)?;
-        if !rewritten.transformed {
-            continue;
-        }
-        changed = true;
-        *expr = name.restore(rewritten.data);
-        if let Some((_, column)) = columns.get_mut(index) {
-            let (_, field) = expr.to_field(scope)?;
-            if field.data_type() != column.data_type() {
-                *column = Arc::new(field.as_ref().clone().with_name(column.name()));
+        tnr = rewritten.tnr;
+        if rewritten.transformed {
+            changed = true;
+            *expr = name.restore(rewritten.data);
+            if let Some((_, column)) = columns.get_mut(index) {
+                let (_, field) = expr.to_field(scope)?;
+                if field.data_type() != column.data_type() {
+                    *column = Arc::new(field.as_ref().clone().with_name(column.name()));
+                }
             }
+        }
+        if tnr == TreeNodeRecursion::Stop {
+            break;
         }
     }
     if changed {
@@ -1262,5 +1291,5 @@ fn map_returning<F: FnMut(Expr, &DFSchema) -> Result<Transformed<Expr>>>(
             output_schema.metadata().clone(),
         )?);
     }
-    Ok(changed)
+    Ok((changed, tnr))
 }

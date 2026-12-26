@@ -44,6 +44,7 @@ use datafusion_expr::{
     ColumnarValue, Expr, ExprSchemable, Limit, LogicalPlan, Operator, ScalarFunctionArgs,
     ScalarUDF, ScalarUDFImpl, Signature, Volatility, col,
 };
+use datafusion_functions_aggregate::array_agg::array_agg_udaf;
 use datafusion_sql::parser::DFParser;
 use datafusion_sql::planner::{
     ExprPlanner, ParserOptions, PlannerResult, RawBinaryExpr, RawCastExpr, SqlToRel,
@@ -132,6 +133,23 @@ impl ExprPlanner for ArrayLiterals {
         );
         Ok(PlannerResult::Planned(Expr::ScalarFunction(
             ScalarFunction::new_udf(make_array, exprs),
+        )))
+    }
+}
+
+/// Plans an element of an array as a call of `element` over it.
+#[derive(Debug)]
+struct Elements;
+
+impl ExprPlanner for Elements {
+    fn plan_array_element(
+        &self,
+        expr: Expr,
+        schema: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        let element = function("element", any_arguments(), expr.get_type(schema)?);
+        Ok(PlannerResult::Planned(Expr::ScalarFunction(
+            ScalarFunction::new_udf(element, vec![expr]),
         )))
     }
 }
@@ -1235,5 +1253,39 @@ fn comma_item_is_not_in_scope_of_a_later_join_condition() {
         "SELECT * FROM j1 JOIN j2 ON j2.j2_id = j1.j1_id JOIN j3 ON j3.j3_id = j1.j1_id",
     ] {
         planned(postgres(sql), sql);
+    }
+}
+
+/// Both array constructors make the array of the elements the planners give:
+/// `ARRAY[...]` of its expressions, `ARRAY(SELECT ...)` of its query's rows.
+#[test]
+fn an_array_holds_its_elements_as_they_are_planned() {
+    for (sql, elements) in [
+        (
+            "SELECT ARRAY[id, age] FROM person",
+            vec!["person.id", "person.age"],
+        ),
+        ("SELECT ARRAY(SELECT id FROM person)", vec!["person.id"]),
+        ("SELECT id FROM person", vec![]),
+    ] {
+        let state = session()
+            .with_aggregate_function(array_agg_udaf())
+            .with_expr_planner(Arc::new(Elements));
+        let mut found = Vec::new();
+        planned(plan_in(sql, &PostgreSqlDialect {}, state), sql)
+            .apply_with_subqueries(|node| {
+                node.apply_expressions(|expr| {
+                    expr.apply(|expr| {
+                        if let Expr::ScalarFunction(call) = expr
+                            && call.func.name() == "element"
+                        {
+                            found.push(call.args[0].to_string());
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                })
+            })
+            .expect("walk the plan");
+        assert_eq!(found, elements, "{sql}");
     }
 }

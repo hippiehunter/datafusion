@@ -73,7 +73,7 @@ use datafusion_sql::planner::ParserOptions;
 use sqlparser::dialect::PostgreSqlDialect;
 
 use crate::ConformanceFunctionProvider;
-use crate::assert_feature_supported;
+use crate::{assert_feature_supported, assert_plan_error, assert_plans};
 
 // ============================================================================
 // T051: Row types - Basic ROW constructor
@@ -273,11 +273,20 @@ fn t051_row_inequality_comparison() {
 /// T051: Row comparison with columns
 #[test]
 fn t051_row_comparison_with_columns() {
-    assert_feature_supported!(
-        "SELECT * FROM t1 WHERE ROW(a, b) = (SELECT ROW(a, b) FROM t2 LIMIT 1)",
-        "T051",
-        "Row comparison with subquery"
-    );
+    for operator in ["=", "<>", "<", "<=", ">", ">="] {
+        let row = format!("SELECT * FROM t1 WHERE ROW(a, b) {operator}");
+        assert_plans!(&format!("{row} (SELECT a, b FROM t2 LIMIT 1)"));
+        assert_plans!(&format!("{row} ((SELECT t2.a, t2.b FROM t2 WHERE t2.c = t1.c))"));
+        assert_plans!(&format!("{row} (VALUES (1, 2))"));
+        assert_plan_error!(
+            &format!("{row} (SELECT ROW(a, b) FROM t2 LIMIT 1)"),
+            "subquery has too few columns"
+        );
+        assert_plan_error!(
+            &format!("{row} (SELECT a, b, c FROM t2 LIMIT 1)"),
+            "subquery has too many columns"
+        );
+    }
 }
 
 /// T051: Row comparison in JOIN

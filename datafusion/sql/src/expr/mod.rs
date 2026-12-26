@@ -65,7 +65,8 @@ mod order_by;
 pub(crate) use order_by::PositionClause;
 mod sql_json;
 mod subquery;
-use subquery::row_constructor_elements;
+pub(crate) use subquery::RowWidthRefusal;
+use subquery::{row_constructor_elements, written_subquery};
 mod substring;
 mod unary_op;
 mod value;
@@ -148,6 +149,22 @@ impl SqlToRel<'_> {
                                 let expr = self.plan_pg_overlaps_expr(
                                     left,
                                     right,
+                                    schema,
+                                    planner_context,
+                                )?;
+                                eval_stack.push(TypedOperand::new(expr));
+                            } else if !matches!(
+                                op,
+                                BinaryOperator::And
+                                    | BinaryOperator::Or
+                                    | BinaryOperator::Assignment
+                            ) && let Some(row) = row_constructor_elements(left)
+                                && let Some(query) = written_subquery(right)
+                            {
+                                let expr = self.parse_row_comparison_subquery(
+                                    &row,
+                                    op,
+                                    query,
                                     schema,
                                     planner_context,
                                 )?;

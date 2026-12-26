@@ -44,7 +44,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dml_carry::{ReturningList, ReturningScope, ReturningStatement, returning_output};
-use crate::planner::{ContextProvider, PlannerContext, SqlToRel, WholeRowSource};
+use crate::planner::{
+    ContextProvider, DmlViewEvent, PlannerContext, SqlToRel, WholeRowSource,
+};
+use crate::statement::{substitute_bound_view_reads, view_expression_scope_under};
 
 use arrow::datatypes::{FieldRef, Schema};
 use datafusion_common::tree_node::{Transformed, TreeNode};
@@ -85,12 +88,21 @@ pub struct RuleRows {
     /// their whole-row values are of that type. `None` where the rows are
     /// the computed rows of a statement firing the rule.
     relation: Option<TableReference>,
+    /// The columns of the relation it names that the statement firing the
+    /// rule reads, for its own conditions and values.
+    target_reads: Vec<String>,
 }
 
 impl RuleRows {
     /// The plan producing the rows.
     pub fn plan(&self) -> &LogicalPlan {
         &self.plan
+    }
+
+    /// The columns of the relation it names that the statement firing the
+    /// rule reads.
+    pub fn target_reads(&self) -> &[String] {
+        &self.target_reads
     }
 
     /// Record in `planner_context` that `new` and `old` are rows of the
@@ -122,6 +134,7 @@ impl RuleRows {
                 }),
             }),
             relation: self.relation.clone(),
+            target_reads: self.target_reads.clone(),
         }
     }
 
@@ -136,6 +149,7 @@ impl RuleRows {
                 node: Arc::new(RuleRowsStandIn { schema }),
             }),
             relation: Some(relation),
+            target_reads: Vec::new(),
         }
     }
 
@@ -149,7 +163,7 @@ impl RuleRows {
     ) -> Result<RuleRows> {
         Ok(RuleRows {
             plan: read(self.plan)?,
-            relation: self.relation,
+            ..self
         })
     }
 
@@ -238,8 +252,13 @@ pub enum RuleReturning<'a> {
     /// for.
     Dropped,
     /// The action's list answers the `RETURNING` list of `firing`, the
-    /// statement that fired the action's rule.
-    Answers(&'a Statement),
+    /// statement that fired the action's rule, which is on `relation`, by its
+    /// catalog key: the relation the statement names, or one the write is
+    /// passed on to through that view.
+    Answers {
+        firing: &'a Statement,
+        relation: &'a str,
+    },
 }
 
 /// What the rewrite rules on the relation a statement writes make of that one
@@ -252,7 +271,8 @@ pub enum RuleReturning<'a> {
 /// [`ContextProvider::dml_rules`]: crate::planner::ContextProvider::dml_rules
 #[derive(Debug, Clone)]
 pub struct DmlRules {
-    /// The catalog key of the relation the statement writes.
+    /// The catalog key of the relation the rules are on, or the last such
+    /// relation where the statement passes several on its way through views.
     pub relation: String,
     /// The relation's own name, as a message names it.
     pub relation_name: String,
@@ -319,7 +339,22 @@ impl DmlRulePlanning<'_> {
     /// Whether the statement is planned as the rows it writes rather than
     /// as the write.
     pub(crate) fn plans_rows(&self) -> bool {
-        matches!(self.mode, DmlRuleMode::Rows)
+        matches!(self.mode, DmlRuleMode::Rows { .. })
+    }
+
+    /// Whether those rows are of the relation the statement names, whatever
+    /// that is.
+    pub(crate) fn plans_named_rows(&self) -> bool {
+        matches!(self.mode, DmlRuleMode::Rows { of: None })
+    }
+
+    /// The catalog key of the relation the statement is planned as the rows
+    /// of, if it is and that is told.
+    pub(crate) fn rows_of(&self) -> Option<&str> {
+        match self.mode {
+            DmlRuleMode::Rows { of } => of,
+            DmlRuleMode::Write | DmlRuleMode::Unclaimed(_) => None,
+        }
     }
 }
 
@@ -330,8 +365,10 @@ pub(crate) enum DmlRuleMode<'a> {
     #[default]
     Write,
     /// The rows the statement writes, as its rule's `NEW` and `OLD`
-    /// ([`RuleRows`]), and no write.
-    Rows,
+    /// ([`RuleRows`]), and no write: rows of the relation of the catalog key
+    /// `of`, the one the statement names or one the write is passed on to
+    /// through that view; `None` for the one it names.
+    Rows { of: Option<&'a str> },
     /// The write of only the rows none of these qualifications of
     /// conditional `INSTEAD` rules is true for, each written over the
     /// statement's `NEW` and `OLD`.
@@ -520,11 +557,15 @@ impl RuleRowsBeside {
 
 impl SqlToRel<'_> {
     /// The rows `statement`, an `INSERT`, `UPDATE` or `DELETE` that fires a
-    /// rule, writes: the rule's `NEW` and `OLD`. `scope` is the `NEW` and
-    /// `OLD` the statement itself reads when it is another rule's action.
+    /// rule, writes: the rule's `NEW` and `OLD`. `of` is the catalog key of
+    /// the relation the rule is on, which the statement names or passes its
+    /// write on to through views, `None` for the relation it names. `scope`
+    /// is the `NEW` and `OLD` the statement itself reads when it is another
+    /// rule's action.
     pub fn plan_rule_rows(
         &self,
         statement: &Statement,
+        of: Option<&str>,
         scope: Option<RuleScope<'_>>,
         planner_context: &mut PlannerContext,
     ) -> Result<RuleRows> {
@@ -532,7 +573,7 @@ impl SqlToRel<'_> {
             statement,
             DmlRulePlanning {
                 scope,
-                mode: DmlRuleMode::Rows,
+                mode: DmlRuleMode::Rows { of },
             },
             false,
             planner_context,
@@ -540,6 +581,7 @@ impl SqlToRel<'_> {
         Ok(RuleRows {
             plan,
             relation: None,
+            target_reads: planner_context.take_fired_target_reads(),
         })
     }
 
@@ -569,8 +611,8 @@ impl SqlToRel<'_> {
             planner_context,
         )?;
         match returning {
-            RuleReturning::Answers(firing) => {
-                self.answer_rule_returning(plan, firing, planner_context)
+            RuleReturning::Answers { firing, relation } => {
+                self.answer_rule_returning(plan, firing, relation, planner_context)
             }
             RuleReturning::Own | RuleReturning::Dropped => Ok(plan),
         }
@@ -661,7 +703,12 @@ impl SqlToRel<'_> {
                 writes_no_rows(plan)
             }
             (DmlRuleOutcome::Replaced, Some(action)) => {
-                let rows = self.plan_rule_rows(statement, scope, planner_context)?;
+                let rows = self.plan_rule_rows(
+                    statement,
+                    Some(&rules.relation),
+                    scope,
+                    planner_context,
+                )?;
                 let stand_in = rows.stand_in();
                 fired.push(key);
                 let plan = self.plan_rules_under_with(
@@ -679,12 +726,19 @@ impl SqlToRel<'_> {
                 // The action's own relations are read and written with the
                 // privileges of the rule's owner; the rows of the statement
                 // that fired it, with that statement's user's.
-                let plan = self
-                    .context_provider
-                    .plan_rule_action_reads(&rules.relation, plan)?;
+                let plan = self.context_provider.plan_rule_action_reads(
+                    &rules.relation,
+                    rows.target_reads(),
+                    plan,
+                )?;
                 let plan = rows.read_in(plan)?;
                 if returns_rows {
-                    self.answer_rule_returning(plan, statement, planner_context)
+                    self.answer_rule_returning(
+                        plan,
+                        statement,
+                        &rules.relation,
+                        planner_context,
+                    )
                 } else {
                     Ok(plan)
                 }
@@ -843,13 +897,16 @@ impl SqlToRel<'_> {
 
     /// `plan`, a rule action, with its `RETURNING` list answering the one of
     /// `firing`, the statement that fired its rule. The action's list has an
-    /// entry per column of the rule's relation, each of that column's type;
-    /// the firing statement's list reads the relation's columns, and each
-    /// column it reads is the action's entry at that column's position.
+    /// entry per column of `rule_relation`, the rule's relation, each of that
+    /// column's type; the firing statement's list reads the relation's
+    /// columns, or those of the view it passes its write on to that relation
+    /// through, which are computed from them, and each column it reads is the
+    /// action's entry at that column's position.
     fn answer_rule_returning(
         &self,
         plan: LogicalPlan,
         firing: &Statement,
+        rule_relation: &str,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         let LogicalPlan::Dml(mut dml) = plan else {
@@ -861,7 +918,17 @@ impl SqlToRel<'_> {
         let Some(answered) = FiringReturning::of(firing) else {
             return internal_err!("the statement a rule action answers has no RETURNING list");
         };
-        let table = self.object_name_to_table_reference(answered.relation.clone())?;
+        let through = self.context_provider.resolve_dml_view_target(
+            answered.relation,
+            answered.event,
+            &[],
+            Some(rule_relation),
+        )?;
+        let written = match &through {
+            Some(target) => &target.base_relation,
+            None => answered.relation,
+        };
+        let table = self.object_name_to_table_reference(written.clone())?;
         let source = self.context_provider.get_table_source(table.clone())?;
         let columns: Vec<FieldRef> = source
             .schema()
@@ -905,21 +972,32 @@ impl SqlToRel<'_> {
             }
             values.push((column.name().clone(), entry));
         }
-        let relation = match answered.alias {
-            Some(alias) => TableReference::bare(self.ident_normalizer.normalize(alias.clone())),
-            None => table,
+        let relation = match (answered.alias, &through) {
+            (Some(alias), _) => {
+                TableReference::bare(self.ident_normalizer.normalize(alias.clone()))
+            }
+            (None, Some(target)) => TableReference::bare(target.view_name.clone()),
+            (None, None) => table,
         };
-        let binding = LogicalPlan::EmptyRelation(EmptyRelation {
+        let rule_row = LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::new(DFSchema::try_from_qualified_schema(
                 relation.clone(),
                 &Schema::new(columns),
             )?),
         });
+        let binding = match &through {
+            Some(target) => {
+                view_expression_scope_under(&rule_row, values.len(), target, &relation)?
+            }
+            None => rule_row.clone(),
+        };
         let scope = ReturningScope {
             binding: &binding,
             target: relation.clone(),
-            target_width: values.len(),
+            target_width: through
+                .as_ref()
+                .map_or(values.len(), |target| target.read_expressions.len()),
             statement: answered.statement,
         };
         let bound = self.bind_returning(&scope, answered.list, planner_context)?;
@@ -936,6 +1014,16 @@ impl SqlToRel<'_> {
             .exprs
             .into_iter()
             .map(|expr| {
+                let expr = match &through {
+                    Some(target) => substitute_bound_view_reads(
+                        expr,
+                        target,
+                        &relation,
+                        rule_row.schema(),
+                        values.len(),
+                    )?,
+                    None => expr,
+                };
                 expr.transform_up(|expr| match expr {
                     Expr::Column(column)
                         if column
@@ -969,6 +1057,7 @@ impl SqlToRel<'_> {
 /// A firing statement's `RETURNING` list and the relation it reads.
 struct FiringReturning<'a> {
     relation: &'a ObjectName,
+    event: DmlViewEvent,
     alias: Option<&'a Ident>,
     list: ReturningList<'a>,
     statement: ReturningStatement,
@@ -976,13 +1065,14 @@ struct FiringReturning<'a> {
 
 impl<'a> FiringReturning<'a> {
     fn of(statement: &'a Statement) -> Option<Self> {
-        let (relation, alias, returning, kind) = match statement {
+        let (relation, event, alias, returning, kind) = match statement {
             Statement::Insert(insert) => {
                 let TableObject::TableName(name) = &insert.table else {
                     return None;
                 };
                 (
                     name,
+                    DmlViewEvent::Insert,
                     insert.table_alias.as_ref(),
                     insert.returning.as_ref(),
                     ReturningStatement::Insert,
@@ -994,6 +1084,7 @@ impl<'a> FiringReturning<'a> {
                 };
                 (
                     name,
+                    DmlViewEvent::Update,
                     alias.as_ref().map(|alias| &alias.name),
                     update.returning.as_ref(),
                     ReturningStatement::Update,
@@ -1007,6 +1098,7 @@ impl<'a> FiringReturning<'a> {
                 };
                 (
                     name,
+                    DmlViewEvent::Delete,
                     alias.as_ref().map(|alias| &alias.name),
                     delete.returning.as_ref(),
                     ReturningStatement::Delete,
@@ -1017,6 +1109,7 @@ impl<'a> FiringReturning<'a> {
         let returning = returning?;
         Some(Self {
             relation,
+            event,
             alias,
             list: ReturningList {
                 items: &returning.expressions,
@@ -1172,6 +1265,7 @@ mod tests {
         let rows = RuleRows {
             plan: scan("secret"),
             relation: None,
+            target_reads: Vec::new(),
         };
         let stand_in = rows.stand_in();
         let action = LogicalPlanBuilder::from(scan("lookup"))
@@ -1192,6 +1286,7 @@ mod tests {
         let rows = RuleRows {
             plan: scan("secret"),
             relation: None,
+            target_reads: Vec::new(),
         };
         let stand_in = rows.stand_in();
         assert_eq!(stand_in.plan().schema(), rows.plan().schema());

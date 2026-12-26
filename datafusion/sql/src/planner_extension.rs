@@ -30,7 +30,7 @@ use datafusion_common::error::{
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Constraints, DFSchema, DataFusionError, Result, Span, TableReference,
-    config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
+    ScalarValue, config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
 };
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::expr::{
@@ -379,6 +379,7 @@ pub struct CreateTableLikeOptions {
     pub comments: bool,
     pub storage: bool,
     pub compression: bool,
+    pub statistics: bool,
 }
 
 /// What makes an operator an ordering operator for a sort key: the btree
@@ -941,14 +942,34 @@ pub trait ContextProvider {
     /// provider owns that error's identity. `written_columns` are the view
     /// columns the statement writes, as it names them: an UPDATE's SET
     /// columns, an INSERT's column list or, for an INSERT without one, every
-    /// column of the view; a DELETE and a MERGE name none.
+    /// column of the view; a DELETE and a MERGE name none. The write is
+    /// passed on through a view beneath the named one until it reaches a
+    /// table or a view whose own triggers or rules take it. `rule_relation`
+    /// is the catalog key of a relation on that way whose rules read the rows
+    /// the statement writes: the target is then that relation, and `Ok(None)`
+    /// when the statement names it.
     fn resolve_dml_view_target(
         &self,
         _table: &ObjectName,
         _event: DmlViewEvent,
         _written_columns: &[Ident],
+        _rule_relation: Option<&str>,
     ) -> Result<Option<ViewDmlTarget>> {
         Ok(None)
+    }
+
+    /// Gantry: the columns of `relation`, the source of the relation a
+    /// statement writes, that have a default of their own, where it is a view
+    /// that takes the write itself: its triggers or its rules then read the
+    /// default as the value of a column the statement leaves to it. Empty for
+    /// any other relation, whose source has its defaults
+    /// ([`TableSource::get_column_default`]), and for a view the write passes
+    /// through ([`ViewDmlTarget::defaults`]).
+    fn dml_view_defaults(
+        &self,
+        _relation: &dyn TableSource,
+    ) -> Result<Vec<(String, BoundSqlExpression)>> {
+        Ok(Vec::new())
     }
 
     /// Whether a view remains the DML target because an INSTEAD OF ROW
@@ -1008,10 +1029,13 @@ pub trait ContextProvider {
     fn leave_rule_text(&self) {}
 
     /// `action`, the plan of an action of a rule on `relation`, reading and
-    /// writing with the privileges of the rule's owner.
+    /// writing with the privileges of the rule's owner. `target_reads` are
+    /// the columns of the relation it names that the statement that fired the
+    /// rule reads.
     fn plan_rule_action_reads(
         &self,
         _relation: &str,
+        _target_reads: &[String],
         action: LogicalPlan,
     ) -> Result<LogicalPlan> {
         Ok(action)
@@ -1129,6 +1153,43 @@ pub trait ContextProvider {
     /// write the leading columns and leave the rest their defaults, as
     /// PostgreSQL's does.
     fn insert_targets_every_column(&self) -> bool {
+        false
+    }
+
+    /// Gantry: the refusal of an assignment to the part of `column` that `path`
+    /// leads to, which no planner took, where the types of the column have no
+    /// such part.
+    fn missing_part_refusal(
+        &self,
+        _column: &Field,
+        _path: &[AssignmentStep],
+    ) -> Option<DataFusionError> {
+        None
+    }
+
+    /// Gantry: the refusal of a `DEFAULT` that a statement writes for a column
+    /// of `table`, the relation it names, where that relation takes none, as
+    /// Oracle's views. `None` where the column's default is written.
+    fn explicit_default_refusal(
+        &self,
+        _table: &ObjectName,
+    ) -> Result<Option<DataFusionError>> {
+        Ok(None)
+    }
+
+    /// Gantry: whether a cast of a value of the field `from` to the type of
+    /// the field `to` is the value itself, since both are of one type, as
+    /// PostgreSQL drops such a cast where it reads the statement.
+    fn cast_keeps_type(&self, from: &Field, to: &Field) -> bool {
+        from.data_type() == to.data_type() && from.metadata() == to.metadata()
+    }
+
+    /// Gantry: whether a dotted name of a `SET` list, whose first name is
+    /// both the name of the statement's target and of a column of it, names a
+    /// column of the target, as Oracle reads it (`UPDATE t d SET d.v = 1`
+    /// writes `v` also where `t` has a column `d`). `false` reads a field of
+    /// the column, as PostgreSQL does.
+    fn set_target_name_before_column(&self) -> bool {
         false
     }
 
@@ -1765,6 +1826,19 @@ pub trait ExprPlanner: Debug + Send + Sync {
         _schema: &DFSchema,
     ) -> Result<PlannerResult<Vec<Expr>>> {
         Ok(PlannerResult::Original(exprs))
+    }
+
+    /// Plan `expr`, a value over `schema`, as an element of the array an
+    /// `ARRAY[...]` or `ARRAY(SELECT ...)` constructor makes of it. The type
+    /// of the array follows the planned element.
+    ///
+    /// Returns the original expression where an array holds the value as it is.
+    fn plan_array_element(
+        &self,
+        expr: Expr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Expr>> {
+        Ok(PlannerResult::Original(expr))
     }
 
     /// Plan a `POSITION` expression, such as `POSITION(<expr> in <expr>)`
@@ -2627,7 +2701,8 @@ impl MergeRowActions {
 /// post-planning rewrite.
 #[derive(Debug, Clone)]
 pub struct ViewDmlTarget {
-    /// The base relation the write lands on.
+    /// The base relation the write lands on: a table, or a view beneath the
+    /// one the statement names whose own triggers or rules take it.
     pub base_relation: ObjectName,
     /// Per view output column in order, the base column backing it. `None`
     /// marks a computed column, which is readable but not writable.
@@ -2652,17 +2727,40 @@ pub struct ViewDmlTarget {
     /// The view's bare name, kept reachable as a qualifier where the
     /// statement uses it and named in errors.
     pub view_name: String,
-    /// Column defaults attached to the view itself (`ALTER VIEW ... ALTER
-    /// COLUMN ... SET DEFAULT`), which override the base relation's. The host
-    /// returns already-bound semantics; planning applies them directly to a
-    /// column an INSERT leaves out and to one any write sets to `DEFAULT`,
-    /// without manufacturing or reparsing SQL syntax.
-    pub column_defaults: Vec<(String, BoundSqlExpression)>,
+    /// The columns of a PostgreSQL view that have a default of their own, of
+    /// each view the write passes through, the one the statement names first.
+    /// A column an INSERT leaves to its default takes that of the outermost
+    /// of these views that has one for it, else the base relation's. `SET
+    /// column = DEFAULT` stores the default of the view the statement names,
+    /// or NULL, and never one of a relation beneath it. `None` where the
+    /// target's columns have no default but the base relation's, which every
+    /// write then takes: those of an OraDB view or synonym.
+    pub defaults: Option<Vec<ViewDefaults>>,
     /// How the host marks the source of the base relation as reached through
     /// the view: the retargeted write's target, and the scan of the rows it
     /// acts on, are planned over the source this returns. `None` plans them
     /// over the base relation's own source.
     pub base_source: Option<Arc<dyn ViewBaseSource>>,
+}
+
+/// The columns of one view that have a default of their own: one `ALTER VIEW
+/// ... ALTER COLUMN ... SET DEFAULT` gave the column, or that of its domain.
+#[derive(Debug, Clone)]
+pub struct ViewDefaults {
+    /// The view's bare name.
+    pub view_name: String,
+    pub columns: Vec<ViewColumnDefault>,
+}
+
+/// A column of a view and its default, whose semantics the host returns
+/// already bound.
+#[derive(Debug, Clone)]
+pub struct ViewColumnDefault {
+    pub column: String,
+    /// The base column that stores the view's column, `None` for a computed
+    /// one: an INSERT that leaves it to its default writes a column it cannot.
+    pub base_column: Option<String>,
+    pub default: BoundSqlExpression,
 }
 
 /// The host's record of how a write through a view reaches the view's base
@@ -2684,16 +2782,20 @@ impl ViewDmlTarget {
             .map(|(_, base)| base.as_deref())
     }
 
-    /// The view's own default for what a write stores in `base_column`.
-    pub(crate) fn base_column_default(&self, base_column: &str) -> Option<Expr> {
-        self.column_defaults
-            .iter()
-            .find(|(view_column, _)| {
-                self.base_column(view_column)
-                    .flatten()
-                    .is_some_and(|base| base == base_column)
-            })
-            .map(|(_, default)| default.expression().clone())
+    /// What `SET column = DEFAULT` stores through a view whose columns have
+    /// defaults of their own: that of `column`, a column of the view the
+    /// statement names, or NULL. `None` where the base relation's default is
+    /// stored ([`Self::defaults`]).
+    pub(crate) fn updated_default(&self, column: &str) -> Option<Expr> {
+        let default = self.defaults.as_ref()?.first().and_then(|view| {
+            view.columns
+                .iter()
+                .find(|defaulted| defaulted.column == column)
+        });
+        Some(match default {
+            Some(defaulted) => defaulted.default.expression().clone(),
+            None => Expr::Literal(ScalarValue::Null, None),
+        })
     }
 }
 

@@ -1145,7 +1145,8 @@ pub struct WindowFunctionParams {
 
 /// Field metadata key of the alias that a planner planning a definition to
 /// print it back as SQL puts over a sublink whose plan does not show how the
-/// query wrote it. The value is [`ARRAY_SUBLINK`] or [`ROW_IN_SUBLINK`].
+/// query wrote it. The value is [`ARRAY_SUBLINK`], [`ROW_IN_SUBLINK`] or
+/// [`ROW_COMPARE_SUBLINK`].
 pub const SUBLINK_METADATA_KEY: &str = "datafusion.sublink";
 
 /// `ARRAY(subquery)`, planned as a scalar subquery that aggregates the
@@ -1154,6 +1155,15 @@ pub const ARRAY_SUBLINK: &str = "array";
 
 /// `(a, b, ...) IN (subquery)`, planned as `(a, b, ...) = ANY (subquery)`.
 pub const ROW_IN_SUBLINK: &str = "row_in";
+
+/// `(a, b, ...) op (subquery)`, planned as a scalar subquery whose select list
+/// is the members of the row and then the comparison, over the subquery. The
+/// operator is under [`SUBLINK_OPERATOR_METADATA_KEY`].
+pub const ROW_COMPARE_SUBLINK: &str = "row_compare";
+
+/// Field metadata key, beside [`SUBLINK_METADATA_KEY`], of the operator a
+/// [`ROW_COMPARE_SUBLINK`] was written with.
+pub const SUBLINK_OPERATOR_METADATA_KEY: &str = "datafusion.sublink_operator";
 
 /// Field metadata key of the empty array an `ARRAY(subquery)` constructor
 /// projects when its query returns no row. The array is of the

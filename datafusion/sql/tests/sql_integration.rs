@@ -36,8 +36,8 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, CreateIndex, CreateMemoryTable, CreateTableInlinePartition,
     CreateTablePartitionBound, CreateTablePartitionBoundValue, CreateViewNotUpdatable,
-    CreateViewUpdatability, DdlStatement,
-    ExprSchemable, MergeAction as LogicalMergeAction, ScalarFunctionArgs, ScalarUDF,
+    CreateViewUpdatability, DdlStatement, Expr, ExprSchemable,
+    MergeAction as LogicalMergeAction, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, TableScanRowLockMode, TableScanRowLockWaitPolicy,
     Volatility, col, lit, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
 };
@@ -297,7 +297,7 @@ fn record_stream_expands_fields_without_duplicating_its_call() {
         plan.apply(|node| {
             for expr in node.expressions() {
                 expr.apply(|expr| {
-                    if matches!(expr, datafusion_expr::Expr::ScalarFunction(f) if f.func.name() == "row_stream") { count += 1; }
+                    if matches!(expr, Expr::ScalarFunction(f) if f.func.name() == "row_stream") { count += 1; }
                     Ok(TreeNodeRecursion::Continue)
                 })?;
             }
@@ -354,7 +354,7 @@ fn multi_argument_unnest_in_from_is_rows_from_of_one_argument_calls() {
         plan.apply(|node| {
             for expr in node.expressions() {
                 expr.apply(|expr| {
-                    if let datafusion_expr::Expr::ScalarFunction(f) = expr
+                    if let Expr::ScalarFunction(f) = expr
                         && f.func.name() == "unnest"
                     {
                         argument_counts.push(f.args.len());
@@ -426,7 +426,7 @@ fn insert_target_alias_names_the_target_row_in_the_conflict_update() {
     let [assignment] = update.assignments.as_slice() else {
         panic!("expected exactly one assignment");
     };
-    let datafusion_expr::Expr::Column(column) = &assignment.value else {
+    let Expr::Column(column) = &assignment.value else {
         panic!("expected the assignment to read a column");
     };
     // The alias named the row while the clause was read; the planned reference
@@ -487,26 +487,74 @@ fn conflict_update_values_are_assigned_and_visited_over_their_scope() {
     assert!(plan.expressions().is_empty());
 }
 
-/// A DO UPDATE sub-select is computed on the INSERT source and read back as
-/// a column of `excluded`, so the action's scope carries that column too.
+/// The outer references of the sub-selects of `plan`'s ON CONFLICT action, in
+/// the order the plan is visited, and the relations those sub-selects scan.
+fn read_by_conflict_sub_selects(plan: &LogicalPlan) -> (Vec<String>, Vec<String>) {
+    let mut references = vec![];
+    let mut scanned = vec![];
+    plan.apply_subqueries(|subquery| {
+        subquery.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                scanned.push(scan.table_name.to_string());
+            }
+            node.apply_expressions(|expr| {
+                expr.apply(|inner| {
+                    if let Expr::OuterReferenceColumn(_, column) = inner {
+                        references.push(column.flat_name());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })
+    })
+    .unwrap();
+    (references, scanned)
+}
+
+/// A DO UPDATE sub-select stays in the value or the condition it is written
+/// in and reads the conflicting row and `excluded` there. The rows the
+/// statement inserts carry nothing for it, and whatever visits the statement
+/// with its sub-selects visits it.
 #[test]
-fn conflict_update_scope_carries_a_sub_select_computed_on_the_source() {
+fn a_conflict_action_holds_its_sub_selects() {
     let plan = logical_plan(
         "INSERT INTO person (id, first_name, last_name) VALUES (1, 'A', 'B') \
          ON CONFLICT (id) DO UPDATE SET \
-         last_name = (SELECT first_name FROM person WHERE id = excluded.id)",
+         last_name = (SELECT o.o_item_id FROM orders o WHERE o.customer_id = excluded.id \
+         AND o.qty < person.age) \
+         WHERE EXISTS (SELECT 1 FROM lineitem l WHERE l.l_item_id = person.id)",
     )
     .unwrap();
-    let mut visited = vec![];
-    plan.apply_scoped_expressions(|expr, scope| {
-        visited.push((expr.to_string(), expr.get_type(scope)?));
-        Ok(TreeNodeRecursion::Continue)
-    })
-    .unwrap();
+    let LogicalPlan::Dml(dml) = &plan else {
+        panic!("expected DML plan");
+    };
+    let update = dml.conflict_update().expect("a DO UPDATE action");
+    let holds_sub_select = |expr: &Expr| expr.exists(|inner| Ok(inner.subquery().is_some()));
+    assert!(update.expressions().all(|expr| holds_sub_select(expr).unwrap()));
     assert_eq!(
-        visited,
-        vec![("excluded.__conflict_src_0".to_string(), DataType::Utf8)]
+        dml.input.schema().fields().len(),
+        dml.target.schema().fields().len()
     );
+    let (references, scanned) = read_by_conflict_sub_selects(&plan);
+    assert_eq!(references, ["excluded.id", "person.age", "person.id"]);
+    assert_eq!(scanned, ["orders", "lineitem"]);
+}
+
+/// The alias of the target names the conflicting row in a sub-select too, at
+/// every depth and beneath a scan of the relation itself, and the planned
+/// references belong to the relation.
+#[test]
+fn a_conflict_sub_select_reads_the_target_row_by_its_alias() {
+    let plan = logical_plan(
+        "INSERT INTO person AS p (id, first_name, last_name) VALUES (1, 'A', 'B') \
+         ON CONFLICT (id) DO UPDATE SET \
+         last_name = (SELECT person.first_name FROM person WHERE person.id IN \
+         (SELECT o.customer_id FROM orders o WHERE o.qty = p.age))",
+    )
+    .unwrap();
+    let (references, scanned) = read_by_conflict_sub_selects(&plan);
+    assert_eq!(references, ["person.age"]);
+    assert_eq!(scanned, ["orders", "person"]);
 }
 
 #[test]
@@ -819,7 +867,7 @@ fn merge_insert_computes_the_generated_columns() {
     }
 }
 
-fn merge_insert_row(plan: &LogicalPlan) -> Vec<datafusion_expr::Expr> {
+fn merge_insert_row(plan: &LogicalPlan) -> Vec<Expr> {
     let LogicalPlan::Merge(merge) = plan else {
         panic!("expected MERGE plan");
     };
@@ -1724,7 +1772,7 @@ fn plan_create_table_as_with_no_data_keeps_schema_and_limits_input_to_zero() {
     };
     assert!(matches!(
         limit.fetch.as_deref(),
-        Some(datafusion_expr::Expr::Literal(
+        Some(Expr::Literal(
             datafusion_common::ScalarValue::Int64(Some(0)),
             _
         ))
@@ -1767,6 +1815,37 @@ fn created_relations_reject_a_column_named_twice() {
             error.strip_backtrace(),
             "column \"age\" specified more than once"
         );
+    }
+}
+
+/// Where a statement's target and a column of it have one name, a dotted
+/// name of the SET list names a column of the target for a host that reads it
+/// as Oracle does, and a field of the column as PostgreSQL reads it.
+#[test]
+fn a_set_target_names_the_relation_or_a_column_first_as_the_host_does() {
+    let planned = |set_target_name_before_column: bool, sql: &str| {
+        let mut state = MockSessionState::default();
+        state.set_target_name_before_column = set_target_name_before_column;
+        let context = MockContextProvider { state };
+        let planner = SqlToRel::new(&context);
+        let mut ast = DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {})?;
+        planner.statement_to_plan(ast.pop_front().unwrap())
+    };
+    for sql in [
+        "UPDATE person AS age SET age.state = 'x'",
+        "MERGE INTO person AS age USING (SELECT 1 AS k) s ON age.id = s.k \
+         WHEN MATCHED THEN UPDATE SET age.state = 'x'",
+    ] {
+        planned(true, sql).unwrap();
+        let error = planned(false, sql).unwrap_err();
+        assert_contains!(error.strip_backtrace(), "field target");
+    }
+    for sql in [
+        "UPDATE person SET person.state = 'x'",
+        "UPDATE person AS age SET age = 5",
+    ] {
+        planned(true, sql).unwrap();
+        planned(false, sql).unwrap();
     }
 }
 
@@ -6105,6 +6184,35 @@ fn planning_sqlstate(sql: &str) -> (String, String) {
     (error.sqlstate.clone(), error.message.clone())
 }
 
+/// The innermost query with a column of a bare name settles what it names,
+/// where several of its columns have it too: a subquery reads none of them,
+/// and no column of a query farther out.
+#[test]
+fn a_subquery_names_no_column_its_enclosing_query_has_twice() {
+    for sql in [
+        "UPDATE person SET last_name = (SELECT o_item_id FROM orders WHERE customer_id = id) \
+         FROM person AS other WHERE other.id = person.id",
+        "DELETE FROM person USING person AS other \
+         WHERE EXISTS (SELECT 1 FROM orders WHERE customer_id = id)",
+        "SELECT (SELECT o_item_id FROM orders WHERE customer_id = id) \
+         FROM person a, person b",
+        "SELECT 1 FROM person WHERE EXISTS (SELECT 1 FROM j1, person a, person b \
+         WHERE j1_id = (SELECT max(order_id) FROM orders WHERE customer_id = id))",
+    ] {
+        assert_eq!(
+            planning_sqlstate(sql),
+            (
+                "42702".to_string(),
+                "column reference \"id\" is ambiguous".to_string()
+            ),
+            "{sql}"
+        );
+    }
+    let error = logical_plan("SELECT (SELECT id FROM person a, person b) FROM person")
+        .unwrap_err();
+    assert_contains!(error.strip_backtrace(), "Ambiguous reference to unqualified field id");
+}
+
 /// A derived table, common table expression or aliased join that gives
 /// several columns one name makes a reference to that name ambiguous
 /// (42702), written qualified or not and through another alias of the
@@ -6390,11 +6498,11 @@ impl ExprPlanner for PrefixOperandPlanner {
     fn plan_prefix_operand(
         &self,
         op: &sqlparser::ast::UnaryOperator,
-        operand: datafusion_expr::Expr,
+        operand: Expr,
         schema: &DFSchema,
-    ) -> Result<PlannerResult<datafusion_expr::Expr>> {
+    ) -> Result<PlannerResult<Expr>> {
         match &operand {
-            datafusion_expr::Expr::Literal(
+            Expr::Literal(
                 datafusion_common::ScalarValue::Utf8(_),
                 _,
             ) => Ok(PlannerResult::Planned(
@@ -9608,18 +9716,18 @@ fn a_carried_case_value_keeps_only_choices_fixed_across_recheck() -> Result<()> 
     input.apply(|node| {
         if let LogicalPlan::Projection(projection) = node {
             for expr in &projection.expr {
-                if let datafusion_expr::Expr::Alias(alias) = expr
+                if let Expr::Alias(alias) = expr
                     && alias.name == "__initplan_0"
                 {
                     producers += 1;
-                    let datafusion_expr::Expr::Case(case) = alias.expr.as_ref() else {
+                    let Expr::Case(case) = alias.expr.as_ref() else {
                         panic!("the initplan lost its CASE: {expr}");
                     };
                     let [(when, _)] = case.when_then_expr.as_slice() else {
                         panic!("only the parameter's choice survives a refreshed row: {expr}");
                     };
-                    assert!(when.exists(|e| Ok(matches!(e, datafusion_expr::Expr::Placeholder(_))))?);
-                    assert!(matches!(case.else_expr.as_deref(), Some(datafusion_expr::Expr::ScalarSubquery(_))));
+                    assert!(when.exists(|e| Ok(matches!(e, Expr::Placeholder(_))))?);
+                    assert!(matches!(case.else_expr.as_deref(), Some(Expr::ScalarSubquery(_))));
                 }
             }
         }

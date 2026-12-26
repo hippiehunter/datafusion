@@ -57,9 +57,10 @@ use datafusion_expr::type_coercion::other::{
 use datafusion_expr::type_coercion::{is_datetime, is_utf8_or_utf8view_or_large_utf8};
 use datafusion_expr::utils::merge_schema;
 use datafusion_expr::{
-    AggregateUDF, Expr, ExprSchemable, Join, Limit, LogicalPlan, Operator, Projection,
-    ScalarUDF, Union, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowUDF,
-    is_false, is_not_false, is_not_true, is_not_unknown, is_true, is_unknown, not,
+    AggregateUDF, DmlStatement, Expr, ExprSchemable, Join, Limit, LogicalPlan, Operator,
+    Projection, ScalarUDF, Union, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    WindowUDF, is_false, is_not_false, is_not_true, is_not_unknown, is_true, is_unknown,
+    not,
 };
 
 /// Performs type coercion by determining the schema
@@ -175,23 +176,51 @@ fn analyze_internal(
         plan
     };
 
+    let plan = match plan {
+        LogicalPlan::Dml(dml) => {
+            coerce_conflict_update(dml, set_operation_inputs_as_written)?
+                .update_data(LogicalPlan::Dml)
+        }
+        other => Transformed::no(other),
+    };
+
     let mut expr_rewrite = TypeCoercionRewriter {
         schema: &schema,
         set_operation_inputs_as_written,
     };
 
-    let name_preserver = NamePreserver::new(&plan);
+    let name_preserver = NamePreserver::new(&plan.data);
     // apply coercion rewrite all expressions in the plan individually
-    plan.map_expressions(|expr| {
-        let original_name = name_preserver.save(&expr);
-        expr_rewrite
-            .coerce_expr(expr)
-            .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
+    plan.transform_data(|plan| {
+        plan.map_expressions(|expr| {
+            let original_name = name_preserver.save(&expr);
+            expr_rewrite
+                .coerce_expr(expr)
+                .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
+        })
     })?
     // some plans need extra coercion after their expressions are coerced
     .map_data(|plan| expr_rewrite.coerce_plan(plan))?
     // recompute the schema after the expressions have been rewritten as the types may have changed
     .map_data(|plan| plan.recompute_schema())
+}
+
+/// `dml` with the values and the condition of its ON CONFLICT DO UPDATE action
+/// coerced. They are over the conflicting row and the proposed one, which are
+/// no input of the statement, and so are what their subqueries read and what
+/// is compared with the rows of one.
+fn coerce_conflict_update(
+    dml: DmlStatement,
+    set_operation_inputs_as_written: bool,
+) -> Result<Transformed<DmlStatement>> {
+    let Some(rows) = dml.conflict_update_scope()? else {
+        return Ok(Transformed::no(dml));
+    };
+    let mut rewriter = TypeCoercionRewriter {
+        schema: &rows,
+        set_operation_inputs_as_written,
+    };
+    dml.map_conflict_update(|expr| rewriter.coerce_expr(expr))
 }
 
 /// `subquery`, whose operators are coerced already, with each outer reference
@@ -1719,7 +1748,11 @@ mod test {
         ScalarValue, Spans,
     };
     use datafusion_expr::expr::{self, InSubquery, Like, ScalarFunction};
-    use datafusion_expr::logical_plan::{EmptyRelation, Projection, Sort};
+    use datafusion_expr::logical_plan::builder::LogicalTableSource;
+    use datafusion_expr::logical_plan::{
+        ConflictAssignment, ConflictTarget, DmlStatement, DoUpdateAction, EmptyRelation,
+        InsertOp, OnConflict, Projection, Sort, TargetSelectRights, WriteOp,
+    };
     use datafusion_expr::test::function_stub::avg_udaf;
     use datafusion_expr::{
         AccumulatorFactoryFunction, AggregateUDF, BinaryExpr, Case, ColumnarValue, Expr,
@@ -3613,6 +3646,67 @@ mod test {
             })
         })?;
         assert_eq!(read_as, vec![DataType::Int64]);
+        Ok(())
+    }
+
+    /// An ON CONFLICT DO UPDATE action is over the conflicting row and the
+    /// proposed one, which are no input of the statement. What it compares
+    /// with the rows of a subquery takes their common type as it does in any
+    /// other expression.
+    #[test]
+    fn a_conflict_action_is_coerced_over_the_rows_it_reads() -> Result<()> {
+        let rows = Schema::new(vec![Field::new("v", DataType::Int32, true)]);
+        let members = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(DFSchema::try_from_qualified_schema(
+                "u",
+                &Schema::new(vec![Field::new("x", DataType::Int64, true)]),
+            )?),
+        });
+        let condition = Expr::InSubquery(InSubquery::new(
+            Box::new(col("excluded.v")),
+            Subquery {
+                subquery: Arc::new(members),
+                outer_ref_columns: vec![],
+                spans: Spans::new(),
+            },
+            false,
+        ));
+        let action = DoUpdateAction::new(
+            vec![ConflictAssignment {
+                target: "v".to_string(),
+                value: col("t.v"),
+            }],
+            Some(condition),
+        );
+        let conflict = OnConflict::do_update(
+            Some(ConflictTarget::OnConstraint("t_key".to_string())),
+            action,
+        );
+        let statement = LogicalPlan::Dml(DmlStatement::new(
+            TableReference::bare("t"),
+            Arc::new(LogicalTableSource::new(Arc::new(rows.clone()))),
+            WriteOp::Insert(InsertOp::WithConflictClause(conflict)),
+            Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: true,
+                schema: Arc::new(DFSchema::try_from(rows)?),
+            })),
+            TargetSelectRights::Required,
+        ));
+
+        let analyzed = TypeCoercion::new().analyze(statement, &ConfigOptions::default())?;
+
+        let LogicalPlan::Dml(analyzed) = analyzed else {
+            panic!("expected the INSERT");
+        };
+        let compared = match analyzed.conflict_update() {
+            Some(DoUpdateAction {
+                selection: Some(Expr::InSubquery(condition)),
+                ..
+            }) => condition.expr.as_ref().clone(),
+            other => panic!("expected the condition: {other:?}"),
+        };
+        assert_eq!(compared, cast(col("excluded.v"), DataType::Int64));
         Ok(())
     }
 }

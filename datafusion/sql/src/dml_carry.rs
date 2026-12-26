@@ -39,6 +39,11 @@
 //! the main plan's value. Every other sublink stays a sub-plan the recheck
 //! evaluates again.
 //!
+//! A sub-select that several values of the SET list read, as every column of
+//! `(a, b, ...) = (SELECT ...)` reads the one row of its sub-select, is
+//! computed once for a row, in a projection below the SET list, and the values
+//! read it there. An uncorrelated one is an initplan like any other.
+//!
 //! Oracle's ROWNUM over an UPDATE's or DELETE's target rows numbers the rows
 //! of the whole statement, which a recheck of one row cannot count again.
 //! The number a row took, when the SET list or the WHERE clause reads it, is
@@ -65,7 +70,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{
@@ -76,7 +81,8 @@ use datafusion_common::{
     JUNK_SOURCE_COLUMN_METADATA_KEY, JoinType, Result, ScalarValue, TableReference,
     internal_err, not_impl_err,
 };
-use datafusion_expr::dml::{ReturningContext, TargetSelectRights};
+use datafusion_expr::bound_row::{RowReads, reads_bound_row, rewrite_row_reads};
+use datafusion_expr::dml::{ReturningContext, TargetSelectRights, written_row_schema};
 use datafusion_expr::expr::{
     AllExpr, AnyExpr, Case, Exists, InSubquery, QuantifiedSource, ScalarFunction,
 };
@@ -153,9 +159,10 @@ pub(crate) struct CarriedDmlInput {
 /// the columns of it the WHERE clause and the SET list read. Each
 /// uncorrelated scalar or `EXISTS` sublink of the WHERE clause and of
 /// `set_exprs` is computed below the clause, read as a column there (in
-/// `set_exprs` too), and carried. The number a row counter of `source`
-/// (Oracle's ROWNUM) gave a row is carried when the WHERE clause or
-/// `set_exprs` read it.
+/// `set_exprs` too), and carried. A sublink several of `set_exprs` read is
+/// computed there too ([`compute_shared_sublinks`]). The number a row counter
+/// of `source` (Oracle's ROWNUM) gave a row is carried when the WHERE clause
+/// or `set_exprs` read it.
 pub(crate) fn carry_dml_input(
     source: LogicalPlan,
     target: &TableReference,
@@ -185,18 +192,19 @@ pub(crate) fn carry_dml_input(
         }
         other => (other, None, Vec::new()),
     };
+    // The values read what a sublink computed below them reads too.
+    let mut reads: Vec<Column> = Vec::new();
+    for expr in set_exprs.iter() {
+        collect_read_columns(expr, &mut reads)?;
+    }
+    let (source, shared_init_plans) = compute_shared_sublinks(source, set_exprs)?;
     let first = init_plans.values.len();
     for expr in set_exprs.iter_mut() {
         *expr = init_plans.hoist(std::mem::replace(expr, lit(true)), true)?;
     }
     let source = init_plans.compute_from(first, source)?;
 
-    let mut reads: Vec<Column> = Vec::new();
-    for expr in set_exprs
-        .iter()
-        .chain(filter.iter())
-        .chain(semi_conditions.iter())
-    {
+    for expr in filter.iter().chain(semi_conditions.iter()) {
         collect_read_columns(expr, &mut reads)?;
     }
 
@@ -242,6 +250,7 @@ pub(crate) fn carry_dml_input(
         .values
         .iter()
         .map(|(column, _)| column.clone())
+        .chain(shared_init_plans)
         .collect::<Vec<_>>();
     carry_unqualified_columns(
         INIT_PLAN_RELATION,
@@ -256,6 +265,202 @@ pub(crate) fn carry_dml_input(
         junk,
         carried,
     })
+}
+
+/// A sublink several expressions of a SET list read.
+struct SharedSublink {
+    subquery: Subquery,
+    /// The column of the input its value is computed under.
+    column: String,
+    /// Whether an expression reads the value itself, not a field of it.
+    read_whole: bool,
+}
+
+/// How the expressions of a SET list read one scalar sublink.
+struct SublinkReads {
+    subquery: Subquery,
+    count: usize,
+    /// Whether a value of the list needs it for every row, whatever a
+    /// condition around another read of it decides.
+    reached: bool,
+}
+
+/// Add to `reads` the scalar sublinks `expr` reads. Copies of one sublink hold
+/// one plan.
+fn collect_sublink_reads(
+    expr: &Expr,
+    reached: bool,
+    reads: &mut Vec<SublinkReads>,
+) -> Result<()> {
+    if let Expr::ScalarSubquery(subquery) = expr {
+        let known = reads
+            .iter_mut()
+            .find(|known| Arc::ptr_eq(&known.subquery.subquery, &subquery.subquery));
+        match known {
+            Some(known) => {
+                known.count += 1;
+                known.reached |= reached;
+            }
+            None => reads.push(SublinkReads {
+                subquery: subquery.clone(),
+                count: 1,
+                reached,
+            }),
+        }
+        return Ok(());
+    }
+    let reached = reached && !expr.short_circuits();
+    expr.apply_children(|child| {
+        collect_sublink_reads(child, reached, reads)?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
+/// The scalar sublinks several of `set_exprs`, the values of an UPDATE's SET
+/// list over the rows of `source`, read: each computed once for a row in a
+/// projection over `source`, and read as a column in `set_exprs`. Two the
+/// statement wrote alike are two, each with a value of its own, and one that
+/// only conditions decide to read stays where it is read. A field of a row a
+/// sublink gives is a column too, so what is carried of it is a value of its
+/// own type.
+///
+/// Also the columns of the result that hold values of uncorrelated sublinks,
+/// PostgreSQL's initplans.
+pub(crate) fn compute_shared_sublinks(
+    source: LogicalPlan,
+    set_exprs: &mut [Expr],
+) -> Result<(LogicalPlan, Vec<String>)> {
+    let mut reads = Vec::new();
+    for expr in set_exprs.iter() {
+        collect_sublink_reads(expr, true, &mut reads)?;
+    }
+    let mut shared = reads
+        .into_iter()
+        .filter(|sublink| sublink.count > 1 && sublink.reached)
+        .enumerate()
+        .map(|(ordinal, sublink)| SharedSublink {
+            subquery: sublink.subquery,
+            column: format!("__shared_sublink_{ordinal}"),
+            read_whole: false,
+        })
+        .collect::<Vec<_>>();
+    if shared.is_empty() {
+        return Ok((source, Vec::new()));
+    }
+    // Each field read, with the sublink it is of and the column it is
+    // computed under.
+    let mut fields: Vec<(Expr, usize, String)> = Vec::new();
+    for expr in set_exprs.iter_mut() {
+        let read = std::mem::replace(expr, lit(true)).transform_down(|node| {
+            if let Some(place) = shared_sublink(&shared, &node) {
+                let sublink = &mut shared[place];
+                sublink.read_whole = true;
+                let column = Column::new_unqualified(sublink.column.as_str());
+                return Ok(Transformed::new(
+                    Expr::Column(column),
+                    true,
+                    TreeNodeRecursion::Jump,
+                ));
+            }
+            let Expr::ScalarFunction(mut call) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let place = match call.args.as_slice() {
+                [row, Expr::Literal(..)] => shared_sublink(&shared, row)
+                    .filter(|place| gives_a_row(&shared[*place].subquery)),
+                _ => None,
+            };
+            let Some(place) = place else {
+                return Ok(Transformed::no(Expr::ScalarFunction(call)));
+            };
+            call.args[0] =
+                Expr::Column(Column::new_unqualified(shared[place].column.as_str()));
+            let field = Expr::ScalarFunction(call);
+            let known = fields.iter().position(|(read, _, _)| *read == field);
+            let position = match known {
+                Some(position) => position,
+                None => {
+                    let column = format!("__shared_sublink_field_{}", fields.len());
+                    fields.push((field, place, column));
+                    fields.len() - 1
+                }
+            };
+            Ok(Transformed::new(
+                Expr::Column(Column::new_unqualified(fields[position].2.as_str())),
+                true,
+                TreeNodeRecursion::Jump,
+            ))
+        })?;
+        *expr = read.data;
+    }
+
+    let own = source.schema().columns();
+    let values = shared.iter().map(|sublink| {
+        Expr::ScalarSubquery(sublink.subquery.clone()).alias(sublink.column.as_str())
+    });
+    let computed = own
+        .iter()
+        .cloned()
+        .map(Expr::Column)
+        .chain(values)
+        .collect::<Vec<_>>();
+    let mut plan =
+        Projection::try_new(computed, Arc::new(source)).map(LogicalPlan::Projection)?;
+    if !fields.is_empty() {
+        let whole = shared
+            .iter()
+            .filter(|sublink| sublink.read_whole)
+            .map(|sublink| Column::new_unqualified(sublink.column.as_str()));
+        let read = own
+            .into_iter()
+            .chain(whole)
+            .map(Expr::Column)
+            .chain(
+                fields
+                    .iter()
+                    .map(|(field, _, column)| field.clone().alias(column.as_str())),
+            )
+            .collect::<Vec<_>>();
+        plan = Projection::try_new(read, Arc::new(plan)).map(LogicalPlan::Projection)?;
+    }
+
+    let mut init_plans = Vec::new();
+    for (place, sublink) in shared.iter().enumerate() {
+        if plan_has_outer_reference(&sublink.subquery.subquery)? {
+            continue;
+        }
+        if sublink.read_whole {
+            init_plans.push(sublink.column.clone());
+        }
+        init_plans.extend(
+            fields
+                .iter()
+                .filter(|(_, of, _)| *of == place)
+                .map(|(_, _, column)| column.clone()),
+        );
+    }
+    Ok((plan, init_plans))
+}
+
+/// Whether the value of `subquery` is a row, whose fields are read.
+fn gives_a_row(subquery: &Subquery) -> bool {
+    subquery
+        .subquery
+        .schema()
+        .fields()
+        .last()
+        .is_some_and(|value| matches!(value.data_type(), DataType::Struct(_)))
+}
+
+/// Where among `shared` the sublink `expr` is.
+fn shared_sublink(shared: &[SharedSublink], expr: &Expr) -> Option<usize> {
+    let Expr::ScalarSubquery(subquery) = expr else {
+        return None;
+    };
+    shared
+        .iter()
+        .position(|known| Arc::ptr_eq(&known.subquery.subquery, &subquery.subquery))
 }
 
 /// Carry `columns`, unqualified columns of a DML input, as the columns of one
@@ -1138,7 +1343,7 @@ const RETURNING_PASSTHROUGH_PREFIX: &str = "__returning_src_";
 
 /// The name of the input column carrying RETURNING's passthrough column
 /// numbered `ordinal`.
-pub(crate) fn returning_passthrough_name(ordinal: usize) -> String {
+fn returning_passthrough_name(ordinal: usize) -> String {
     format!("{RETURNING_PASSTHROUGH_PREFIX}{ordinal}")
 }
 
@@ -1421,17 +1626,35 @@ fn calls_function(expr: &Expr, function: &Arc<ScalarUDF>) -> Result<bool> {
     })
 }
 
-/// `expr` with every column it reads named under `relation`: a view
-/// column's read over the base row, read in one of the row images.
-fn qualify_all(expr: Expr, relation: &TableReference) -> Result<Expr> {
-    expr.transform(|node| match node {
-        Expr::Column(column) => Ok(Transformed::yes(Expr::Column(Column::new(
-            Some(relation.clone()),
-            column.name,
-        )))),
-        other => Ok(Transformed::no(other)),
-    })
-    .data()
+/// The base row of an automatically updatable view as an evaluation row holds
+/// it: a view column's read over the base row, moved to it, reads the row
+/// there, inside its subqueries too.
+struct BaseRowImage<'a> {
+    /// The qualifier the evaluation row names the base row's columns under;
+    /// the written row names them bare.
+    qualifier: Option<&'a TableReference>,
+    /// The evaluation row's columns.
+    fields: &'a HashMap<Column, FieldRef>,
+}
+
+impl RowReads for BaseRowImage<'_> {
+    fn is_row(&self, column: &Column) -> bool {
+        reads_bound_row(column)
+    }
+
+    fn read(&self, column: &Column) -> Result<Expr> {
+        Ok(Expr::Column(Column::new(
+            self.qualifier.cloned(),
+            column.name.as_str(),
+        )))
+    }
+
+    fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+        match self.fields.get(column) {
+            Some(field) => Ok((Arc::clone(field), column.clone())),
+            None => internal_err!("RETURNING evaluation row has no column {column}"),
+        }
+    }
 }
 
 impl SqlToRel<'_> {
@@ -1657,8 +1880,9 @@ impl SqlToRel<'_> {
 
 /// Where a RETURNING list's evaluation row holds the target's row.
 enum ReturningLayout {
-    /// The row the statement leaves, its target columns unqualified: the
-    /// written row of an INSERT.
+    /// The row the statement leaves, or for a DELETE the row it removes, its
+    /// target columns unqualified and the columns an UPDATE's or DELETE's
+    /// input carries beside them after them ([`written_row_schema`]).
     Written,
     /// One image under the target's qualifier: the image a MERGE action
     /// applied.
@@ -1685,7 +1909,8 @@ pub(crate) struct ReturningReads<'a> {
     /// The name of the target's relation OID column in the binding scope.
     target_relation_oid: Option<String>,
     /// Through an automatically updatable view, each view column's read over
-    /// the base row.
+    /// the base row, as the view keeps it
+    /// ([`datafusion_expr::BoundSqlExpression`]).
     view_reads: Option<HashMap<String, Expr>>,
     /// The evaluation row's columns known so far, by column.
     fields: HashMap<Column, FieldRef>,
@@ -1701,29 +1926,24 @@ pub(crate) struct ReturningReads<'a> {
     merge_action: Option<Arc<ScalarUDF>>,
     reads_source: bool,
     /// UPDATE and DELETE: the joined columns read, each with the projection
-    /// that carries it in the input, numbered from `first_passthrough`.
+    /// that carries it in the input.
     passthrough_sources: Vec<Column>,
     passthrough: Vec<Expr>,
-    first_passthrough: usize,
 }
 
 impl<'a> ReturningReads<'a> {
     /// The reads of a list bound in `scope` over the evaluation row of a
-    /// target whose base row is `base_row`. `written_row` is the written row
-    /// an INSERT's single-image list reads. `view_reads` gives each view
-    /// column's read over the base row. `merge_action` is the function
-    /// `merge_action()` resolves to, for MERGE. `first_passthrough` numbers
-    /// the first passthrough column an UPDATE or DELETE adds.
-    #[expect(clippy::too_many_arguments)]
+    /// target whose base row is `base_row`, its columns unqualified.
+    /// `view_reads` gives each view column's read over the base row.
+    /// `merge_action` is the function `merge_action()` resolves to, for
+    /// MERGE.
     pub(crate) fn new(
         scope: &'a ReturningScope<'a>,
         rows: &'a ReturningRows,
         dual_image: bool,
         base_row: &DFSchema,
-        written_row: Option<&DFSchema>,
         view_reads: Option<HashMap<String, Expr>>,
         merge_action: Option<Arc<ScalarUDF>>,
-        first_passthrough: usize,
     ) -> Result<Self> {
         let binding = scope.binding.schema();
         let target_fields = binding.fields().iter().take(scope.target_width);
@@ -1770,23 +1990,17 @@ impl<'a> ReturningReads<'a> {
             ReturningLayout::Images { old, new, default }
         } else {
             match scope.statement {
-                ReturningStatement::Insert => ReturningLayout::Written,
+                ReturningStatement::Insert
+                | ReturningStatement::Update
+                | ReturningStatement::Delete => ReturningLayout::Written,
                 ReturningStatement::Merge => ReturningLayout::Applied(scope.target.clone()),
-                ReturningStatement::Update | ReturningStatement::Delete => {
-                    return internal_err!(
-                        "a single-image UPDATE or DELETE RETURNING list reads its written row"
-                    );
-                }
             }
         };
         let mut fields = HashMap::new();
         match &layout {
             ReturningLayout::Written => {
-                let Some(written_row) = written_row else {
-                    return internal_err!("an INSERT RETURNING list reads its written row");
-                };
-                for (qualifier, field) in written_row.iter() {
-                    fields.insert(Column::from((qualifier, field)), Arc::clone(field));
+                for field in base_row.fields() {
+                    fields.insert(Column::new_unqualified(field.name()), Arc::clone(field));
                 }
             }
             ReturningLayout::Applied(qualifier) => {
@@ -1859,7 +2073,6 @@ impl<'a> ReturningReads<'a> {
             reads_source: false,
             passthrough_sources: Vec::new(),
             passthrough: Vec::new(),
-            first_passthrough,
         })
     }
 
@@ -1891,14 +2104,33 @@ impl<'a> ReturningReads<'a> {
         std::mem::take(&mut self.passthrough)
     }
 
+    /// The row an INSERT's, UPDATE's or DELETE's list evaluates over, for a
+    /// statement whose planned input is `input` and whose target is
+    /// `target`, with the context that makes it one of both images where it
+    /// is.
+    pub(crate) fn dml_row(
+        &self,
+        input: &DFSchema,
+        target: &Schema,
+    ) -> Result<(DFSchemaRef, Option<ReturningContext>)> {
+        let ReturningLayout::Images { old, new, .. } = &self.layout else {
+            return Ok((Arc::new(written_row_schema(input, target)?), None));
+        };
+        let context = self.dual_image_context(old, new, input, target.fields().len())?;
+        Ok((Arc::clone(context.eval_schema()), Some(context)))
+    }
+
     /// The row an INSERT's, UPDATE's or DELETE's dual-image list evaluates
     /// over: the before image, the after image, then, when the list reads a
     /// joined column, every input column after the target's `target_width`
     /// columns, which the executor brings in each applied row's aux segment.
-    pub(crate) fn dml_context(&self, input: &DFSchema, target_width: usize) -> Result<ReturningContext> {
-        let ReturningLayout::Images { old, new, .. } = &self.layout else {
-            return internal_err!("a dual-image RETURNING list has no image layout");
-        };
+    fn dual_image_context(
+        &self,
+        old: &TableReference,
+        new: &TableReference,
+        input: &DFSchema,
+        target_width: usize,
+    ) -> Result<ReturningContext> {
         let mut fields = self.image_columns(old);
         fields.extend(self.image_columns(new));
         if !self.passthrough_sources.is_empty() {
@@ -1985,7 +2217,7 @@ impl<'a> ReturningReads<'a> {
             && self.rows.names_row(relation)
         {
             let image = self.row_image(relation.table())?;
-            return self.image_column(&image, &column.name).map(Some);
+            return self.image_column(Some(&image), &column.name).map(Some);
         }
         let scope = self.scope;
         let binding = scope.binding.schema();
@@ -2040,26 +2272,33 @@ impl<'a> ReturningReads<'a> {
         })
     }
 
-    /// The target's (or view's) column `name` read in `image`.
-    fn image_column(&self, image: &TableReference, name: &str) -> Result<Expr> {
+    /// The target's (or view's) column `name` read in `image`, or in the
+    /// written row where that is `None`.
+    fn image_column(&self, image: Option<&TableReference>, name: &str) -> Result<Expr> {
         match &self.view_reads {
             Some(reads) => match reads.get(name) {
-                Some(read) => qualify_all(read.clone(), image),
+                Some(read) => rewrite_row_reads(
+                    read.clone(),
+                    &BaseRowImage {
+                        qualifier: image,
+                        fields: &self.fields,
+                    },
+                ),
                 None => internal_err!("view column {name} has no read over its base row"),
             },
-            None => Ok(Expr::Column(Column::new(Some(image.clone()), name))),
+            None => Ok(Expr::Column(Column::new(image.cloned(), name))),
         }
     }
 
     /// The target's column `name`, read bare or under the target's name.
     fn target_column(&self, name: &str) -> Result<Expr> {
         match &self.layout {
-            ReturningLayout::Written => Ok(Expr::Column(Column::new_unqualified(name))),
-            ReturningLayout::Applied(qualifier) => self.image_column(qualifier, name),
+            ReturningLayout::Written => self.image_column(None, name),
+            ReturningLayout::Applied(qualifier) => self.image_column(Some(qualifier), name),
             ReturningLayout::Images {
                 default: Some(image),
                 ..
-            } => self.image_column(image, name),
+            } => self.image_column(Some(image), name),
             ReturningLayout::Images {
                 old,
                 new,
@@ -2068,9 +2307,9 @@ impl<'a> ReturningReads<'a> {
                 None,
                 vec![(
                     Box::new(self.action_column()?.eq(lit("DELETE"))),
-                    Box::new(self.image_column(old, name)?),
+                    Box::new(self.image_column(Some(old), name)?),
                 )],
-                Some(Box::new(self.image_column(new, name)?)),
+                Some(Box::new(self.image_column(Some(new), name)?)),
             ))),
         }
     }
@@ -2102,7 +2341,7 @@ impl<'a> ReturningReads<'a> {
             Some(position) => position,
             None => {
                 let ordinal = self.passthrough_sources.len();
-                let name = returning_passthrough_name(self.first_passthrough + ordinal);
+                let name = returning_passthrough_name(ordinal);
                 self.passthrough
                     .push(Expr::Column(column.clone()).alias(name.clone()));
                 self.fields.insert(
@@ -2113,9 +2352,7 @@ impl<'a> ReturningReads<'a> {
                 ordinal
             }
         };
-        Expr::Column(Column::new_unqualified(returning_passthrough_name(
-            self.first_passthrough + ordinal,
-        )))
+        Expr::Column(Column::new_unqualified(returning_passthrough_name(ordinal)))
     }
 
     fn is_merge_action(&self, function: &ScalarFunction) -> bool {
@@ -2163,14 +2400,22 @@ impl<'a> ReturningReads<'a> {
         })
     }
 
-    /// The outer references `exprs` read, once each.
+    /// The outer references `exprs` read, themselves or in a subquery a view
+    /// column's read holds, once each.
     fn outer_references(&mut self, exprs: Vec<Expr>) -> Result<Vec<Expr>> {
         let mut references = Vec::new();
         for expr in exprs {
             self.read_outer(expr)?.data.apply(|node| {
-                if matches!(node, Expr::OuterReferenceColumn(..)) && !references.contains(node)
-                {
-                    references.push(node.clone());
+                let read = match node {
+                    Expr::OuterReferenceColumn(..) => std::slice::from_ref(node),
+                    node => node
+                        .subquery()
+                        .map_or(&[][..], |subquery| subquery.outer_ref_columns.as_slice()),
+                };
+                for reference in read {
+                    if !references.contains(reference) {
+                        references.push(reference.clone());
+                    }
                 }
                 Ok(TreeNodeRecursion::Continue)
             })?;

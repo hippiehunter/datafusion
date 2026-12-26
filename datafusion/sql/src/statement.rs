@@ -32,7 +32,7 @@ use crate::ast_walk::Walk;
 use crate::cte::StatementWith;
 use crate::dml_carry::{
     ReturningList, ReturningReads, ReturningScope, ReturningStatement, carry_dml_input,
-    returning_output, returning_passthrough_name,
+    compute_shared_sublinks, returning_output,
 };
 use crate::dml_front::{InsertConflict, InsertSource};
 use crate::parser::{
@@ -46,9 +46,9 @@ use crate::planner::{
     ViewDmlError, ViewDmlTarget, object_name_to_qualifier,
 };
 use crate::rule_action::{DmlRuleMode, DmlRulePlanning, RuleRowValues, WriteUnderWith};
-use crate::set_list::{SetColumn, SetTarget, SetValue};
+use crate::set_list::{SetColumn, SetList, SetTarget, SetValue, Written, part_default_refusal};
 use crate::utils::{convert_parser_span, normalize_ident};
-use crate::dml_front::check_updated_column;
+use crate::dml_front::{check_updated_column, is_default_identifier_expr};
 use crate::values::is_default_identifier;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
@@ -57,7 +57,7 @@ use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::parsers::CompressionTypeVariant;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, Constraint, Constraints, DFSchema, DFSchemaRef, DataFusionError, Diagnostic,
     MatchType, NullsDistinct, ReferentialAction, Result, ScalarValue, Span,
@@ -66,13 +66,10 @@ use datafusion_common::{
 };
 use datafusion_expr::bound_row::{RowReads, reads_bound_row, rewrite_row_reads};
 use datafusion_expr::dml::{
-    CONFLICT_SOURCE_COLUMN_PREFIX, ConflictAssignment, ConflictTarget, CopyFrom, CopyTo,
-    DoUpdateAction, EXCLUDED, InsertOp, OnConflict, OnConflictAction, TargetSelectRights,
-    written_row_schema,
+    ConflictAssignment, ConflictTarget, CopyFrom, CopyTo, DoUpdateAction, EXCLUDED,
+    InsertOp, OnConflict, OnConflictAction, TargetSelectRights,
 };
-use datafusion_expr::expr::{
-    AllExpr, AnyExpr, Cast, Exists, InSubquery, QuantifiedSource, ScalarFunction,
-};
+use datafusion_expr::expr::{Cast, ScalarFunction};
 use datafusion_expr::expr_rewriter::{
     normalize_col_with_schemas_and_ambiguity_check, unnormalize_col,
 };
@@ -81,7 +78,7 @@ use datafusion_expr::logical_plan::data_modifying_with::StatementCompletionNode;
 use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::logical_plan::{DdlStatement, TableScan, build_join_schema};
 use datafusion_expr::utils::{
-    expand_wildcard, expr_to_columns, exprlist_to_fields, is_system_column,
+    expand_wildcard, expr_to_columns, is_system_column,
 };
 use datafusion_expr::{
     Analyze, BoundSqlExpression, CreateExternalTable as PlanCreateExternalTable,
@@ -95,7 +92,7 @@ use datafusion_expr::{
     MergeInsertKind, MergeUpdateExpr, PlanType, Projection, SortExpr, ToStringifiedPlan,
     WriteOp, cast, col,
 };
-use datafusion_expr::{Subquery, TableSource};
+use datafusion_expr::TableSource;
 use sqlparser::ast::{
     self, AstBox as SQLBox, IndexColumn, IndexType, OnConflict as SqlOnConflict,
     OnConflictAction as SqlOnConflictAction, OnInsert, OrderByExpr, OrderByOptions,
@@ -344,7 +341,7 @@ fn lower_create_table_like_options(
             TableLikeOptionKind::Generated => options.generated = included,
             TableLikeOptionKind::Identity => options.identity = included,
             TableLikeOptionKind::Indexes => options.indexes = included,
-            TableLikeOptionKind::Statistics => {}
+            TableLikeOptionKind::Statistics => options.statistics = included,
             TableLikeOptionKind::All => {
                 options.comments = included;
                 options.constraints = included;
@@ -354,6 +351,7 @@ fn lower_create_table_like_options(
                 options.indexes = included;
                 options.storage = included;
                 options.compression = included;
+                options.statistics = included;
             }
         }
     };
@@ -482,7 +480,7 @@ fn view_row_relation(
 /// used only while binding SQL syntax: the resulting expression is
 /// substituted back onto the base plan before the DML plan is constructed,
 /// so no view-shaped plan or parser value crosses the frontend boundary.
-fn view_expression_scope_under(
+pub(crate) fn view_expression_scope_under(
     plan: &LogicalPlan,
     target_width: usize,
     target: &ViewDmlTarget,
@@ -553,25 +551,14 @@ fn schema_prefix(schema: &DFSchema, width: usize) -> Result<DFSchema> {
     )
 }
 
-/// Each view column's read over the base row, the first `target_width`
-/// columns of `base_schema`, by the view column's name: what a RETURNING
-/// list that names the view's columns reads in the base row images.
-fn view_row_reads(
-    target: &ViewDmlTarget,
-    base_schema: &DFSchema,
-    target_width: usize,
-) -> Result<HashMap<String, Expr>> {
-    let target_schema = schema_prefix(base_schema, target_width)?;
+/// Each view column's read over the base row by the view column's name, as the
+/// view keeps it: what a RETURNING list that names the view's columns reads of
+/// the row the statement leaves.
+fn view_row_reads(target: &ViewDmlTarget) -> HashMap<String, Expr> {
     target
         .read_expressions
         .iter()
-        .map(|(name, expression)| {
-            normalize_bound_view_expression(
-                expression.expression().clone(),
-                &target_schema,
-            )
-            .map(|expression| (name.clone(), expression))
-        })
+        .map(|(name, expression)| (name.clone(), expression.expression().clone()))
         .collect()
 }
 
@@ -648,7 +635,7 @@ impl RowReads for ViewRow<'_> {
 /// Replace columns bound against [`view_expression_scope_under`] under
 /// `view_qualifier`, the name the statement reads its view target under,
 /// with the catalog's semantic read expressions over the real base plan.
-fn substitute_bound_view_reads(
+pub(crate) fn substitute_bound_view_reads(
     expression: Expr,
     target: &ViewDmlTarget,
     view_qualifier: &TableReference,
@@ -691,41 +678,6 @@ fn substitute_bound_view_reads_under(
             base,
         },
     )
-}
-
-/// Substitute a RETURNING list while preserving the names derived in the
-/// public view scope. A plain `RETURNING alias` must not acquire the base
-/// column's spelling merely because its semantic expression is a base column.
-fn substitute_bound_view_returning(
-    expressions: Vec<Expr>,
-    binding_source: &LogicalPlan,
-    target: &ViewDmlTarget,
-    view_qualifier: &TableReference,
-    base_schema: &DFSchema,
-    target_width: usize,
-) -> Result<Vec<Expr>> {
-    let output_fields = exprlist_to_fields(expressions.iter(), binding_source)?;
-    let expressions = expressions
-        .into_iter()
-        .zip(output_fields)
-        .map(|(expression, (_, field))| {
-            let expression = substitute_bound_view_reads(
-                expression,
-                target,
-                view_qualifier,
-                base_schema,
-                target_width,
-            )?;
-            Ok(match expression {
-                Expr::Alias(alias) => Expr::Alias(alias),
-                other if other.schema_name().to_string() == field.name().as_str() => {
-                    other
-                }
-                other => other.alias(field.name()),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(expressions)
 }
 
 /// A quoted reference to `field` of the relation `qualifier`, as the
@@ -805,194 +757,34 @@ pub(crate) fn is_gantry_hidden_dml_column(name: &str) -> bool {
     GANTRY_HIDDEN_DML_COLUMNS.contains(&name)
 }
 
-/// Restate every column qualified by `from` under `to`, leaving the rest alone.
-fn rename_column_qualifier(expr: Expr, from: &TableReference, to: &str) -> Result<Expr> {
-    if from.table() == to {
-        return Ok(expr);
-    }
-    expr.transform(|expr| match expr {
-        Expr::Column(column)
-            if column
-                .relation
-                .as_ref()
-                .is_some_and(|relation| relation.resolved_eq(from)) =>
-        {
-            Ok(Transformed::yes(Expr::Column(Column::new(
-                Some(TableReference::bare(to)),
-                column.name,
-            ))))
-        }
-        other => Ok(Transformed::no(other)),
-    })
-    .map(|transformed| transformed.data)
+/// The row a statement reads under one name, under another.
+struct RenamedRow<'a> {
+    from: &'a TableReference,
+    to: TableReference,
+    /// The row's columns.
+    columns: &'a DFSchema,
 }
 
-/// Rewrite RETURNING expressions over the DML source into expressions over the
-/// written row. `target_relation` is the name the target's own columns carry
-/// in the source: its alias when it has one, which then hides the table's
-/// name, so `UPDATE t AS x ... FROM t` reads `t.v` from the FROM relation.
-fn rewrite_update_returning_exprs(
-    exprs: Vec<Expr>,
-    source_schema: &DFSchema,
-    target_column_names: &HashSet<String>,
-    target_relation: &TableReference,
-) -> Result<(Vec<Expr>, Vec<Expr>)> {
-    let mut passthrough_aliases: HashMap<Column, String> = HashMap::new();
-    let mut passthrough_exprs: Vec<Expr> = Vec::new();
-    let mut next_passthrough_idx = 0usize;
-    let mut rewritten_exprs = Vec::with_capacity(exprs.len());
-
-    for expr in exprs {
-        // The output keeps the name the user's expression had; a joined-source
-        // column is renamed to its passthrough slot below and must not leak
-        // that slot's name into the result set. It keeps its relation too, so
-        // `RETURNING *` over a target and a FROM relation that share a column
-        // name lists both.
-        let (output_relation, output_name) = match &expr {
-            Expr::Alias(alias) => (None, alias.name.clone()),
-            Expr::Column(column) => (column.relation.clone(), column.name.clone()),
-            other => (None, other.schema_name().to_string()),
-        };
-        let rewritten = expr
-            .transform_up(|node| {
-                let Expr::Column(column) = node else {
-                    return Ok(Transformed::no(node));
-                };
-
-                let relation_is_target = column
-                    .relation
-                    .as_ref()
-                    .is_some_and(|relation| relation.resolved_eq(target_relation));
-
-                // After UPDATE, RETURNING should observe target-table columns as their
-                // post-update values. These live in the projected DML input as unqualified
-                // columns named after the target table fields.
-                if target_column_names.contains(&column.name)
-                    && (column.relation.is_none() || relation_is_target)
-                {
-                    return Ok(Transformed::yes(Expr::Column(Column::from_name(
-                        column.name,
-                    ))));
-                }
-
-                let resolved_column =
-                    match source_schema.qualified_field_from_column(&column) {
-                        Ok((qualifier, field)) => Column::from((qualifier, field)),
-                        Err(_) => column.clone(),
-                    };
-
-                let passthrough_alias = if let Some(alias) =
-                    passthrough_aliases.get(&resolved_column)
-                {
-                    alias.clone()
-                } else {
-                    let alias = returning_passthrough_name(next_passthrough_idx);
-                    next_passthrough_idx += 1;
-                    passthrough_aliases.insert(resolved_column.clone(), alias.clone());
-                    passthrough_exprs
-                        .push(Expr::Column(resolved_column).alias(alias.clone()));
-                    alias
-                };
-
-                Ok(Transformed::yes(Expr::Column(Column::from_name(
-                    passthrough_alias,
-                ))))
-            })?
-            .data;
-        let rewritten = match rewritten {
-            Expr::Alias(alias) => Expr::Alias(alias),
-            other if other.schema_name().to_string() == output_name => other,
-            other => other.alias_qualified(output_relation, output_name),
-        };
-        rewritten_exprs.push(rewritten);
+impl RowReads for RenamedRow<'_> {
+    fn is_row(&self, column: &Column) -> bool {
+        column
+            .relation
+            .as_ref()
+            .is_some_and(|relation| relation.resolved_eq(self.from))
     }
 
-    Ok((rewritten_exprs, passthrough_exprs))
-}
-
-fn expr_contains_subquery(expr: &Expr) -> Result<bool> {
-    expr.exists(|node| Ok(node.subquery().is_some()))
-}
-
-/// A RETURNING expression that contains a subquery is evaluated in the
-/// source plan, where subquery unnesting can see it, and reaches RETURNING
-/// as one more passthrough column. Returns the RETURNING list with those
-/// expressions replaced by their passthrough column (keeping the output
-/// name) and the projections to append to the source plan.
-fn lift_subquery_returning_exprs(
-    exprs: Vec<Expr>,
-    first_passthrough_idx: usize,
-) -> Result<(Vec<Expr>, Vec<Expr>)> {
-    let mut lifted = Vec::new();
-    let mut rewritten = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        if !expr_contains_subquery(&expr)? {
-            rewritten.push(expr);
-            continue;
-        }
-        let (inner, output_name) = match expr {
-            Expr::Alias(alias) => (*alias.expr, alias.name),
-            other => {
-                let name = other.schema_name().to_string();
-                (other, name)
-            }
-        };
-        let passthrough =
-            returning_passthrough_name(first_passthrough_idx + lifted.len());
-        lifted.push(inner.alias(passthrough.clone()));
-        rewritten.push(Expr::Column(Column::from_name(passthrough)).alias(output_name));
+    fn read(&self, column: &Column) -> Result<Expr> {
+        Ok(Expr::Column(if self.is_row(column) {
+            Column::new(Some(self.to.clone()), column.name.as_str())
+        } else {
+            column.clone()
+        }))
     }
-    Ok((rewritten, lifted))
-}
 
-/// Widen `source` with `lifted` expressions computed over its current
-/// output, keeping every existing column in place.
-fn project_with_lifted_exprs(
-    source: LogicalPlan,
-    lifted: Vec<Expr>,
-) -> Result<LogicalPlan> {
-    if lifted.is_empty() {
-        return Ok(source);
+    fn outer(&self, column: &Column) -> Result<(FieldRef, Column)> {
+        let field = self.columns.field_with_unqualified_name(&column.name)?;
+        Ok((Arc::clone(field), column.clone()))
     }
-    // The lifted expressions read the projected row by name. Folding them
-    // into that projection keeps the DML input one projection over its
-    // relation, the shape the mutation lowering reads assignments from.
-    if let LogicalPlan::Projection(projection) = source {
-        let outputs: HashMap<String, Expr> = projection
-            .expr
-            .iter()
-            .map(|expr| {
-                let inner = match expr {
-                    Expr::Alias(alias) => alias.expr.as_ref().clone(),
-                    other => other.clone(),
-                };
-                (expr.schema_name().to_string(), inner)
-            })
-            .collect();
-        let mut exprs = projection.expr.clone();
-        for expr in lifted {
-            let folded = expr
-                .transform_up(|node| {
-                    if let Expr::Column(column) = &node
-                        && column.relation.is_none()
-                        && let Some(inner) = outputs.get(&column.name)
-                    {
-                        return Ok(Transformed::yes(inner.clone()));
-                    }
-                    Ok(Transformed::no(node))
-                })?
-                .data;
-            exprs.push(folded);
-        }
-        return project(Arc::unwrap_or_clone(projection.input), exprs);
-    }
-    let mut exprs: Vec<Expr> = source
-        .schema()
-        .iter()
-        .map(|(qualifier, field)| Expr::Column(Column::from((qualifier, field))))
-        .collect();
-    exprs.extend(lifted);
-    project(source, exprs)
 }
 
 /// The columns `*` lists for the relations an UPDATE's FROM, a DELETE's
@@ -1023,14 +815,23 @@ pub(crate) fn multiple_assignments_err<T>(column: &str) -> Result<T> {
     refusal_err!("42601", "multiple assignments to same column \"{column}\"")
 }
 
+/// A column the list of a MERGE `INSERT` arm names, and the fields and
+/// subscripts that lead to the part of it the arm's value is stored in: none
+/// where that is the whole column.
+struct MergeInsertTarget<'a> {
+    column: String,
+    path: &'a [AccessExpr],
+}
+
 /// Where a MERGE `INSERT` arm's columns take their defaults from, and which
 /// written values its `OVERRIDING` clause discards.
 struct MergeInsertDefaults<'a> {
     table_source: &'a dyn TableSource,
     generated: Option<&'a DmlGeneratedColumns>,
     overriding: Option<MergeIdentityOverride>,
-    /// For a MERGE into a view, the view's own defaults, keyed by base
-    /// column; they replace the base relation's.
+    /// For a MERGE into a view, the defaults of its own columns and of those
+    /// of the views beneath it, keyed by base column; they replace the base
+    /// relation's.
     view_defaults: &'a [(String, BoundSqlExpression)],
 }
 
@@ -1947,16 +1748,30 @@ impl SqlToRel<'_> {
                 let mut all_constraints =
                     inline_constraints(declared_options.iter().copied());
                 // A table-level NOT NULL makes the column it names NOT NULL,
-                // a column of a LIKE source included. A column an inherited
+                // a column of a LIKE source included, and so does the NOT NULL
+                // an element list gives such a column. A column an inherited
                 // parent supplies is merged, and constrained, by the host.
                 let not_null_columns = constraints
                     .iter()
                     .filter_map(|constraint| match constraint {
-                        TableConstraint::NotNull(not_null) => {
-                            Some(self.ident_normalizer.normalize(not_null.column.clone()))
-                        }
+                        TableConstraint::NotNull(not_null) => Some(&not_null.column),
                         _ => None,
                     })
+                    .chain(
+                        partition_columns
+                            .iter()
+                            .filter(|column| {
+                                column.options.iter().any(|option| {
+                                    matches!(
+                                        option.option,
+                                        ast::ColumnOption::NotNull
+                                            | ast::ColumnOption::NotNullNoInherit
+                                    )
+                                })
+                            })
+                            .map(|column| &column.name),
+                    )
+                    .map(|column| self.ident_normalizer.normalize(column.clone()))
                     .collect::<HashSet<_>>();
                 all_constraints.extend(constraints);
                 let mut column_defaults = self.build_column_defaults(
@@ -3372,13 +3187,14 @@ impl SqlToRel<'_> {
     ) -> Result<LogicalPlan> {
         // A delete through an automatically updatable view retargets onto its
         // base relation, restricted to the rows the view shows. The rows a
-        // rule reads are the view's own.
-        if !rule.plans_rows()
+        // rule reads are those of the relation it is on.
+        if !rule.plans_named_rows()
             && let TableFactor::Table { name, .. } = &table.relation
             && let Some(view_target) = self.context_provider.resolve_dml_view_target(
                 name,
                 DmlViewEvent::Delete,
                 &[],
+                rule.rows_of(),
             )?
         {
             let rewritten = crate::view_dml::rewrite_delete(
@@ -3398,7 +3214,11 @@ impl SqlToRel<'_> {
             )?;
             // A check option is over the rows a write leaves in the view's
             // relation, and a DELETE leaves none.
-            return crate::view_dml::stamp_base_source(plan, &view_target);
+            return if rule.plans_rows() {
+                Ok(plan)
+            } else {
+                crate::view_dml::stamp_base_source(plan, &view_target)
+            };
         }
         // Extract table name from the TableWithJoins
         let (table_name, table_alias) = match &table.relation {
@@ -3427,6 +3247,8 @@ impl SqlToRel<'_> {
         let mut scan = self.plan_table_with_joins_ref(table, &mut planner_context)?;
         if !rule.plans_rows() {
             scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
+        } else if let Some(target) = view_target {
+            scan = crate::view_dml::read_base_source(scan, target)?;
         }
         scan = apply_bound_view_row_restrictions(
             scan,
@@ -3548,7 +3370,10 @@ impl SqlToRel<'_> {
             )
         };
         match rule.mode {
-            DmlRuleMode::Rows => return rule_values().rows_over(source),
+            DmlRuleMode::Rows { .. } => {
+                outer_planner_context.set_fired_target_reads(target_read_columns);
+                return rule_values().rows_over(source);
+            }
             DmlRuleMode::Unclaimed(conditions) => {
                 source = self.keep_unclaimed_rows(
                     source,
@@ -3571,8 +3396,8 @@ impl SqlToRel<'_> {
             // RETURNING reads the deleted row: its own columns are projected
             // under their names, read under the relation it was scanned as (a
             // USING table may carry a column of the same name), and the
-            // USING-source columns and subqueries the list reads ride
-            // alongside as passthrough columns.
+            // USING-source columns the list reads ride alongside as
+            // passthrough columns.
             let target_width = table_schema.fields().len();
             let mut projected_exprs = table_schema
                 .fields()
@@ -3609,83 +3434,35 @@ impl SqlToRel<'_> {
             target_select_rights = target_select_rights.and(
                 bound.record_target_reads(&read_relation, &mut target_read_columns)?,
             );
-            let view_reads = view_target
-                .map(|target| view_row_reads(target, source.schema(), target_width))
-                .transpose()?;
-            let labels = bound.labels;
-            let output = if bound.dual_image {
-                let mut reads = ReturningReads::new(
-                    &scope,
-                    &bound.rows,
-                    true,
-                    &table_schema,
-                    None,
-                    view_reads,
-                    None,
-                    0,
-                )?;
-                let exprs = bound
-                    .exprs
-                    .into_iter()
-                    .map(|expr| reads.read_item(expr))
-                    .collect::<Result<Vec<_>>>()?;
-                let carried_input = carry_dml_input(source, &target_relation, &mut [])?;
-                source = carried_input.source;
-                projected_exprs.extend(carried_input.junk);
-                carried = Some(carried_input.carried);
-                projected_exprs.extend(reads.take_passthrough());
-                source = project(source, projected_exprs)?;
-                let context = reads.dml_context(source.schema(), target_width)?;
-                let output = returning_output(
-                    exprs,
-                    &labels,
-                    context.eval_schema(),
-                    source.schema().metadata().clone(),
-                )?;
-                returning_context = Some(context);
-                output
-            } else {
-                let mut logical_exprs = bound.exprs;
-                if let Some(target) = view_target {
-                    logical_exprs = substitute_bound_view_returning(
-                        logical_exprs,
-                        &binding,
-                        target,
-                        &read_relation,
-                        source.schema(),
-                        target_width,
-                    )?;
-                }
-                let target_column_names = table_schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().to_string())
-                    .collect::<HashSet<_>>();
-                let (rewritten, passthrough_exprs) = rewrite_update_returning_exprs(
-                    logical_exprs,
-                    source.schema(),
-                    &target_column_names,
-                    &target_relation,
-                )?;
-                let (rewritten, lifted_exprs) =
-                    lift_subquery_returning_exprs(rewritten, passthrough_exprs.len())?;
-                let carried_input = carry_dml_input(source, &target_relation, &mut [])?;
-                source = carried_input.source;
-                projected_exprs.extend(carried_input.junk);
-                carried = Some(carried_input.carried);
-                projected_exprs.extend(passthrough_exprs);
-                source = project(source, projected_exprs)?;
-                source = project_with_lifted_exprs(source, lifted_exprs)?;
-                let written_row =
-                    written_row_schema(source.schema(), table_source.schema().as_ref())?;
-                returning_output(
-                    rewritten,
-                    &labels,
-                    &written_row,
-                    source.schema().metadata().clone(),
-                )?
-            };
-            returning_col_names = Some(labels);
+            let mut reads = ReturningReads::new(
+                &scope,
+                &bound.rows,
+                bound.dual_image,
+                &table_schema,
+                view_target.map(view_row_reads),
+                None,
+            )?;
+            let exprs = bound
+                .exprs
+                .into_iter()
+                .map(|expr| reads.read_item(expr))
+                .collect::<Result<Vec<_>>>()?;
+            let carried_input = carry_dml_input(source, &target_relation, &mut [])?;
+            source = carried_input.source;
+            projected_exprs.extend(carried_input.junk);
+            carried = Some(carried_input.carried);
+            projected_exprs.extend(reads.take_passthrough());
+            source = project(source, projected_exprs)?;
+            let (row, context) =
+                reads.dml_row(source.schema(), table_source.schema().as_ref())?;
+            let output = returning_output(
+                exprs,
+                &bound.labels,
+                &row,
+                source.schema().metadata().clone(),
+            )?;
+            returning_context = context;
+            returning_col_names = Some(bound.labels);
             returning_exprs = Some(output.0);
             returning_output_schema = Some(output.1);
         }
@@ -3822,17 +3599,22 @@ impl SqlToRel<'_> {
         }
     }
 
-    /// The value `SET column = DEFAULT` assigns, bound: the default of the view
-    /// the statement writes through, else the one of a sequence-backed column,
-    /// else the column's own, or NULL when it has none.
+    /// The value `SET column = DEFAULT` assigns, bound: the column's default
+    /// among `own_view_defaults`, those of a view that takes the write itself
+    /// ([`ContextProvider::dml_view_defaults`]), else the one of a
+    /// sequence-backed column, else the column's own, or NULL when it has
+    /// none. Through a view the list says a value ([`SetValue::OfView`]).
     fn updated_column_default(
         &self,
         column: &str,
-        view_default: Option<Expr>,
+        own_view_defaults: &[(String, BoundSqlExpression)],
         generated: Option<&DmlGeneratedColumns>,
         table_source: &dyn TableSource,
     ) -> Result<Expr> {
-        let default = view_default
+        let default = own_view_defaults
+            .iter()
+            .find(|(defaulted, _)| defaulted == column)
+            .map(|(_, expression)| expression.expression().clone())
             .or_else(|| generated.and_then(|generated| generated.explicit_default(column)))
             .or_else(|| table_source.get_column_default(column).cloned())
             .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
@@ -3876,18 +3658,21 @@ impl SqlToRel<'_> {
     /// (`None` in `values`), takes its default, and under `OVERRIDING USER
     /// VALUE` an identity column takes its default whatever was written. The
     /// arm's kernel and the READ COMMITTED recheck both write this row as it
-    /// stands. `named_columns` empty means the row was written positionally
-    /// over the whole target row; the columns it names are the target's, each
-    /// named once.
+    /// stands. `targets` empty means the row was written positionally over the
+    /// whole target row; the columns it names are the target's, each named
+    /// once, or once for each part of it the row writes. `bind` binds a
+    /// subscript on the way to such a part, over `value_schema`.
     fn merge_insert_row_in_table_order(
         &self,
         target_schema: &Schema,
-        named_columns: &[String],
+        targets: &[MergeInsertTarget<'_>],
         values: &[Option<Expr>],
         defaults: &MergeInsertDefaults<'_>,
         value_schema: &DFSchema,
+        bind: &mut dyn FnMut(&SQLExpr) -> Result<Expr>,
     ) -> Result<Vec<Expr>> {
-        let positions: HashMap<&str, usize> = if named_columns.is_empty() {
+        let mut positions: HashMap<&str, Vec<usize>> = HashMap::new();
+        if targets.is_empty() {
             let width = target_schema.fields().len();
             if values.len() > width
                 || (values.len() < width
@@ -3900,31 +3685,56 @@ impl SqlToRel<'_> {
             // A positional row covers the leading columns of the target in
             // its own order and the rest come from their defaults; an empty
             // row is DEFAULT VALUES.
-            target_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index < values.len())
-                .map(|(index, field)| (field.name().as_str(), index))
-                .collect()
+            for (index, field) in
+                target_schema.fields().iter().enumerate().take(values.len())
+            {
+                positions.insert(field.name(), vec![index]);
+            }
         } else {
-            if named_columns.len() != values.len() {
+            if targets.len() != values.len() {
                 return Err(self
                     .context_provider
-                    .insert_width_error(values.len(), named_columns.len()));
+                    .insert_width_error(values.len(), targets.len()));
             }
-            named_columns
-                .iter()
-                .enumerate()
-                .map(|(index, column)| (column.as_str(), index))
-                .collect()
-        };
+            for (index, target) in targets.iter().enumerate() {
+                positions.entry(&target.column).or_default().push(index);
+            }
+        }
 
         let mut row = Vec::with_capacity(target_schema.fields().len());
         for field in target_schema.fields() {
-            let written = positions
+            let slots = positions
                 .get(field.name().as_str())
-                .and_then(|index| values[*index].as_ref())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Each part is stored in what the ones before it left, starting
+            // from a NULL of the column's type.
+            if slots
+                .iter()
+                .any(|slot| targets.get(*slot).is_some_and(|target| !target.path.is_empty()))
+            {
+                let mut stored = Expr::Literal(ScalarValue::Null, None)
+                    .cast_to(field.data_type(), &DFSchema::empty())?;
+                for slot in slots {
+                    let path = targets[*slot].path;
+                    let Some(value) = values[*slot].clone() else {
+                        return part_default_refusal(path);
+                    };
+                    stored = self.plan_assigned_part(
+                        stored,
+                        Arc::clone(field),
+                        path,
+                        value,
+                        value_schema,
+                        bind,
+                    )?;
+                }
+                row.push(stored.cast_to(field.data_type(), value_schema)?);
+                continue;
+            }
+            let written = slots
+                .first()
+                .and_then(|slot| values[*slot].as_ref())
                 .filter(|_| !defaults.discards_written_value(field.name()));
             // Every value reaches its column by assignment, so an untyped
             // literal such as NULL reaches the writer as that column's value
@@ -4082,13 +3892,24 @@ impl SqlToRel<'_> {
         target: &ViewDmlTarget,
     ) -> DataFusionError {
         match failure {
-            crate::view_dml::RewriteFailure::NotUpdatable { verb, column } => self
+            crate::view_dml::RewriteFailure::NotUpdatable {
+                verb,
+                view_name,
+                column,
+            } => self
                 .context_provider
                 .dml_view_error(ViewDmlError::ColumnNotUpdatable {
                     verb,
-                    view_name: &target.view_name,
+                    view_name: &view_name,
                     column: &column,
                 }),
+            crate::view_dml::RewriteFailure::WrittenTwice(column) => sqlstate_datafusion_err(
+                "42601",
+                format!("multiple assignments to same column \"{column}\""),
+            ),
+            crate::view_dml::RewriteFailure::NamedTwice(column) => {
+                repeated_target_column(&column.value, convert_parser_span(column.span))
+            }
             crate::view_dml::RewriteFailure::UnknownColumn(column) => {
                 unknown_target_column(
                     &column.value,
@@ -4147,15 +3968,25 @@ impl SqlToRel<'_> {
                 ast::MergeAction::DoNothing => {}
             }
         }
+        if let TableFactor::Table { name, .. } = &table {
+            crate::dml_front::refuse_explicit_default(self.context_provider, name, || {
+                crate::dml_front::merge_writes_default(&clauses)
+            })?;
+        }
         let view_target = match &table {
             TableFactor::Table { name, .. } => self
                 .context_provider
-                .resolve_dml_view_target(name, DmlViewEvent::Merge(row_actions), &[])?,
+                .resolve_dml_view_target(
+                    name,
+                    DmlViewEvent::Merge(row_actions),
+                    &[],
+                    None,
+                )?,
             _ => None,
         };
         let mut table = table;
         let mut clauses = clauses;
-        // Per arm, the view's own defaults for the columns an INSERT arm
+        // Per arm, the views' own defaults for the columns an INSERT arm
         // leaves out, keyed by base column.
         let mut arm_view_defaults = vec![Vec::new(); clauses.len()];
         if let Some(view_target) = &view_target {
@@ -4240,6 +4071,13 @@ impl SqlToRel<'_> {
             Some(base_source) => base_source.stamp(table_source)?,
             None => table_source,
         };
+        // A view whose triggers take the arms' writes has its own defaults.
+        let own_view_defaults = match &view_target {
+            Some(_) => Vec::new(),
+            None => self
+                .context_provider
+                .dml_view_defaults(table_source.as_ref())?,
+        };
         let target_schema = table_source.schema();
         let target_relation =
             dml_target_relation(&self.ident_normalizer, &table_ref, table_alias.as_ref());
@@ -4299,8 +4137,8 @@ impl SqlToRel<'_> {
         // would let a clause read a row that is not there.
         let mut target_read_columns = Vec::new();
         let mut normalize_expr_in =
-            |sql_expr: SQLExpr, schema: &DFSchema| -> Result<Expr> {
-                let expr = self.sql_to_expr(sql_expr, schema, planner_context)?;
+            |written: Written<'_>, schema: &DFSchema| -> Result<Expr> {
+                let expr = self.written_to_expr(written, schema, planner_context)?;
                 let mut using_columns = HashSet::new();
                 expr_to_columns(&expr, &mut using_columns)?;
                 let expr = normalize_col_with_schemas_and_ambiguity_check(
@@ -4325,7 +4163,7 @@ impl SqlToRel<'_> {
                 }
             };
 
-        let on_expr = normalize_expr_in(*on, &binding_join_schema)?;
+        let on_expr = normalize_expr_in(Written::Expr(&on), &binding_join_schema)?;
 
         let mut merge_clauses = Vec::with_capacity(clauses.len());
         for (clause, view_defaults) in clauses.into_iter().zip(&arm_view_defaults) {
@@ -4348,18 +4186,21 @@ impl SqlToRel<'_> {
                 produce_one_row: false,
                 schema: Arc::new(clause_schema.clone()),
             });
-            let mut normalize_expr = |sql_expr: SQLExpr| -> Result<Expr> {
-                let numbered = self.number_dml_rows(clause_rows.clone(), &[&sql_expr])?;
+            let mut normalize_expr = |written: Written<'_>| -> Result<Expr> {
+                let Written::Expr(sql_expr) = written else {
+                    return normalize_expr_in(written, clause_schema);
+                };
+                let numbered = self.number_dml_rows(clause_rows.clone(), &[sql_expr])?;
                 let Some(counter) = RowCounter::of(&numbered)
                     .map(|numbered| Arc::clone(numbered.counter_field()))
                 else {
-                    return normalize_expr_in(sql_expr, clause_schema);
+                    return normalize_expr_in(written, clause_schema);
                 };
                 let zero = match self.context_provider.plan_number_literal("0", false)? {
                     Some(zero) => zero,
                     None => Expr::Literal(ScalarValue::Int64(Some(0)), None),
                 };
-                normalize_expr_in(sql_expr, numbered.schema())?
+                normalize_expr_in(written, numbered.schema())?
                     .transform_up(|expr| match &expr {
                         Expr::Column(column)
                             if column.relation.is_none()
@@ -4375,7 +4216,7 @@ impl SqlToRel<'_> {
             // written, as PostgreSQL leaves it uncoerced.
             let predicate = match clause.predicate {
                 Some(predicate) => Some(self.plan_condition_expr(
-                    normalize_expr(predicate)?,
+                    normalize_expr(Written::Expr(&predicate))?,
                     "WHEN",
                     value_schema,
                 )?),
@@ -4384,22 +4225,36 @@ impl SqlToRel<'_> {
 
             let action = match clause.action {
                 ast::MergeAction::Insert(insert) => {
-                    let insert_predicate =
-                        insert.where_clause.map(&mut normalize_expr).transpose()?;
+                    let insert_predicate = insert
+                        .where_clause
+                        .map(|clause| normalize_expr(Written::Expr(&clause)))
+                        .transpose()?;
                     let overriding = insert.overriding.map(|kind| match kind {
                         OverridingKind::SystemValue => MergeIdentityOverride::SystemValue,
                         OverridingKind::UserValue => MergeIdentityOverride::UserValue,
                     });
-                    let named_columns = insert
+                    let column_targets = insert.column_targets.as_deref();
+                    let targets = insert
                         .columns
                         .iter()
-                        .map(|ident| self.ident_normalizer.normalize(ident.clone()))
+                        .enumerate()
+                        .map(|(index, ident)| MergeInsertTarget {
+                            column: self.ident_normalizer.normalize(ident.clone()),
+                            path: column_targets
+                                .and_then(|targets| targets.get(index))
+                                .map(|target| target.indirection.as_slice())
+                                .unwrap_or_default(),
+                        })
                         .collect::<Vec<_>>();
                     let defaults = MergeInsertDefaults {
                         table_source: table_source.as_ref(),
                         generated: generated_columns.as_ref(),
                         overriding,
-                        view_defaults,
+                        view_defaults: if view_target.is_some() {
+                            view_defaults
+                        } else {
+                            &own_view_defaults
+                        },
                     };
                     // The row an INSERT arm writes is the target's stored
                     // columns: a system column the statement reads (the
@@ -4414,18 +4269,24 @@ impl SqlToRel<'_> {
                             .collect::<Vec<_>>(),
                         target_schema.metadata().clone(),
                     );
-                    for (index, (column, written)) in
-                        named_columns.iter().zip(&insert.columns).enumerate()
+                    for (index, (target, written)) in
+                        targets.iter().zip(&insert.columns).enumerate()
                     {
+                        let column = &target.column;
                         let span = convert_parser_span(written.span);
                         if written_row.index_of(column).is_err() {
                             return Err(unknown_target_column(column, &table_ref, span));
                         }
-                        if named_columns[..index].contains(column) {
+                        // A column may be written through several paths, but
+                        // only once as a whole.
+                        if targets[..index].iter().any(|before| {
+                            before.column == *column
+                                && (before.path.is_empty() || target.path.is_empty())
+                        }) {
                             return Err(repeated_target_column(column, span));
                         }
                     }
-                    let written_columns: Vec<String> = if named_columns.is_empty() {
+                    let written_columns: Vec<String> = if targets.is_empty() {
                         let width = match &insert.kind {
                             ast::MergeInsertKind::DefaultValues => 0,
                             ast::MergeInsertKind::Values(values) => {
@@ -4440,7 +4301,13 @@ impl SqlToRel<'_> {
                             .map(|field| field.name().clone())
                             .collect()
                     } else {
-                        named_columns.clone()
+                        let mut named = Vec::with_capacity(targets.len());
+                        for target in &targets {
+                            if !named.contains(&target.column) {
+                                named.push(target.column.clone());
+                            }
+                        }
+                        named
                     };
                     let kind = match insert.kind {
                         // DEFAULT VALUES is the whole row taken from defaults:
@@ -4449,10 +4316,13 @@ impl SqlToRel<'_> {
                             MergeInsertKind::Values(vec![
                                 self.merge_insert_row_in_table_order(
                                     &written_row,
-                                    &named_columns,
+                                    &targets,
                                     &[],
                                     &defaults,
                                     value_schema,
+                                    &mut |step: &SQLExpr| {
+                                        normalize_expr(Written::Expr(step))
+                                    },
                                 )?,
                             ])
                         }
@@ -4467,15 +4337,20 @@ impl SqlToRel<'_> {
                                         {
                                             None
                                         }
-                                        value => Some(normalize_expr(value)?),
+                                        value => {
+                                            Some(normalize_expr(Written::Expr(&value))?)
+                                        }
                                     });
                                 }
                                 rows.push(self.merge_insert_row_in_table_order(
                                     &written_row,
-                                    &named_columns,
+                                    &targets,
                                     &expr_row,
                                     &defaults,
                                     value_schema,
+                                    &mut |step: &SQLExpr| {
+                                        normalize_expr(Written::Expr(step))
+                                    },
                                 )?);
                             }
                             MergeInsertKind::Values(rows)
@@ -4503,7 +4378,10 @@ impl SqlToRel<'_> {
                     where_clause,
                     delete_where,
                 } => {
-                    let set_columns = self.set_list_columns(
+                    let SetList {
+                        columns: set_columns,
+                        rows: set_rows,
+                    } = self.set_list_columns(
                         &update_assignments,
                         &SetTarget {
                             relation: &target_relation,
@@ -4514,6 +4392,10 @@ impl SqlToRel<'_> {
                         },
                         clause_schema,
                     )?;
+                    let set_rows = set_rows
+                        .into_iter()
+                        .map(|row| normalize_expr(Written::Row(row)))
+                        .collect::<Result<Vec<_>>>()?;
                     let mut assignments = Vec::with_capacity(set_columns.len());
                     for SetColumn { field, value } in set_columns {
                         let column = field.name().clone();
@@ -4539,20 +4421,31 @@ impl SqlToRel<'_> {
                             SetValue::Whole(_) if is_default => self
                                 .updated_column_default(
                                     &column,
-                                    view_target.as_ref().and_then(|target| {
-                                        target.base_column_default(&column)
-                                    }),
+                                    &own_view_defaults,
                                     generated_columns.as_ref(),
                                     table_source.as_ref(),
                                 )?,
-                            SetValue::Whole(value) => normalize_expr(value.into_owned())?,
+                            SetValue::OfView(default) => {
+                                self.context_provider.bind_column_default(default)?
+                            }
+                            SetValue::Whole(value) => self.set_item_value(
+                                &value,
+                                &set_rows,
+                                value_schema,
+                                &mut normalize_expr,
+                            )?,
                             SetValue::Parts(parts) => {
                                 let mut stored = Expr::Column(Column::new(
                                     Some(target_relation.clone()),
                                     column.as_str(),
                                 ));
                                 for (path, value) in parts {
-                                    let value = normalize_expr(value.into_owned())?;
+                                    let value = self.set_item_value(
+                                        &value,
+                                        &set_rows,
+                                        value_schema,
+                                        &mut normalize_expr,
+                                    )?;
                                     stored = self.plan_assigned_part(
                                         stored,
                                         Arc::clone(&field),
@@ -4560,7 +4453,7 @@ impl SqlToRel<'_> {
                                         value,
                                         value_schema,
                                         &mut |step: &SQLExpr| {
-                                            normalize_expr(step.clone())
+                                            normalize_expr(Written::Expr(step))
                                         },
                                     )?;
                                 }
@@ -4581,10 +4474,10 @@ impl SqlToRel<'_> {
                     MergeAction::Update(MergeUpdateExpr {
                         assignments,
                         update_predicate: where_clause
-                            .map(&mut normalize_expr)
+                            .map(|clause| normalize_expr(Written::Expr(&clause)))
                             .transpose()?,
                         delete_predicate: delete_where
-                            .map(&mut normalize_expr)
+                            .map(|clause| normalize_expr(Written::Expr(&clause)))
                             .transpose()?,
                     })
                 }
@@ -4687,20 +4580,14 @@ impl SqlToRel<'_> {
             target_select_rights = target_select_rights.and(
                 bound.record_target_reads(&target_relation, &mut target_read_columns)?,
             );
-            let view_reads = view_target
-                .as_ref()
-                .map(|target| view_row_reads(target, target_plan.schema(), target_width))
-                .transpose()?;
             let base_row = DFSchema::try_from(Arc::clone(&target_schema))?;
             let mut reads = ReturningReads::new(
                 &scope,
                 &bound.rows,
                 bound.dual_image,
                 &base_row,
-                None,
-                view_reads,
+                view_target.as_ref().map(view_row_reads),
                 self.merge_action_function(),
-                0,
             )?;
             let exprs = bound
                 .exprs
@@ -4866,6 +4753,12 @@ impl SqlToRel<'_> {
                 PlannerResult::Original(original) => target = original,
             }
         }
+        if let Some(refusal) = self
+            .context_provider
+            .missing_part_refusal(&target.column, &target.path)
+        {
+            return Err(refusal);
+        }
         not_impl_err!(
             "Assignment to a subscripted or field target is not supported: {}",
             target.column.name()
@@ -4884,17 +4777,28 @@ impl SqlToRel<'_> {
         rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        if view_target.is_none()
+            && let TableFactor::Table { name, .. } = &table.relation
+        {
+            crate::dml_front::refuse_explicit_default(self.context_provider, name, || {
+                assignments
+                    .iter()
+                    .any(|assignment| is_default_identifier_expr(&assignment.value))
+            })?;
+        }
         // A write on an automatically updatable view retargets onto its base
         // relation before planning, so defaults, hidden row identity and
         // RETURNING all resolve against the base relation. The recursion
-        // terminates because the retargeted statement names a base table.
-        // The rows a rule reads are the view's own.
-        if !rule.plans_rows()
+        // terminates because the retargeted statement names a base table, or
+        // a view that takes the write itself. The rows a rule reads are those
+        // of the relation it is on.
+        if !rule.plans_named_rows()
             && let TableFactor::Table { name, .. } = &table.relation
             && let Some(view_target) = self.context_provider.resolve_dml_view_target(
                 name,
                 DmlViewEvent::Update,
                 &assigned_columns(assignments),
+                rule.rows_of(),
             )?
         {
             let rewritten = crate::view_dml::rewrite_update(
@@ -4914,6 +4818,9 @@ impl SqlToRel<'_> {
                 rule,
                 outer_planner_context,
             )?;
+            if rule.plans_rows() {
+                return Ok(plan);
+            }
             let plan = crate::view_dml::stamp_check_options(plan, &view_target)?;
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
@@ -4941,6 +4848,13 @@ impl SqlToRel<'_> {
             table_name.clone(),
             &table_source.schema(),
         )?);
+        // A view whose triggers or rules take the write has its own defaults.
+        let own_view_defaults = match view_target {
+            Some(_) => Vec::new(),
+            None => self
+                .context_provider
+                .dml_view_defaults(table_source.as_ref())?,
+        };
         let target_relation = dml_target_relation(
             &self.ident_normalizer,
             &table_name,
@@ -4959,6 +4873,8 @@ impl SqlToRel<'_> {
         let mut scan = self.plan_table_with_joins_ref(table, &mut planner_context)?;
         if !rule.plans_rows() {
             scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
+        } else if let Some(target) = view_target {
+            scan = crate::view_dml::read_base_source(scan, target)?;
         }
         scan = apply_bound_view_row_restrictions(
             scan,
@@ -5081,18 +4997,19 @@ impl SqlToRel<'_> {
             (None, None) => source.schema(),
         };
 
-        let mut set_values = self
-            .set_list_columns(
-                assignments,
-                &SetTarget {
-                    relation: &read_relation,
-                    table: &table_name,
-                    schema: &table_schema,
-                    view: view_target,
-                    verb: "update",
-                },
-                assignment_schema,
-            )?
+        let set_list = self.set_list_columns(
+            assignments,
+            &SetTarget {
+                relation: &read_relation,
+                table: &table_name,
+                schema: &table_schema,
+                view: view_target,
+                verb: "update",
+            },
+            assignment_schema,
+        )?;
+        let mut set_values = set_list
+            .columns
             .into_iter()
             .map(|set| (set.field.name().clone(), set.value))
             .collect::<HashMap<_, _>>();
@@ -5117,8 +5034,8 @@ impl SqlToRel<'_> {
         }
 
         // An expression of the SET list, over the rows the statement updates.
-        let mut bind_set_expression = |written: &SQLExpr| -> Result<Expr> {
-            let expr = read_rule_rows(self.sql_to_expr_ref(
+        let mut bind_set_expression = |written: Written<'_>| -> Result<Expr> {
+            let expr = read_rule_rows(self.written_to_expr(
                 written,
                 assignment_schema,
                 &mut planner_context,
@@ -5141,6 +5058,12 @@ impl SqlToRel<'_> {
             }
         };
 
+        let set_rows = set_list
+            .rows
+            .into_iter()
+            .map(|row| bind_set_expression(Written::Row(row)))
+            .collect::<Result<Vec<_>>>()?;
+
         // Build updated values for each column, using the previous value if not modified
         let mut projected_exprs = table_schema
             .iter()
@@ -5154,34 +5077,48 @@ impl SqlToRel<'_> {
                     Some(SetValue::Parts(parts)) => {
                         let mut stored = stored_column();
                         for (path, value) in parts {
-                            let value = bind_set_expression(&value)?;
+                            let value = self.set_item_value(
+                                &value,
+                                &set_rows,
+                                source.schema(),
+                                &mut bind_set_expression,
+                            )?;
                             stored = self.plan_assigned_part(
                                 stored,
                                 Arc::clone(field),
                                 &path,
                                 value,
                                 source.schema(),
-                                &mut bind_set_expression,
+                                &mut |step: &SQLExpr| {
+                                    bind_set_expression(Written::Expr(step))
+                                },
                             )?;
                         }
                         stored.cast_to(field.data_type(), source.schema())?
                     }
                     // `SET col = DEFAULT` writes the column's declared default,
-                    // the written view's before the base relation's, or NULL
-                    // when it has none — the same resolution an omitted
-                    // INSERT value takes.
+                    // or NULL when it has none — the same resolution an
+                    // omitted INSERT value takes.
                     Some(value) if value.is_default() => self
                         .updated_column_default(
                             field.name(),
-                            view_target.and_then(|target| {
-                                target.base_column_default(field.name())
-                            }),
+                            &own_view_defaults,
                             generated_columns.as_ref(),
                             table_source.as_ref(),
                         )?
                         .cast_to(field.data_type(), &DFSchema::empty())?,
+                    Some(SetValue::OfView(default)) => self.assign_to_column(
+                        self.context_provider.bind_column_default(default)?,
+                        field,
+                        &DFSchema::empty(),
+                    )?,
                     Some(SetValue::Whole(value)) => {
-                        let mut expr = bind_set_expression(&value)?;
+                        let mut expr = self.set_item_value(
+                            &value,
+                            &set_rows,
+                            source.schema(),
+                            &mut bind_set_expression,
+                        )?;
                         // Update placeholder's datatype to the type of the target column
                         if let Expr::Placeholder(placeholder) = &mut expr {
                             placeholder.field = placeholder
@@ -5263,7 +5200,10 @@ impl SqlToRel<'_> {
             RuleRowValues::new(old, new)
         };
         match rule.mode {
-            DmlRuleMode::Rows => return rule_values().rows_over(source),
+            DmlRuleMode::Rows { .. } => {
+                outer_planner_context.set_fired_target_reads(target_read_columns);
+                return rule_values().rows_over(source);
+            }
             DmlRuleMode::Unclaimed(conditions) => {
                 let values = rule_values();
                 source = self.keep_unclaimed_rows(
@@ -5320,97 +5260,46 @@ impl SqlToRel<'_> {
             target_select_rights = target_select_rights.and(
                 bound.record_target_reads(&read_relation, &mut target_read_columns)?,
             );
-            let view_reads = view_target
-                .map(|target| view_row_reads(target, source.schema(), target_width))
-                .transpose()?;
-            let labels = bound.labels;
-            let output = if bound.dual_image {
-                let mut reads = ReturningReads::new(
-                    &scope,
-                    &bound.rows,
-                    true,
-                    &table_schema,
-                    None,
-                    view_reads,
-                    None,
-                    0,
-                )?;
-                let exprs = bound
-                    .exprs
-                    .into_iter()
-                    .map(|expr| reads.read_item(expr))
-                    .collect::<Result<Vec<_>>>()?;
-                if !preserve_view_old {
-                    let carried_input =
-                        carry_dml_input(source, &target_relation, &mut projected_exprs)?;
-                    source = carried_input.source;
-                    projected_exprs.extend(carried_input.junk);
-                    carried = carried_input.carried;
-                }
-                projected_exprs.extend(reads.take_passthrough());
-                source = project(source, projected_exprs)?;
-                let context = reads.dml_context(source.schema(), target_width)?;
-                let output = returning_output(
-                    exprs,
-                    &labels,
-                    context.eval_schema(),
-                    source.schema().metadata().clone(),
-                )?;
-                returning_context = Some(context);
-                output
+            let mut reads = ReturningReads::new(
+                &scope,
+                &bound.rows,
+                bound.dual_image,
+                &table_schema,
+                view_target.map(view_row_reads),
+                None,
+            )?;
+            let exprs = bound
+                .exprs
+                .into_iter()
+                .map(|expr| reads.read_item(expr))
+                .collect::<Result<Vec<_>>>()?;
+            if preserve_view_old {
+                source = compute_shared_sublinks(source, &mut projected_exprs)?.0;
             } else {
-                let mut logical_exprs = bound.exprs;
-                if let Some(target) = view_target {
-                    logical_exprs = substitute_bound_view_returning(
-                        logical_exprs,
-                        &binding,
-                        target,
-                        &read_relation,
-                        source.schema(),
-                        target_width,
-                    )?;
-                }
-                let target_column_names = table_schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().to_string())
-                    .collect::<HashSet<_>>();
-                let (rewritten_returning_exprs, passthrough_exprs) =
-                    rewrite_update_returning_exprs(
-                        logical_exprs,
-                        source.schema(),
-                        &target_column_names,
-                        &target_relation,
-                    )?;
-                let (rewritten_returning_exprs, lifted_exprs) =
-                    lift_subquery_returning_exprs(
-                        rewritten_returning_exprs,
-                        passthrough_exprs.len(),
-                    )?;
-                if !preserve_view_old {
-                    let carried_input =
-                        carry_dml_input(source, &target_relation, &mut projected_exprs)?;
-                    source = carried_input.source;
-                    projected_exprs.extend(carried_input.junk);
-                    carried = carried_input.carried;
-                }
-                projected_exprs.extend(passthrough_exprs);
-                source = project(source, projected_exprs)?;
-                source = project_with_lifted_exprs(source, lifted_exprs)?;
-                let written_row =
-                    written_row_schema(source.schema(), table_source.schema().as_ref())?;
-                returning_output(
-                    rewritten_returning_exprs,
-                    &labels,
-                    &written_row,
-                    source.schema().metadata().clone(),
-                )?
-            };
-            returning_col_names = Some(labels);
+                let carried_input =
+                    carry_dml_input(source, &target_relation, &mut projected_exprs)?;
+                source = carried_input.source;
+                projected_exprs.extend(carried_input.junk);
+                carried = carried_input.carried;
+            }
+            projected_exprs.extend(reads.take_passthrough());
+            source = project(source, projected_exprs)?;
+            let (row, context) =
+                reads.dml_row(source.schema(), table_source.schema().as_ref())?;
+            let output = returning_output(
+                exprs,
+                &bound.labels,
+                &row,
+                source.schema().metadata().clone(),
+            )?;
+            returning_context = context;
+            returning_col_names = Some(bound.labels);
             returning_exprs = Some(output.0);
             output_schema = Some(output.1);
         } else {
-            if !preserve_view_old {
+            if preserve_view_old {
+                source = compute_shared_sublinks(source, &mut projected_exprs)?.0;
+            } else {
                 let carried_input =
                     carry_dml_input(source, &target_relation, &mut projected_exprs)?;
                 source = carried_input.source;
@@ -5544,6 +5433,8 @@ impl SqlToRel<'_> {
                 conflict,
                 returning,
                 insert.table_alias.as_ref(),
+                &[],
+                None,
                 rule,
                 planner_context,
             )?
@@ -5720,6 +5611,16 @@ impl SqlToRel<'_> {
             InsertSource::Query(query) => Some(query),
             InsertSource::Rows(_) => None,
         };
+        if view_target.is_none()
+            && let Some(query) = written_query
+            && let SetExpr::Values(values) = query.body.as_ref()
+        {
+            crate::dml_front::refuse_explicit_default(
+                self.context_provider,
+                table_name,
+                || crate::dml_front::rows_write_default(&values.rows),
+            )?;
+        }
         // An INSERT without a column list writes every column of its target,
         // which the view-write resolution is told by name. The target's
         // source read for them is the one the INSERT is planned over when no
@@ -5747,12 +5648,13 @@ impl SqlToRel<'_> {
         // An insert into an automatically updatable view retargets onto its
         // base relation, with the column list materialized so the base
         // relation's own defaults fill the unwritten columns. The rows a rule
-        // reads are the view's own.
-        if !rule.plans_rows()
+        // reads are those of the relation it is on.
+        if !rule.plans_named_rows()
             && let Some(view_target) = self.context_provider.resolve_dml_view_target(
                 table_name,
                 DmlViewEvent::Insert,
                 written_columns,
+                rule.rows_of(),
             )?
         {
             // A host whose INSERT targets every column writes every view
@@ -5768,6 +5670,7 @@ impl SqlToRel<'_> {
                 &view_target,
                 table_name,
                 columns,
+                column_targets,
                 source_width,
                 returning.map(|returning| returning.items),
             )
@@ -5788,6 +5691,9 @@ impl SqlToRel<'_> {
                 rule,
                 outer_planner_context,
             )?;
+            if rule.plans_rows() {
+                return Ok(plan);
+            }
             let plan = crate::view_dml::stamp_check_options(plan, &view_target)?;
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
@@ -5906,6 +5812,17 @@ impl SqlToRel<'_> {
             columns
         } else {
             &implied_columns
+        };
+        // A view whose triggers or rules take the write has its own defaults,
+        // as one the write passes through does.
+        let own_view_defaults;
+        let view_column_defaults = if view_target.is_some() {
+            view_column_defaults
+        } else {
+            own_view_defaults = self
+                .context_provider
+                .dml_view_defaults(table_source.as_ref())?;
+            own_view_defaults.as_slice()
         };
         let view_default = |name: &str| {
             view_column_defaults
@@ -6420,7 +6337,9 @@ impl SqlToRel<'_> {
             Ok(RuleRowValues::new(Vec::new(), new))
         };
         match rule.mode {
-            DmlRuleMode::Rows => return rule_values(&source)?.rows_over(source),
+            DmlRuleMode::Rows { .. } => {
+                return rule_values(&source)?.rows_over(source);
+            }
             DmlRuleMode::Unclaimed(conditions) => {
                 let values = rule_values(&source)?;
                 source = self.keep_unclaimed_rows(
@@ -6453,7 +6372,7 @@ impl SqlToRel<'_> {
             }
             (false, false, Some(InsertConflict::Clause(conflict))) => {
                 // Convert sqlparser's OnConflict to DataFusion's OnConflict
-                let (planned_conflict, widened_source) = self.plan_on_conflict(
+                InsertOp::WithConflictClause(self.plan_on_conflict(
                     conflict,
                     &table_name,
                     table_alias,
@@ -6461,13 +6380,9 @@ impl SqlToRel<'_> {
                     &table_schema,
                     generated_columns.as_ref(),
                     view_target,
-                    view_column_defaults,
-                    source,
                     outer_planner_context,
                     &mut target_read_columns,
-                )?;
-                source = widened_source;
-                InsertOp::WithConflictClause(planned_conflict)
+                )?)
             }
             (true, _, Some(_)) => {
                 refusal_err!("0A000", "ON CONFLICT clause cannot be used with INSERT OVERWRITE")?
@@ -6534,68 +6449,29 @@ impl SqlToRel<'_> {
             let bound = self.bind_returning(&scope, returning, outer_planner_context)?;
             target_select_rights = target_select_rights
                 .and(bound.record_target_reads(&row_relation, &mut target_read_columns)?);
-            let written_row =
-                written_row_schema(source.schema(), table_source.schema().as_ref())?;
-            let labels = bound.labels;
-            let (exprs, schema) = match view_target {
-                Some(target) if !bound.dual_image => {
-                    let exprs = substitute_bound_view_returning(
-                        bound.exprs,
-                        &binding,
-                        target,
-                        &row_relation,
-                        source.schema(),
-                        target_width,
-                    )?;
-                    returning_output(
-                        exprs,
-                        &labels,
-                        &written_row,
-                        source.schema().metadata().clone(),
-                    )?
-                }
-                _ => {
-                    let view_reads = view_target
-                        .map(|target| {
-                            view_row_reads(target, source.schema(), target_width)
-                        })
-                        .transpose()?;
-                    let mut reads = ReturningReads::new(
-                        &scope,
-                        &bound.rows,
-                        bound.dual_image,
-                        &table_schema,
-                        Some(&written_row),
-                        view_reads,
-                        None,
-                        0,
-                    )?;
-                    let exprs = bound
-                        .exprs
-                        .into_iter()
-                        .map(|expr| reads.read_item(expr))
-                        .collect::<Result<Vec<_>>>()?;
-                    if bound.dual_image {
-                        let context = reads.dml_context(source.schema(), target_width)?;
-                        let output = returning_output(
-                            exprs,
-                            &labels,
-                            context.eval_schema(),
-                            source.schema().metadata().clone(),
-                        )?;
-                        returning_context = Some(context);
-                        output
-                    } else {
-                        returning_output(
-                            exprs,
-                            &labels,
-                            &written_row,
-                            source.schema().metadata().clone(),
-                        )?
-                    }
-                }
-            };
-            returning_col_names = Some(labels);
+            let mut reads = ReturningReads::new(
+                &scope,
+                &bound.rows,
+                bound.dual_image,
+                &table_schema,
+                view_target.map(view_row_reads),
+                None,
+            )?;
+            let exprs = bound
+                .exprs
+                .into_iter()
+                .map(|expr| reads.read_item(expr))
+                .collect::<Result<Vec<_>>>()?;
+            let (row, context) =
+                reads.dml_row(source.schema(), table_source.schema().as_ref())?;
+            let (exprs, schema) = returning_output(
+                exprs,
+                &bound.labels,
+                &row,
+                source.schema().metadata().clone(),
+            )?;
+            returning_context = context;
+            returning_col_names = Some(bound.labels);
             returning_exprs = Some(exprs);
             returning_output_schema = Some(schema);
         }
@@ -6609,6 +6485,18 @@ impl SqlToRel<'_> {
         );
         dml.target_read_columns = Some(target_read_columns);
         if records_target_columns {
+            dml.named_columns = Some(if columns.is_empty() {
+                positional_columns
+                    .iter()
+                    .take(source_width)
+                    .cloned()
+                    .collect()
+            } else {
+                columns
+                    .iter()
+                    .map(|column| self.ident_normalizer.normalize(column.clone()))
+                    .collect()
+            });
             dml = dml.with_target_columns(target_col_names);
         }
         if let Some(ret_cols) = returning_col_names {
@@ -6631,13 +6519,12 @@ impl SqlToRel<'_> {
     ///
     /// For DO UPDATE SET expressions, we need to plan them in a context that includes
     /// both the target table columns and the EXCLUDED pseudo-table (which contains
-    /// the values that would have been inserted).
-    /// Plan an `ON CONFLICT` clause against the INSERT `source`. A DO UPDATE
-    /// sub-select is computed on the source, which comes back widened by one
-    /// column per sub-select. The clause of an INSERT through a view
-    /// (`view_target`) names the view's columns, in both rows it reads and in
-    /// the key it infers; `view_column_defaults` are the view's own defaults,
-    /// keyed by base column.
+    /// the values that would have been inserted). A sub-select in one reads
+    /// those two rows through outer references, and stays where it is written:
+    /// it is evaluated for a row that conflicts and for no other.
+    ///
+    /// The clause of an INSERT through a view (`view_target`) names the view's
+    /// columns, in both rows it reads and in the key it infers.
     #[expect(clippy::too_many_arguments)]
     fn plan_on_conflict(
         &self,
@@ -6648,12 +6535,9 @@ impl SqlToRel<'_> {
         table_schema: &DFSchema,
         generated_columns: Option<&DmlGeneratedColumns>,
         view_target: Option<&ViewDmlTarget>,
-        view_column_defaults: &[(String, BoundSqlExpression)],
-        source: LogicalPlan,
         planner_context: &mut PlannerContext,
         target_read_columns: &mut Vec<String>,
-    ) -> Result<(OnConflict, LogicalPlan)> {
-        let mut source = source;
+    ) -> Result<OnConflict> {
         // The name the clause reads the target row under. `INSERT INTO t AS
         // alias` renames the target for the whole statement, so
         // `alias.column` resolves and `t.column` deliberately does not.
@@ -6664,6 +6548,23 @@ impl SqlToRel<'_> {
             (None, Some(target)) => TableReference::bare(target.view_name.as_str()),
             (None, None) => TableReference::bare(table_name.table()),
         };
+        // PostgreSQL looks a constraint up among those of the relation the
+        // statement names, before it reads the action. A view has none.
+        let constraint = match &conflict.conflict_target {
+            Some(ast::ConflictTarget::OnConstraint(name)) => {
+                Some(arbiter_constraint(name)?)
+            }
+            _ => None,
+        };
+        if let (Some(constraint), Some(view)) = (constraint, view_target)
+            && view.defaults.is_some()
+        {
+            return refusal_err!(
+                "42704",
+                "constraint \"{constraint}\" for table \"{}\" does not exist",
+                view.view_name
+            );
+        }
         // Plan the action
         let action = match &conflict.action {
             SqlOnConflictAction::DoNothing => OnConflictAction::DoNothing,
@@ -6712,9 +6613,9 @@ impl SqlToRel<'_> {
                     _ => None,
                 };
                 let clause_schema = view_schema.as_ref().unwrap_or(&combined_schema);
-                let mut bind = |written: &SQLExpr| -> Result<Expr> {
+                let mut bind = |written: Written<'_>| -> Result<Expr> {
                     let expr =
-                        self.sql_to_expr_ref(written, clause_schema, planner_context)?;
+                        self.written_to_expr(written, clause_schema, planner_context)?;
                     let mut using_columns = HashSet::new();
                     expr_to_columns(&expr, &mut using_columns)?;
                     let expr = normalize_col_with_schemas_and_ambiguity_check(
@@ -6752,7 +6653,10 @@ impl SqlToRel<'_> {
                     )
                 };
 
-                let set_columns = self.set_list_columns(
+                let SetList {
+                    columns: set_columns,
+                    rows: set_rows,
+                } = self.set_list_columns(
                     &do_update.assignments,
                     &SetTarget {
                         relation: &table_ref,
@@ -6763,6 +6667,10 @@ impl SqlToRel<'_> {
                     },
                     clause_schema,
                 )?;
+                let set_rows = set_rows
+                    .into_iter()
+                    .map(|row| bind(Written::Row(row)))
+                    .collect::<Result<Vec<_>>>()?;
                 let mut assignments = Vec::with_capacity(set_columns.len());
                 for SetColumn { field, value } in set_columns {
                     let target = field.name().clone();
@@ -6783,19 +6691,22 @@ impl SqlToRel<'_> {
                         continue;
                     }
                     let value = match value {
-                        SetValue::Whole(_) if is_default => {
-                            let view_default = view_column_defaults
-                                .iter()
-                                .find(|(column, _)| *column == target)
-                                .map(|(_, expression)| expression.expression().clone());
-                            self.updated_column_default(
+                        SetValue::Whole(_) if is_default => self
+                            .updated_column_default(
                                 &target,
-                                view_default,
+                                &[],
                                 generated_columns,
                                 table_source.as_ref(),
-                            )?
+                            )?,
+                        SetValue::OfView(default) => {
+                            self.context_provider.bind_column_default(default)?
                         }
-                        SetValue::Whole(value) => bind(&value)?,
+                        SetValue::Whole(value) => self.set_item_value(
+                            &value,
+                            &set_rows,
+                            &combined_schema,
+                            &mut bind,
+                        )?,
                         // Each part is stored in the value the ones before it
                         // left, starting from the stored row's.
                         SetValue::Parts(parts) => {
@@ -6804,14 +6715,19 @@ impl SqlToRel<'_> {
                                 target.as_str(),
                             ));
                             for (path, value) in parts {
-                                let value = bind(&value)?;
+                                let value = self.set_item_value(
+                                    &value,
+                                    &set_rows,
+                                    &combined_schema,
+                                    &mut bind,
+                                )?;
                                 stored = self.plan_assigned_part(
                                     stored,
                                     Arc::clone(&field),
                                     &path,
                                     value,
                                     &combined_schema,
-                                    &mut bind,
+                                    &mut |step: &SQLExpr| bind(Written::Expr(step)),
                                 )?;
                             }
                             stored
@@ -6881,75 +6797,31 @@ impl SqlToRel<'_> {
                 // Plan the optional WHERE clause
                 let selection = match &do_update.selection {
                     Some(selection) => Some(self.plan_condition_expr(
-                        bind(selection)?,
+                        bind(Written::Expr(selection))?,
                         "WHERE",
                         &combined_schema,
                     )?),
                     None => None,
                 };
 
-                // A sub-select is computed on the INSERT source and read back
-                // as a column of EXCLUDED.
-                let mut hoisted = Vec::new();
-                let assignments = assignments
-                    .into_iter()
-                    .map(|assignment| {
-                        Ok(ConflictAssignment {
-                            target: assignment.target,
-                            value: hoist_conflict_subqueries(
-                                assignment.value,
-                                &table_ref,
-                                &excluded_ref,
-                                &mut hoisted,
-                            )?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let selection = selection
-                    .map(|selection| {
-                        hoist_conflict_subqueries(
-                            selection,
-                            &table_ref,
-                            &excluded_ref,
-                            &mut hoisted,
-                        )
-                    })
-                    .transpose()?;
-                if !hoisted.is_empty() {
-                    let mut exprs: Vec<Expr> = source
-                        .schema()
-                        .iter()
-                        .map(|(qualifier, field)| {
-                            Expr::Column(Column::from((qualifier, field)))
-                        })
-                        .collect();
-                    exprs.extend(hoisted);
-                    source = project(source, exprs)?;
-                }
-
                 // The alias named the target row while the clause was being
                 // read; downstream consumers know the row by the relation it
                 // belongs to, so restate the planned references under that name.
-                let assignments = assignments
-                    .into_iter()
-                    .map(|assignment| {
-                        Ok(ConflictAssignment {
-                            target: assignment.target,
-                            value: rename_column_qualifier(
-                                assignment.value,
-                                &table_ref,
-                                table_name.table(),
-                            )?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let selection = selection
-                    .map(|selection| {
-                        rename_column_qualifier(selection, &table_ref, table_name.table())
-                    })
-                    .transpose()?;
-
-                OnConflictAction::DoUpdate(DoUpdateAction::new(assignments, selection))
+                let action = DoUpdateAction::new(assignments, selection);
+                OnConflictAction::DoUpdate(if table_ref.table() == table_name.table() {
+                    action
+                } else {
+                    let renamed = RenamedRow {
+                        from: &table_ref,
+                        to: TableReference::bare(table_name.table()),
+                        columns: &qualified_table_schema,
+                    };
+                    action
+                        .map_expressions(|expr| {
+                            rewrite_row_reads(expr, &renamed).map(Transformed::yes)
+                        })?
+                        .data
+                })
             }
         };
 
@@ -6963,23 +6835,8 @@ impl SqlToRel<'_> {
                 planner_context,
                 target_read_columns,
             )?),
-            Some(ast::ConflictTarget::OnConstraint(name)) => {
-                // PostgreSQL's grammar takes a bare `name` here, so a qualified
-                // name is a syntax error. The target is the constraint's catalog
-                // spelling, never the quoted display of the name.
-                let Some(ident) = (match name.0.as_slice() {
-                    [part] => part.as_ident(),
-                    _ => None,
-                }) else {
-                    return Err(sqlstate_datafusion_err(
-                        "42601",
-                        format!(
-                            "ON CONFLICT ON CONSTRAINT takes an unqualified constraint name, not {name}"
-                        ),
-                    ));
-                };
-                Some(ConflictTarget::OnConstraint(ident.value.clone()))
-            }
+            Some(ast::ConflictTarget::OnConstraint(_)) => constraint
+                .map(|constraint| ConflictTarget::OnConstraint(constraint.to_string())),
             Some(ast::ConflictTarget::Inference(inference)) => Some(self.infer_arbiters(
                 inference
                     .elements
@@ -6994,7 +6851,7 @@ impl SqlToRel<'_> {
             )?),
         };
 
-        Ok((OnConflict::new(conflict_target, action), source))
+        Ok(OnConflict::new(conflict_target, action))
     }
 
     /// The unique indexes of `table_source` that an inference clause of
@@ -7090,9 +6947,49 @@ impl SqlToRel<'_> {
         conflict: Option<InsertConflict<'_>>,
         returning: Option<ReturningList<'_>>,
         table_alias: Option<&Ident>,
+        view_column_defaults: &[(String, BoundSqlExpression)],
+        view_target: Option<&ViewDmlTarget>,
         rule: DmlRulePlanning<'_>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        // The row names no column of a view, so the base relation's row is one
+        // of defaults, those of the view's columns before its own.
+        if !rule.plans_named_rows()
+            && let Some(view_target) = self.context_provider.resolve_dml_view_target(
+                &table_name,
+                DmlViewEvent::Insert,
+                columns,
+                rule.rows_of(),
+            )?
+        {
+            let rewritten = crate::view_dml::rewrite_insert(
+                &view_target,
+                &table_name,
+                columns,
+                None,
+                Some(0),
+                returning.map(|returning| returning.items),
+            )
+            .map_err(|failure| self.view_write_refusal(failure, &view_target))?;
+            let plan = self.insert_default_values_to_plan(
+                rewritten.table,
+                &rewritten.columns,
+                overwrite,
+                replace_into,
+                conflict,
+                rewritten_returning(rewritten.returning.as_deref(), returning),
+                table_alias,
+                &rewritten.column_defaults,
+                Some(&view_target),
+                rule,
+                planner_context,
+            )?;
+            if rule.plans_rows() {
+                return Ok(plan);
+            }
+            let plan = crate::view_dml::stamp_check_options(plan, &view_target)?;
+            return crate::view_dml::stamp_base_source(plan, &view_target);
+        }
         // Do a table lookup to verify the table exists
         let table_name = self.object_name_to_table_reference(table_name)?;
         let table_source = self.context_provider.get_table_source(table_name.clone())?;
@@ -7160,7 +7057,7 @@ impl SqlToRel<'_> {
         parts.push(Ident::with_quote('"', table_name.table()));
         let object_name = ObjectName::from(parts);
 
-        self.insert_to_plan_ref(
+        let mut plan = self.insert_to_plan_ref(
             &object_name,
             columns,
             None,
@@ -7171,11 +7068,18 @@ impl SqlToRel<'_> {
             returning,
             table_alias,
             None,
-            &[],
-            None,
+            view_column_defaults,
+            view_target,
             rule,
             planner_context,
-        )
+        )?;
+        // The row says DEFAULT for every column, and names none.
+        if columns.is_empty()
+            && let LogicalPlan::Dml(dml) = &mut plan
+        {
+            dml.named_columns = Some(Vec::new());
+        }
+        Ok(plan)
     }
 
     fn show_columns_to_plan(
@@ -7357,6 +7261,23 @@ pub(crate) fn unknown_target_column(
     sqlstate_datafusion_err("42703", message).with_diagnostic(diagnostic)
 }
 
+/// The constraint `ON CONFLICT ON CONSTRAINT name` names, in its catalog
+/// spelling, never the quoted display of the name. PostgreSQL's grammar takes
+/// a bare `name` here, so a qualified name is a syntax error.
+fn arbiter_constraint(name: &ObjectName) -> Result<&str> {
+    let constraint = match name.0.as_slice() {
+        [part] => part.as_ident(),
+        _ => None,
+    };
+    match constraint {
+        Some(constraint) => Ok(constraint.value.as_str()),
+        None => refusal_err!(
+            "42601",
+            "ON CONFLICT ON CONSTRAINT takes an unqualified constraint name, not {name}"
+        ),
+    }
+}
+
 /// PostgreSQL's refusal of a target column an INSERT lists again
 /// (`checkInsertTargets`), reported where it is repeated.
 fn repeated_target_column(column: &str, reference_span: Option<Span>) -> DataFusionError {
@@ -7376,144 +7297,4 @@ fn check_insert_width(
         return Ok(());
     }
     Err(provider.insert_width_error(source_width, target_width))
-}
-
-/// A sub-select in a DO UPDATE assignment or WHERE is computed on the INSERT
-/// source, where it plans like any other sub-select: it becomes a column of
-/// the source row after the table's own, and the conflict clause reads it
-/// back as a column of `EXCLUDED`. Its references to `EXCLUDED` are the
-/// source row's columns. A reference to the conflicting target row cannot be
-/// computed before the conflict is found and is refused.
-fn hoist_conflict_subqueries(
-    expr: Expr,
-    target: &TableReference,
-    excluded: &TableReference,
-    hoisted: &mut Vec<Expr>,
-) -> Result<Expr> {
-    expr.transform_down(|node| {
-        if node.subquery().is_none() {
-            return Ok(Transformed::no(node));
-        }
-        let name = format!("{CONFLICT_SOURCE_COLUMN_PREFIX}{}", hoisted.len());
-        let computed = excluded_refs_to_source(node, target, excluded)?;
-        hoisted.push(computed.alias(&name));
-        Ok(Transformed::new(
-            Expr::Column(Column::new(Some(excluded.clone()), name)),
-            true,
-            TreeNodeRecursion::Jump,
-        ))
-    })
-    .map(|transformed| transformed.data)
-}
-
-fn excluded_refs_to_source(
-    expr: Expr,
-    target: &TableReference,
-    excluded: &TableReference,
-) -> Result<Expr> {
-    expr.transform_down(|node| {
-        Ok(match node {
-            Expr::Column(column) => Transformed::yes(Expr::Column(source_row_column(
-                column, target, excluded,
-            )?)),
-            Expr::ScalarSubquery(subquery) => Transformed::yes(Expr::ScalarSubquery(
-                subquery_refs_to_source(subquery, target, excluded)?,
-            )),
-            Expr::Exists(exists) => Transformed::yes(Expr::Exists(Exists {
-                subquery: subquery_refs_to_source(exists.subquery, target, excluded)?,
-                negated: exists.negated,
-            })),
-            Expr::InSubquery(in_subquery) => {
-                Transformed::yes(Expr::InSubquery(InSubquery {
-                    expr: in_subquery.expr,
-                    subquery: subquery_refs_to_source(
-                        in_subquery.subquery,
-                        target,
-                        excluded,
-                    )?,
-                    negated: in_subquery.negated,
-                }))
-            }
-            Expr::AnyExpr(AnyExpr {
-                expr,
-                op,
-                source: QuantifiedSource::Subquery(subquery),
-            }) => Transformed::yes(Expr::AnyExpr(AnyExpr {
-                expr,
-                op,
-                source: QuantifiedSource::Subquery(subquery_refs_to_source(
-                    subquery, target, excluded,
-                )?),
-            })),
-            Expr::AllExpr(AllExpr {
-                expr,
-                op,
-                source: QuantifiedSource::Subquery(subquery),
-            }) => Transformed::yes(Expr::AllExpr(AllExpr {
-                expr,
-                op,
-                source: QuantifiedSource::Subquery(subquery_refs_to_source(
-                    subquery, target, excluded,
-                )?),
-            })),
-            other => Transformed::no(other),
-        })
-    })
-    .map(|transformed| transformed.data)
-}
-
-fn source_row_column(
-    column: Column,
-    target: &TableReference,
-    excluded: &TableReference,
-) -> Result<Column> {
-    match &column.relation {
-        Some(relation) if relation.resolved_eq(excluded) => {
-            Ok(Column::from_name(column.name))
-        }
-        Some(relation) if relation.resolved_eq(target) => not_impl_err!(
-            "ON CONFLICT DO UPDATE sub-select referencing the conflicting row is not supported"
-        ),
-        _ => Ok(column),
-    }
-}
-
-fn subquery_refs_to_source(
-    subquery: Subquery,
-    target: &TableReference,
-    excluded: &TableReference,
-) -> Result<Subquery> {
-    let outer_ref_columns = subquery
-        .outer_ref_columns
-        .into_iter()
-        .map(|expr| match expr {
-            Expr::OuterReferenceColumn(field, column) => Ok(Expr::OuterReferenceColumn(
-                field,
-                source_row_column(column, target, excluded)?,
-            )),
-            other => Ok(other),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let plan = Arc::unwrap_or_clone(subquery.subquery)
-        .transform_down_with_subqueries(|plan| {
-            plan.map_expressions(|expr| {
-                expr.transform(|expr| {
-                    Ok(match expr {
-                        Expr::OuterReferenceColumn(field, column) => {
-                            Transformed::yes(Expr::OuterReferenceColumn(
-                                field,
-                                source_row_column(column, target, excluded)?,
-                            ))
-                        }
-                        other => Transformed::no(other),
-                    })
-                })
-            })
-        })?
-        .data;
-    Ok(Subquery {
-        subquery: Arc::new(plan),
-        outer_ref_columns,
-        spans: subquery.spans,
-    })
 }
