@@ -67,6 +67,12 @@ pub enum Constraint {
     /// Columns with the given indices form a composite primary key (they are
     /// jointly unique and not nullable):
     PrimaryKey(Vec<usize>),
+    /// Columns with the given indices form the composite primary key of a table
+    /// whose rows, as they are read, include rows of tables that inherit from
+    /// it. The key does not cover those: a value of it can occur in any number
+    /// of rows, with other values beside it. A query that groups by the key can
+    /// still select the other columns of the table, as in PostgreSQL.
+    ParentKey(Vec<usize>),
     /// Columns with the given indices form a composite unique key:
     Unique {
         /// Column indices that form the unique key
@@ -148,6 +154,12 @@ impl Constraints {
                         // Only keep the constraint if all columns are preserved:
                         (new_indices.len() == indices.len())
                             .then_some(Constraint::PrimaryKey(new_indices))
+                    }
+                    Constraint::ParentKey(indices) => {
+                        let new_indices =
+                            update_elements_with_matching_indices(indices, proj_indices);
+                        (new_indices.len() == indices.len())
+                            .then_some(Constraint::ParentKey(new_indices))
                     }
                     Constraint::Unique {
                         columns,
@@ -247,6 +259,11 @@ pub struct FunctionalDependence {
 pub enum Dependency {
     Single, // A determinant key may occur only once.
     Multi,  // A determinant key may occur multiple times (in multiple rows).
+    /// The key of [`Constraint::ParentKey`]: a determinant by declaration
+    /// alone. A GROUP BY of it can return the dependent columns, and nothing
+    /// about the rows follows from it: rows with one determinant can differ in
+    /// the dependent columns.
+    Declared,
 }
 
 impl FunctionalDependence {
@@ -302,19 +319,16 @@ impl FunctionalDependencies {
                     // All the field indices are associated with the whole table
                     // since we are dealing with table level constraints:
                     let dependency = match constraint {
+                        // As primary keys are guaranteed to be unique, set the
+                        // functional dependency mode to `Dependency::Single`:
                         Constraint::PrimaryKey(indices) => {
-                            Some(FunctionalDependence::new(
-                                indices.to_vec(),
-                                (0..n_field).collect::<Vec<_>>(),
-                                false,
-                            ))
+                            Some((indices, false, Dependency::Single))
+                        }
+                        Constraint::ParentKey(indices) => {
+                            Some((indices, false, Dependency::Declared))
                         }
                         Constraint::Unique { columns, .. } => {
-                            Some(FunctionalDependence::new(
-                                columns.to_vec(),
-                                (0..n_field).collect::<Vec<_>>(),
-                                true,
-                            ))
+                            Some((columns, true, Dependency::Single))
                         }
                         // Foreign keys don't create functional dependencies
                         // as they reference another table
@@ -323,9 +337,11 @@ impl FunctionalDependencies {
                         // as they only enforce data validity, not uniqueness
                         Constraint::Check { .. } => None,
                     };
-                    // As primary keys are guaranteed to be unique, set the
-                    // functional dependency mode to `Dependency::Single`:
-                    dependency.map(|d| d.with_mode(Dependency::Single))
+                    dependency.map(|(indices, nullable, mode)| {
+                        let all_fields = (0..n_field).collect();
+                        FunctionalDependence::new(indices.clone(), all_fields, nullable)
+                            .with_mode(mode)
+                    })
                 })
                 .collect::<Vec<_>>();
             Self::new(dependencies)
@@ -335,8 +351,14 @@ impl FunctionalDependencies {
         }
     }
 
-    pub fn with_dependency(mut self, mode: Dependency) -> Self {
-        self.deps.iter_mut().for_each(|item| item.mode = mode);
+    /// These dependencies for rows in which a determinant key may occur in
+    /// multiple rows, as a join or an unnesting leaves them.
+    pub fn with_repeated_keys(mut self) -> Self {
+        for dependence in &mut self.deps {
+            if dependence.mode == Dependency::Single {
+                dependence.mode = Dependency::Multi;
+            }
+        }
         self
     }
 
@@ -448,10 +470,8 @@ impl FunctionalDependencies {
                 right_func_dependencies.add_offset(left_cols_len);
 
                 // Result may have multiple values, update the dependency mode:
-                left_func_dependencies =
-                    left_func_dependencies.with_dependency(Dependency::Multi);
-                right_func_dependencies =
-                    right_func_dependencies.with_dependency(Dependency::Multi);
+                left_func_dependencies = left_func_dependencies.with_repeated_keys();
+                right_func_dependencies = right_func_dependencies.with_repeated_keys();
 
                 if *join_type == JoinType::Left {
                     // Downgrade the right side, since it may have additional NULL values:
@@ -514,6 +534,16 @@ impl FunctionalDependencies {
     }
 }
 
+impl FunctionalDependencies {
+    /// The dependencies that the rows keep to: all but the
+    /// [`Dependency::Declared`] ones.
+    fn holding(&self) -> impl Iterator<Item = &FunctionalDependence> {
+        self.deps
+            .iter()
+            .filter(|dependence| dependence.mode != Dependency::Declared)
+    }
+}
+
 impl Deref for FunctionalDependencies {
     type Target = [FunctionalDependence];
 
@@ -540,7 +570,7 @@ pub fn aggregate_functional_dependencies(
         nullable,
         mode,
         ..
-    } in &func_dependencies.deps
+    } in func_dependencies.holding()
     {
         // Keep source indices in a `HashSet` to prevent duplicate entries:
         let mut new_source_indices = vec![];
@@ -559,10 +589,8 @@ pub fn aggregate_functional_dependencies(
                 new_source_field_names.push(group_by_expr_name.clone());
             }
         }
-        let new_target_indices = get_target_functional_dependencies(
-            aggr_input_schema,
-            &new_source_field_names,
-        );
+        let new_target_indices =
+            determined_indices(aggr_input_schema, &new_source_field_names);
         // The GROUP BY expressions the determinant determines: those that
         // are columns it determined of the aggregate's input.
         let determined_groups = group_by_expr_names
@@ -639,20 +667,40 @@ pub fn aggregate_functional_dependencies(
     FunctionalDependencies::new(aggregate_func_dependencies)
 }
 
-/// Returns target indices, for the determinant keys that are inside
-/// group by expressions.
+/// Returns the columns of `schema` that a GROUP BY of `group_by_expr_names` can
+/// return beside them: the target indices of the determinant keys that are
+/// inside group by expressions, a [`Dependency::Declared`] one included.
 pub fn get_target_functional_dependencies(
     schema: &DFSchema,
     group_by_expr_names: &[String],
 ) -> Option<Vec<usize>> {
+    let dependencies = schema.functional_dependencies().iter();
+    target_indices_of(dependencies, schema, group_by_expr_names)
+}
+
+/// Returns the columns of `schema` whose values the values of
+/// `group_by_expr_names` determine: the target indices of the determinant keys
+/// that are inside them and that the rows keep to.
+pub fn determined_indices(
+    schema: &DFSchema,
+    group_by_expr_names: &[String],
+) -> Option<Vec<usize>> {
+    let dependencies = schema.functional_dependencies().holding();
+    target_indices_of(dependencies, schema, group_by_expr_names)
+}
+
+fn target_indices_of<'a>(
+    dependencies: impl Iterator<Item = &'a FunctionalDependence>,
+    schema: &DFSchema,
+    group_by_expr_names: &[String],
+) -> Option<Vec<usize>> {
     let mut combined_target_indices = HashSet::new();
-    let dependencies = schema.functional_dependencies();
     let field_names = schema.field_names();
     for FunctionalDependence {
         source_indices,
         target_indices,
         ..
-    } in &dependencies.deps
+    } in dependencies
     {
         let source_key_names = source_indices
             .iter()
@@ -697,7 +745,7 @@ pub fn get_required_group_by_exprs_indices(
         source_indices,
         target_indices,
         ..
-    } in &dependencies.deps
+    } in dependencies.holding()
     {
         if source_indices
             .iter()
@@ -814,6 +862,41 @@ mod tests {
                     .with_mode(Dependency::Single),
             ]
         );
+    }
+
+    /// The key of a table that other tables inherit from tells what a GROUP BY
+    /// of it can return, and tells nothing about the rows.
+    #[test]
+    fn a_key_that_inheriting_tables_do_not_have_determines_nothing() {
+        let constraints = Constraints::new_unverified(vec![Constraint::ParentKey(vec![0])]);
+        let dependencies = FunctionalDependencies::new_from_constraints(Some(&constraints), 3);
+        let schema = grouped(&["k", "a", "c"])
+            .with_functional_dependencies(dependencies)
+            .unwrap();
+        let by = names(&["k", "a"]);
+        assert_eq!(
+            get_target_functional_dependencies(&schema, &names(&["k"])),
+            Some(vec![0, 1, 2])
+        );
+        assert_eq!(determined_indices(&schema, &names(&["k"])), None);
+        assert_eq!(
+            get_required_group_by_exprs_indices(&schema, &by),
+            Some(vec![0, 1])
+        );
+        let groups = aggregate_functional_dependencies(&schema, &by, &grouped(&["k", "a"]));
+        assert_eq!(
+            groups.deps,
+            vec![
+                FunctionalDependence::new(vec![0, 1], vec![0, 1], true)
+                    .with_mode(Dependency::Single),
+            ]
+        );
+        let joined = schema.functional_dependencies().join(
+            &FunctionalDependencies::empty(),
+            &JoinType::Inner,
+            3,
+        );
+        assert_eq!(joined.deps[0].mode, Dependency::Declared);
     }
 
     #[test]

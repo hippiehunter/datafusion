@@ -5560,8 +5560,22 @@ impl Unnest {
 
         let metadata = input_schema.metadata().clone();
         let df_schema = DFSchema::new_with_metadata(fields, metadata)?;
-        // We can use the existing functional dependencies:
-        let deps = input_schema.functional_dependencies().clone();
+        // A row of the input is repeated for each of its elements, so its keys
+        // still determine the columns that are not unnested, and are keys no
+        // more.
+        let kept_columns = dependency_indices
+            .iter()
+            .map(|&index| match indices_to_unnest.contains_key(&index) {
+                true => usize::MAX,
+                false => index,
+            })
+            .take(df_schema.fields().len() - usize::from(options.with_ordinality))
+            .collect::<Vec<_>>();
+        let deps = input_schema
+            .functional_dependencies()
+            .clone()
+            .with_repeated_keys()
+            .project_functional_dependencies(&kept_columns, df_schema.fields().len());
         let schema = Arc::new(df_schema.with_functional_dependencies(deps)?);
 
         Ok(Unnest {
@@ -5743,6 +5757,39 @@ mod tests {
             .map(|dependence| dependence.source_indices.clone())
             .collect::<Vec<_>>();
         assert_eq!(sources, vec![vec![1]]);
+        Ok(())
+    }
+
+    /// An unnested row has the key of the row it is made of, which more rows
+    /// can have: the key determines the columns beside it and is unique no more.
+    #[test]
+    fn a_key_is_repeated_by_an_unnest() -> Result<()> {
+        let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
+        let schema = Schema::new(vec![
+            Field::new("l", list, true),
+            Field::new("id", DataType::Int32, false),
+            Field::new("state", DataType::Utf8, false),
+        ]);
+        let unnested = table_scan(Some("t"), &schema, None)?
+            .aggregate(vec![col("id")], Vec::<Expr>::new())?
+            .build()?;
+        assert_eq!(
+            unnested.schema().functional_dependencies()[0].mode,
+            Dependency::Single
+        );
+        let keyed = LogicalPlanBuilder::from(unnested)
+            .project(vec![
+                Expr::Literal(ScalarValue::new_null_list(DataType::Int32, true, 1), None)
+                    .alias("l"),
+                col("id"),
+            ])?
+            .unnest_column("l")?
+            .build()?;
+        let dependencies = keyed.schema().functional_dependencies();
+        assert_eq!(dependencies.len(), 1);
+        assert_eq!(dependencies[0].source_indices, vec![1]);
+        assert_eq!(dependencies[0].target_indices, vec![1]);
+        assert_eq!(dependencies[0].mode, Dependency::Multi);
         Ok(())
     }
 

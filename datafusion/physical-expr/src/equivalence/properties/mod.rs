@@ -770,6 +770,8 @@ impl EquivalenceProperties {
                         })
                     })
             }
+            // Rows with one value of the key can differ in the rest
+            Constraint::ParentKey(_) => false,
             // Foreign keys don't affect sort order satisfaction
             Constraint::ForeignKey { .. } => false,
             // Check constraints don't affect sort order satisfaction
@@ -854,6 +856,8 @@ impl EquivalenceProperties {
                         })
                     })
             }
+            // Rows with one value of the key can differ in the rest
+            Constraint::ParentKey(_) => false,
             // Foreign keys don't affect sort requirements satisfaction
             Constraint::ForeignKey { .. } => false,
             // Check constraints don't affect sort requirements satisfaction

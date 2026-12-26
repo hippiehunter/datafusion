@@ -419,6 +419,12 @@ fn rebase_create_table_like_constraints(
                         .map(|column| column + field_offset)
                         .collect(),
                 ),
+                Constraint::ParentKey(columns) => Constraint::ParentKey(
+                    columns
+                        .into_iter()
+                        .map(|column| column + field_offset)
+                        .collect(),
+                ),
                 Constraint::Unique {
                     columns,
                     nulls_distinct,

@@ -60,7 +60,7 @@ use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, DataFusionSqlStateError, NullEquality,
     Result, ScalarValue,
-    TableReference, ToDFSchema, UnnestOptions, 
+    TableReference, ToDFSchema, UnnestOptions, determined_indices,
     get_target_functional_dependencies, internal_datafusion_err, is_junk_column_metadata,
     plan_datafusion_err, plan_err, sqlstate_datafusion_err_with_hint,
 };
@@ -2125,7 +2125,9 @@ fn grouping_dependents(
             .map(|expr| expr.schema_name().to_string())
             .collect::<Vec<_>>()
     };
-    let determined = |set: &[Expr]| {
+    let determined =
+        |set: &[Expr]| determined_indices(schema, &names(set)).unwrap_or_default();
+    let selectable = |set: &[Expr]| {
         get_target_functional_dependencies(schema, &names(set)).unwrap_or_default()
     };
     let is_candidate = |index: usize, grouped: &[String]| {
@@ -2143,7 +2145,7 @@ fn grouping_dependents(
     let [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] = group_expr.as_slice()
     else {
         let grouped = names(&group_expr);
-        let dependents = determined(&group_expr)
+        let dependents = selectable(&group_expr)
             .into_iter()
             .filter(|&index| is_candidate(index, &grouped))
             .map(column)
@@ -2154,18 +2156,24 @@ fn grouping_dependents(
     // A column the query groups by in some set keeps that status in each of
     // them: it is what tells the sets apart, and `GROUPING()` reports it.
     let grouped = names(&sets.concat());
-    let of_sets = sets
-        .iter()
-        .map(|set| {
-            determined(set)
-                .into_iter()
-                .filter(|&index| is_candidate(index, &grouped))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let in_every_set =
-        |index: usize| of_sets.iter().all(|determined| determined.contains(&index));
-    let dependents = of_sets
+    let candidates_of_sets = |indices: &dyn Fn(&[Expr]) -> Vec<usize>| {
+        sets.iter()
+            .map(|set| {
+                indices(set)
+                    .into_iter()
+                    .filter(|&index| is_candidate(index, &grouped))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let of_sets = candidates_of_sets(&determined);
+    let selectable_of_sets = candidates_of_sets(&selectable);
+    let in_every_set = |index: usize| {
+        selectable_of_sets
+            .iter()
+            .all(|selectable| selectable.contains(&index))
+    };
+    let dependents = selectable_of_sets
         .first()
         .into_iter()
         .flatten()
