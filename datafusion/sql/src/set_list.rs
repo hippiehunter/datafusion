@@ -95,9 +95,17 @@ pub(crate) enum SetValue<'a> {
     /// where that has none: a value the statement gives the column that stores
     /// it, whose own default it does not take.
     OfView(Expr),
-    /// Values of parts of it, each at the fields and subscripts below the
-    /// column that lead to it. They apply in this order, as written.
-    Parts(Vec<(Vec<AccessExpr>, SetItem<'a>)>),
+    /// Values of parts of it. They apply in this order, as written.
+    Parts(Vec<SetPart<'a>>),
+}
+
+/// What a `SET` list stores in a part of a column.
+pub(crate) struct SetPart<'a> {
+    /// The name the list writes the part by.
+    pub(crate) name: &'a ObjectName,
+    /// The fields and subscripts below the column that lead to the part.
+    pub(crate) path: Vec<AccessExpr>,
+    pub(crate) value: SetItem<'a>,
 }
 
 impl SetValue<'_> {
@@ -122,6 +130,9 @@ pub(crate) struct SetTarget<'a> {
     /// The name the statement reads its target row under, which may qualify a
     /// column the list names.
     pub(crate) relation: &'a TableReference,
+    /// Whether the statement gives its target an alias, which `relation` is
+    /// then.
+    pub(crate) aliased: bool,
     /// The relation the statement stores its rows in.
     pub(crate) table: &'a TableReference,
     /// That relation's columns.
@@ -235,7 +246,7 @@ impl SqlToRel<'_> {
         columns: &mut Vec<SetColumn<'a>>,
         names: &mut Vec<String>,
         target: &SetTarget<'_>,
-        name: &ObjectName,
+        name: &'a ObjectName,
         indirection: &[AccessExpr],
         value: SetItem<'a>,
     ) -> Result<()> {
@@ -258,22 +269,51 @@ impl SqlToRel<'_> {
                 let value = match of_view {
                     Some(default) => SetValue::OfView(default),
                     None if path.is_empty() => SetValue::Whole(value),
-                    None => SetValue::Parts(vec![(path, value)]),
+                    None => SetValue::Parts(vec![SetPart { name, path, value }]),
                 };
                 columns.push(SetColumn { field, value });
                 names.push(written);
             }
             Some((SetValue::Parts(parts), _)) if !path.is_empty() => {
-                parts.push((path, value));
+                if parts.iter().any(|part| self.parts_overlap(&part.path, &path))
+                    && let Some(refusal) =
+                        self.context_provider.repeated_assignment_refusal()
+                {
+                    return Err(refusal);
+                }
+                parts.push(SetPart { name, path, value });
             }
             // Two columns of a view can show one of the relation beneath it,
             // which is then the one assigned twice.
-            Some((_, name)) if *name != written => {
-                return multiple_assignments_err(field.name());
+            Some((_, first)) if *first != written => {
+                return self.repeated_column(field.name());
             }
-            Some(_) => return multiple_assignments_err(&written),
+            Some(_) => return self.repeated_column(&written),
         }
         Ok(())
+    }
+
+    /// The refusal of a `SET` list that writes `column` twice.
+    fn repeated_column(&self, column: &str) -> Result<()> {
+        match self.context_provider.repeated_assignment_refusal() {
+            Some(refusal) => Err(refusal),
+            None => multiple_assignments_err(column),
+        }
+    }
+
+    /// Whether one of two paths of fields below a column leads to what the
+    /// other writes, or to a field of it.
+    fn parts_overlap(&self, left: &[AccessExpr], right: &[AccessExpr]) -> bool {
+        left.iter().zip(right).all(|steps| match steps {
+            (
+                AccessExpr::Dot(SQLExpr::Identifier(left)),
+                AccessExpr::Dot(SQLExpr::Identifier(right)),
+            ) => {
+                self.ident_normalizer.normalize(left.clone())
+                    == self.ident_normalizer.normalize(right.clone())
+            }
+            _ => false,
+        })
     }
 
     /// The column `name` names, and the fields below it that the rest of the
@@ -322,6 +362,16 @@ impl SqlToRel<'_> {
             [schema, relation, _, ..] if is_schema(schema) && is_relation(relation) => 2,
             _ => 0,
         };
+        // Oracle reaches a field of a column only through an alias of the
+        // target.
+        if parts.len() > column + 1
+            && !(target.aliased && column == 1)
+            && let Some(refusal) = self
+                .context_provider
+                .unresolved_set_target_refusal(&self.spelled_name(name))
+        {
+            return Err(refusal);
+        }
         let written = parts
             .get(column)
             .map(|ident| spelled(ident))
@@ -332,6 +382,15 @@ impl SqlToRel<'_> {
             .map(|ident| AccessExpr::Dot(SQLExpr::Identifier((*ident).clone())))
             .collect();
         Ok((written, fields))
+    }
+
+    /// The names `name` consists of, as the dialect reads them.
+    pub(crate) fn spelled_name(&self, name: &ObjectName) -> Vec<String> {
+        name.0
+            .iter()
+            .filter_map(|part| part.as_ident())
+            .map(|ident| self.ident_normalizer.normalize(ident.clone()))
+            .collect()
     }
 
     /// The column that stores `written`, the column `name` names: itself, or

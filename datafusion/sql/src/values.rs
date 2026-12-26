@@ -148,6 +148,22 @@ impl SqlToRel<'_> {
             });
         }
 
+        // No row source answers to a column name in an INSERT's one row: every
+        // value of such a name fails to build.
+        if values.rows.len() == 1 && target_schema.is_some() {
+            for expr in rows
+                .iter()
+                .filter(|row| row.input.is_none())
+                .flat_map(|row| &row.exprs)
+            {
+                if expr.exists(|node| Ok(matches!(node, Expr::Column(_))))?
+                    && let Some(refusal) = self.context_provider.inserted_name_refusal()
+                {
+                    return Err(refusal);
+                }
+            }
+        }
+
         let schema = target_schema.unwrap_or_else(|| Arc::clone(&empty_schema));
         if relational {
             let targets = (0..schema.fields().len())

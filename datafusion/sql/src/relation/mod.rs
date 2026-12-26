@@ -1164,6 +1164,20 @@ pub(crate) fn outer_references_of(expr: Expr, schema: &DFSchema) -> Result<Expr>
     .data()
 }
 
+/// [`outer_references_of`] undone: `expr` with every reference to the enclosing
+/// query that names a column of `schema` made that column again.
+pub(crate) fn own_columns_of(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    expr.transform(|expr| match expr {
+        Expr::OuterReferenceColumn(_, column)
+            if schema.qualified_field_from_column(&column).is_ok() =>
+        {
+            Ok(Transformed::yes(Expr::Column(column)))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .data()
+}
+
 /// Whether the query wrote the keyword LATERAL before `factor`.
 fn written_lateral(factor: &TableFactor) -> bool {
     match factor {

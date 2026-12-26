@@ -48,7 +48,7 @@ use crate::planner::{
 };
 use crate::rule_action::{DmlRuleMode, DmlRulePlanning, RuleRowValues, WriteUnderWith};
 use crate::set_list::{
-    SetColumn, SetList, SetTarget, SetValue, Written, part_default_refusal,
+    SetColumn, SetList, SetPart, SetTarget, SetValue, Written, part_default_refusal,
 };
 use crate::utils::{convert_parser_span, normalize_ident};
 use crate::values::is_default_identifier;
@@ -148,10 +148,31 @@ fn object_name_value(name: &ObjectName) -> Result<String> {
         .map(|parts| parts.join("."))
 }
 
-/// The columns an UPDATE's assignments write, as the statement names them:
-/// each assigned column, a tuple's columns, and the column a field or
-/// subscript assignment writes into. `SET ROW = record` names none.
-fn assigned_columns(assignments: &[Assignment]) -> Vec<Ident> {
+/// The columns an UPDATE's assignments write, which a view is judged by before
+/// its columns are known: each assigned column, a tuple's columns, and the
+/// column a field or subscript assignment writes into, each name read past the
+/// target's alias, else its name, where that qualifies it. `SET ROW = record`
+/// names none.
+fn assigned_columns(
+    normalizer: &IdentNormalizer,
+    assignments: &[Assignment],
+    target: &TableFactor,
+) -> Vec<Ident> {
+    let spelled = |ident: &Ident| normalizer.normalize(ident.clone());
+    let (schema, relation) = match target {
+        TableFactor::Table { name, alias, .. } => {
+            let mut names = name.0.iter().rev().filter_map(ast::ObjectNamePart::as_ident);
+            let table = names.next().map(&spelled);
+            match alias {
+                Some(alias) => (None, Some(spelled(&alias.name))),
+                None => (names.next().map(&spelled), table),
+            }
+        }
+        _ => (None, None),
+    };
+    let is_relation = |ident: &Ident| relation.as_ref() == Some(&spelled(ident));
+    let is_schema =
+        |ident: &Ident| schema.as_ref().is_none_or(|schema| *schema == spelled(ident));
     assignments
         .iter()
         .flat_map(|assignment| match &assignment.target {
@@ -161,10 +182,19 @@ fn assigned_columns(assignments: &[Assignment]) -> Vec<Ident> {
             AssignmentTarget::Row(_) => Vec::new(),
         })
         .filter_map(|name| {
-            name.0
-                .last()
-                .and_then(ast::ObjectNamePart::as_ident)
-                .cloned()
+            let parts = name
+                .0
+                .iter()
+                .filter_map(ast::ObjectNamePart::as_ident)
+                .collect::<Vec<_>>();
+            let column = match parts.as_slice() {
+                [relation, _, ..] if is_relation(relation) => 1,
+                [schema, relation, _, ..] if is_schema(schema) && is_relation(relation) => {
+                    2
+                }
+                _ => 0,
+            };
+            parts.get(column).map(|ident| (*ident).clone())
         })
         .collect()
 }
@@ -1564,6 +1594,10 @@ impl SqlToRel<'_> {
             update.selection.as_ref(),
             returning_clause_items(update.returning.as_ref()).filter(|_| plans_returning),
             None,
+            matches!(
+                &update.table.relation,
+                TableFactor::Table { alias: Some(_), .. }
+            ),
             rule,
             planner_context,
         )
@@ -3751,6 +3785,7 @@ impl SqlToRel<'_> {
                     stored = self.plan_assigned_part(
                         stored,
                         Arc::clone(field),
+                        None,
                         path,
                         value,
                         value_schema,
@@ -4005,6 +4040,8 @@ impl SqlToRel<'_> {
                 || crate::dml_front::merge_writes_default(&clauses),
             )?;
         }
+        // Whether the statement as written gives its target an alias.
+        let aliased = matches!(&table, TableFactor::Table { alias: Some(_), .. });
         let view_target = match &table {
             TableFactor::Table { name, .. } => {
                 self.context_provider.resolve_dml_view_target(
@@ -4417,6 +4454,7 @@ impl SqlToRel<'_> {
                         &update_assignments,
                         &SetTarget {
                             relation: &target_relation,
+                            aliased,
                             table: &table_ref,
                             schema: target_plan.schema(),
                             view: view_target.as_ref(),
@@ -4471,7 +4509,7 @@ impl SqlToRel<'_> {
                                     Some(target_relation.clone()),
                                     column.as_str(),
                                 ));
-                                for (path, value) in parts {
+                                for SetPart { name, path, value } in parts {
                                     let value = self.set_item_value(
                                         &value,
                                         &set_rows,
@@ -4481,6 +4519,7 @@ impl SqlToRel<'_> {
                                     stored = self.plan_assigned_part(
                                         stored,
                                         Arc::clone(&field),
+                                        Some(name),
                                         &path,
                                         value,
                                         value_schema,
@@ -4728,6 +4767,7 @@ impl SqlToRel<'_> {
         self.plan_assigned_part(
             base,
             column,
+            None,
             path,
             value,
             schema,
@@ -4736,17 +4776,30 @@ impl SqlToRel<'_> {
     }
 
     /// `base`, a value of `column`, with `value` stored in the part of it that
-    /// `path` leads to. `bind` binds a subscript of the path, which reads the
-    /// row the statement writes, over `schema`.
+    /// `path` leads to. `written` is the name a `SET` list writes the part by,
+    /// `None` for one a column list of an INSERT names. `bind` binds a
+    /// subscript of the path, which reads the row the statement writes, over
+    /// `schema`.
+    #[expect(clippy::too_many_arguments)]
     fn plan_assigned_part(
         &self,
         base: Expr,
         column: FieldRef,
+        written: Option<&ObjectName>,
         path: &[AccessExpr],
         value: Expr,
         schema: &DFSchema,
         bind: &mut dyn FnMut(&SQLExpr) -> Result<Expr>,
     ) -> Result<Expr> {
+        let selects_field = path
+            .iter()
+            .any(|access| matches!(access, AccessExpr::Dot(_)));
+        if selects_field
+            && written.is_none()
+            && let Some(refusal) = self.context_provider.inserted_part_refusal()
+        {
+            return Err(refusal);
+        }
         let mut steps = Vec::with_capacity(path.len());
         for access in path {
             steps.push(match access {
@@ -4783,6 +4836,14 @@ impl SqlToRel<'_> {
                 PlannerResult::Original(original) => target = original,
             }
         }
+        if selects_field
+            && let Some(written) = written
+            && let Some(refusal) = self
+                .context_provider
+                .unresolved_set_target_refusal(&self.spelled_name(written))
+        {
+            return Err(refusal);
+        }
         if let Some(refusal) = self
             .context_provider
             .missing_part_refusal(&target.column, &target.path)
@@ -4804,6 +4865,8 @@ impl SqlToRel<'_> {
         predicate_expr: Option<&SQLExpr>,
         returning: Option<ReturningList<'_>>,
         view_target: Option<&ViewDmlTarget>,
+        // Whether the statement as written gives its target an alias.
+        aliased: bool,
         rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
@@ -4831,7 +4894,7 @@ impl SqlToRel<'_> {
             && let Some(view_target) = self.context_provider.resolve_dml_view_target(
                 name,
                 DmlViewEvent::Update,
-                &assigned_columns(assignments),
+                &assigned_columns(&self.ident_normalizer, assignments, &table.relation),
                 rule.rows_of(),
             )?
         {
@@ -4849,6 +4912,7 @@ impl SqlToRel<'_> {
                 rewritten.predicate.as_ref(),
                 rewritten_returning(rewritten.returning.as_deref(), returning),
                 Some(&view_target),
+                aliased,
                 rule,
                 outer_planner_context,
             )?;
@@ -5035,6 +5099,7 @@ impl SqlToRel<'_> {
             assignments,
             &SetTarget {
                 relation: &read_relation,
+                aliased,
                 table: &table_name,
                 schema: &table_schema,
                 view: view_target,
@@ -5110,7 +5175,7 @@ impl SqlToRel<'_> {
                 let expr = match set_values.remove(field.name()) {
                     Some(SetValue::Parts(parts)) => {
                         let mut stored = stored_column();
-                        for (path, value) in parts {
+                        for SetPart { name, path, value } in parts {
                             let value = self.set_item_value(
                                 &value,
                                 &set_rows,
@@ -5120,6 +5185,7 @@ impl SqlToRel<'_> {
                             stored = self.plan_assigned_part(
                                 stored,
                                 Arc::clone(field),
+                                Some(name),
                                 &path,
                                 value,
                                 source.schema(),
@@ -6693,6 +6759,7 @@ impl SqlToRel<'_> {
                     &do_update.assignments,
                     &SetTarget {
                         relation: &table_ref,
+                        aliased: table_alias.is_some(),
                         table: table_name,
                         schema: table_schema,
                         view: view_target,
@@ -6746,7 +6813,7 @@ impl SqlToRel<'_> {
                                 Some(table_ref.clone()),
                                 target.as_str(),
                             ));
-                            for (path, value) in parts {
+                            for SetPart { name, path, value } in parts {
                                 let value = self.set_item_value(
                                     &value,
                                     &set_rows,
@@ -6756,6 +6823,7 @@ impl SqlToRel<'_> {
                                 stored = self.plan_assigned_part(
                                     stored,
                                     Arc::clone(&field),
+                                    Some(name),
                                     &path,
                                     value,
                                     &combined_schema,

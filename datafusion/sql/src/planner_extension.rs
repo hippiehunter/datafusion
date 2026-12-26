@@ -1167,6 +1167,37 @@ pub trait ContextProvider {
         None
     }
 
+    /// Gantry: the refusal of a dotted name of a `SET` list, `name` being its
+    /// names as the dialect reads them, that reaches no field of a column,
+    /// where the dialect words it by the whole name written and reaches a
+    /// field only through an alias of the target, as Oracle does (ORA-00904).
+    /// `None` reads the field, as PostgreSQL does.
+    fn unresolved_set_target_refusal(&self, _name: &[String]) -> Option<DataFusionError> {
+        None
+    }
+
+    /// Gantry: the refusal of a name in the one row of an INSERT's VALUES that
+    /// names no value, where the dialect words it apart from an unknown name
+    /// elsewhere, as Oracle does (ORA-00984). `None` refuses it as an unknown
+    /// column.
+    fn inserted_name_refusal(&self) -> Option<DataFusionError> {
+        None
+    }
+
+    /// Gantry: the refusal of a column list of an INSERT that names a field of
+    /// a column, where the dialect takes only column names there.
+    fn inserted_part_refusal(&self) -> Option<DataFusionError> {
+        None
+    }
+
+    /// Gantry: the refusal of a `SET` list that assigns a column, or a field
+    /// of one, twice, where the dialect words it itself. `None` refuses a
+    /// column assigned twice as PostgreSQL does, and lets the values of its
+    /// parts apply in turn.
+    fn repeated_assignment_refusal(&self) -> Option<DataFusionError> {
+        None
+    }
+
     /// Gantry: the refusal of a `DEFAULT` that a statement writes for a column
     /// of `table`, the relation it names, where that relation takes none, as
     /// Oracle's views. `None` where the column's default is written.

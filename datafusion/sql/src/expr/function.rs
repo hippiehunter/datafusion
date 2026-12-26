@@ -2496,7 +2496,7 @@ impl SqlToRel<'_> {
         args: Vec<Expr>,
         variadic: bool,
         schema: &DFSchema,
-        definition: Option<&mut FunctionRelationCall>,
+        mut definition: Option<&mut FunctionRelationCall>,
     ) -> Result<Expr> {
         let name = name_parts.join(".");
         let name = name.as_str();
@@ -2510,8 +2510,17 @@ impl SqlToRel<'_> {
                 variadic,
                 &DFSchema::empty(),
                 &[],
-                definition,
+                definition.as_deref_mut(),
             )?;
+        // The provider records the arguments as it was given them. The call
+        // as written stands in the query whose row it multiplies, and reads
+        // that row's columns as its own.
+        if let Some(definition) = definition {
+            definition.args = std::mem::take(&mut definition.args)
+                .into_iter()
+                .map(|arg| crate::relation::own_columns_of(arg, schema))
+                .collect::<Result<Vec<_>>>()?;
+        }
         let plan = match source.get_logical_plan() {
             Some(plan) => plan.into_owned(),
             None => LogicalPlanBuilder::scan(name, source, None)?.build()?,
