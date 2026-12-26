@@ -244,23 +244,26 @@ impl SqlToRel<'_> {
             return Ok(planned);
         }
         crate::utils::check_call_notation(&planned, &arg_names, &arg_spans, schema)?;
-        let signature = self
-            .context_provider
-            .get_function_meta(function_name)
-            .map(|func| func.signature().clone());
-        match signature.as_ref().and_then(|s| s.parameter_names.as_ref()) {
-            Some(param_names) => datafusion_expr::arguments::resolve_function_arguments(
-                param_names,
-                signature
-                    .as_ref()
-                    .and_then(|s| s.parameter_defaults.as_deref()),
-                planned,
-                arg_names,
-            ),
-            None => {
-                refusal_err!("42883", "Function '{function_name}' does not support named arguments")
+        if let Some(function) = self.context_provider.get_function_meta(function_name) {
+            let signature = function.signature();
+            if let Some(param_names) = &signature.parameter_names {
+                return datafusion_expr::arguments::resolve_function_arguments(
+                    param_names,
+                    signature.parameter_defaults.as_deref(),
+                    planned,
+                    arg_names,
+                );
+            }
+            // The members of an overloaded function name their parameters, not
+            // the function.
+            if let Some((_, resolved)) = self
+                .context_provider
+                .plan_named_scalar_function(&function, &planned, &arg_names, schema)?
+            {
+                return Ok(resolved);
             }
         }
+        refusal_err!("42883", "Function '{function_name}' does not support named arguments")
     }
 
     /// Create a `LogicalPlan` that scans the named relation.
