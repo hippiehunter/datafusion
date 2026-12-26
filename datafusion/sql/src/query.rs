@@ -25,6 +25,7 @@ use crate::planner::{PlannerContext, RowLimitingBound, RowLimitingTies, SqlToRel
 use crate::expr::PositionClause;
 use crate::stack::StackGuard;
 use crate::utils::convert_parser_span;
+use arrow::datatypes::DataType;
 use datafusion_common::descent::check_descent;
 use datafusion_common::error::sqlstate_datafusion_err_with_detail;
 use datafusion_common::{
@@ -32,7 +33,6 @@ use datafusion_common::{
     sqlstate_datafusion_err,
 };
 use datafusion_common::{refusal_datafusion_err, refusal_err};
-use arrow::datatypes::DataType;
 use datafusion_expr::expr::{Sort, WindowFunction, WindowFunctionParams};
 
 use datafusion_expr::{
@@ -40,8 +40,8 @@ use datafusion_expr::{
     WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, cast, lit,
 };
 use sqlparser::ast::{
-    Expr as SQLExpr, Fetch, Ident, LimitClause, LimitValue, OrderBy, OrderByExpr,
-    ObjectName, OrderByKind, Query, SetExpr, Spanned,
+    Expr as SQLExpr, Fetch, Ident, LimitClause, LimitValue, ObjectName, OrderBy,
+    OrderByExpr, OrderByKind, Query, SetExpr, Spanned,
 };
 use sqlparser::tokenizer::Span;
 
@@ -93,8 +93,10 @@ enum AnalyticBound {
 fn sorted_beneath_projections(plan: &LogicalPlan) -> Option<(usize, Vec<Sort>)> {
     match plan {
         LogicalPlan::Sort(sort) if sort.fetch.is_none() => Some((0, sort.expr.clone())),
-        LogicalPlan::Projection(projection) => sorted_beneath_projections(&projection.input)
-            .map(|(depth, order_by)| (depth + 1, order_by)),
+        LogicalPlan::Projection(projection) => {
+            sorted_beneath_projections(&projection.input)
+                .map(|(depth, order_by)| (depth + 1, order_by))
+        }
         _ => None,
     }
 }
@@ -161,7 +163,10 @@ impl SqlToRel<'_> {
                     self.set_expr_to_plan_ref(other, planner_context)
                 }?;
                 let oby_exprs = to_order_by_exprs(query.order_by.as_ref())?;
-                self.check_set_operation_order_by(&oby_exprs, plan.schema().fields().len())?;
+                self.check_set_operation_order_by(
+                    &oby_exprs,
+                    plan.schema().fields().len(),
+                )?;
                 self.check_set_operation_names(&oby_exprs, other, &plan)?;
                 let order_by_rex = self.order_by_to_sort_expr(
                     oby_exprs,
@@ -191,15 +196,23 @@ impl SqlToRel<'_> {
     /// select-list position nor a name: the operation's rows have only its
     /// output columns, so an expression over them is Oracle's ORA-01785
     /// and PostgreSQL's 0A000.
-    fn check_set_operation_order_by(&self, items: &[OrderByExpr], width: usize) -> Result<()> {
-        let positions = self.select_list_positions(items, PositionClause::OrderBy, width)?;
+    fn check_set_operation_order_by(
+        &self,
+        items: &[OrderByExpr],
+        width: usize,
+    ) -> Result<()> {
+        let positions =
+            self.select_list_positions(items, PositionClause::OrderBy, width)?;
         for (item, position) in items.iter().zip(positions) {
             let mut expr = &item.expr;
             while let SQLExpr::Nested(inner, _) = expr {
                 expr = inner;
             }
             if position.is_some()
-                || matches!(expr, SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_))
+                || matches!(
+                    expr,
+                    SQLExpr::Identifier(_) | SQLExpr::CompoundIdentifier(_)
+                )
             {
                 continue;
             }
@@ -444,7 +457,10 @@ impl SqlToRel<'_> {
 
         if is_percent {
             let Some(percent) = fetch else {
-                return refusal_err!("42601", "FETCH FIRST ... PERCENT names no percentage");
+                return refusal_err!(
+                    "42601",
+                    "FETCH FIRST ... PERCENT names no percentage"
+                );
             };
             return self.analytic_row_limit(
                 input,
@@ -455,9 +471,17 @@ impl SqlToRel<'_> {
         }
         if ranked_ties {
             let Some(count) = fetch else {
-                return refusal_err!("42601", "FETCH FIRST ... WITH TIES names no row count");
+                return refusal_err!(
+                    "42601",
+                    "FETCH FIRST ... WITH TIES names no row count"
+                );
             };
-            return self.analytic_row_limit(input, skip, AnalyticBound::Rows(count), true);
+            return self.analytic_row_limit(
+                input,
+                skip,
+                AnalyticBound::Rows(count),
+                true,
+            );
         }
 
         let limit_by_exprs = limit_by
@@ -505,7 +529,8 @@ impl SqlToRel<'_> {
         const ROW_NUMBER: &str = "__row_limit_row_number";
         const RANK: &str = "__row_limit_rank";
 
-        let (depth, order_by) = sorted_beneath_projections(&input).unwrap_or((0, Vec::new()));
+        let (depth, order_by) =
+            sorted_beneath_projections(&input).unwrap_or((0, Vec::new()));
         let mut projections = Vec::with_capacity(depth);
         let mut sorted = input;
         for _ in 0..depth {
@@ -532,22 +557,23 @@ impl SqlToRel<'_> {
                     )
                 })
         };
-        let analytic = |fun: WindowFunctionDefinition, args: Vec<Expr>, window_frame, name: &str| {
-            Expr::WindowFunction(Box::new(WindowFunction {
-                fun,
-                params: WindowFunctionParams {
-                    args,
-                    partition_by: Vec::new(),
-                    order_by: order_by.clone(),
-                    window_frame,
-                    filter: None,
-                    null_treatment: None,
-                    distinct: false,
-                    window_reference: None,
-                },
-            }))
-            .alias(name)
-        };
+        let analytic =
+            |fun: WindowFunctionDefinition, args: Vec<Expr>, window_frame, name: &str| {
+                Expr::WindowFunction(Box::new(WindowFunction {
+                    fun,
+                    params: WindowFunctionParams {
+                        args,
+                        partition_by: Vec::new(),
+                        order_by: order_by.clone(),
+                        window_frame,
+                        filter: None,
+                        null_treatment: None,
+                        distinct: false,
+                        window_reference: None,
+                    },
+                }))
+                .alias(name)
+            };
         let (percent, kept) = match kept {
             AnalyticBound::Percent(value) => (true, value),
             AnalyticBound::Rows(value) => (false, value),
@@ -560,7 +586,12 @@ impl SqlToRel<'_> {
             ROW_NUMBER,
         )];
         if with_ties {
-            analytics.push(analytic(window_function("rank")?, Vec::new(), ranking_frame(), RANK));
+            analytics.push(analytic(
+                window_function("rank")?,
+                Vec::new(),
+                ranking_frame(),
+                RANK,
+            ));
         }
         if percent {
             let count = self
@@ -592,14 +623,14 @@ impl SqlToRel<'_> {
             ));
         }
         let float = |expr: Expr| cast(expr, DataType::Float64);
-        let column = |name: &str| Expr::Column(datafusion_common::Column::from_name(name));
+        let column =
+            |name: &str| Expr::Column(datafusion_common::Column::from_name(name));
         let offset = skip.map_or_else(|| lit(0_f64), float);
         let kept = float(kept);
         let bound = float(column(if with_ties { RANK } else { ROW_NUMBER }));
         let after_offset = float(column(ROW_NUMBER)).gt(offset.clone());
         let within = if percent {
-            ((bound - offset - lit(1_f64)) * lit(100_f64))
-                .lt(float(column(COUNT)) * kept)
+            ((bound - offset - lit(1_f64)) * lit(100_f64)).lt(float(column(COUNT)) * kept)
         } else {
             bound.lt_eq(offset + kept)
         };

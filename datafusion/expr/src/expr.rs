@@ -3054,8 +3054,9 @@ fn infer_frame_offset_placeholders(
     params: &mut WindowFunctionParams,
     schema: &DFSchema,
 ) -> Result<()> {
-    let untyped =
-        |bound: &WindowFrameBound| bound.computed_offset().is_some_and(is_untyped_placeholder);
+    let untyped = |bound: &WindowFrameBound| {
+        bound.computed_offset().is_some_and(is_untyped_placeholder)
+    };
     let frame = &mut params.window_frame;
     if !untyped(&frame.start_bound) && !untyped(&frame.end_bound) {
         return Ok(());

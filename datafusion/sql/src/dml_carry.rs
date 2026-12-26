@@ -570,7 +570,9 @@ impl InitPlans {
         if is_init_plan(&expr)? {
             let column = init_plan_column_name(self.values.len());
             self.values.push((column.clone(), expr));
-            return Ok(Transformed::yes(Expr::Column(Column::new_unqualified(column))));
+            return Ok(Transformed::yes(Expr::Column(Column::new_unqualified(
+                column,
+            ))));
         }
         if let Expr::Case(case) = expr {
             return self.hoist_case(case, reached).map(Transformed::yes);
@@ -589,13 +591,17 @@ impl InitPlans {
             Some(base) => repeatable_case_test(base, reached)?,
             None => true,
         };
-        let base = case.expr.map(|expr| self.hoist_node(*expr, reached).map(|e| Box::new(e.data))).transpose()?;
+        let base = case
+            .expr
+            .map(|expr| self.hoist_node(*expr, reached).map(|e| Box::new(e.data)))
+            .transpose()?;
         let mut arms = Vec::with_capacity(case.when_then_expr.len());
         let mut prefix = 0;
         for (when, then) in case.when_then_expr {
             let test_reached = reached && fixed;
             let test_fixed = fixed && repeatable_case_test(&when, test_reached)?;
-            let when = self.hoist_in_arm(*when, test_reached, &base, &arms[..prefix], None)?;
+            let when =
+                self.hoist_in_arm(*when, test_reached, &base, &arms[..prefix], None)?;
             let then = self.hoist_in_arm(
                 *then,
                 reached && test_fixed,
@@ -609,9 +615,13 @@ impl InitPlans {
             }
             fixed = test_fixed;
         }
-        let otherwise = case.else_expr.map(|expr| {
-            self.hoist_in_arm(*expr, reached && fixed, &base, &arms[..prefix], None).map(Box::new)
-        }).transpose()?;
+        let otherwise = case
+            .else_expr
+            .map(|expr| {
+                self.hoist_in_arm(*expr, reached && fixed, &base, &arms[..prefix], None)
+                    .map(Box::new)
+            })
+            .transpose()?;
         Ok(Expr::Case(Case::new(base, arms, otherwise)))
     }
 
@@ -632,8 +642,13 @@ impl InitPlans {
         let result = self.hoist_node(expr, reached)?.data;
         if !prior.is_empty() || selected.is_some() {
             for (_, value) in &mut self.values[first..] {
-                let mut tests = Vec::with_capacity(prior.len() + usize::from(selected.is_some()));
-                tests.extend(prior.iter().map(|(test, _)| (test.clone(), Box::new(lit(ScalarValue::Null)))));
+                let mut tests =
+                    Vec::with_capacity(prior.len() + usize::from(selected.is_some()));
+                tests.extend(
+                    prior.iter().map(|(test, _)| {
+                        (test.clone(), Box::new(lit(ScalarValue::Null)))
+                    }),
+                );
                 let body = Box::new(std::mem::replace(value, lit(ScalarValue::Null)));
                 let otherwise = match selected {
                     Some(test) => {
@@ -681,8 +696,15 @@ fn repeatable_case_test(test: &Expr, reached: bool) -> Result<bool> {
     Ok(!test.exists(|node| {
         Ok(node.is_volatile_node()
             || node.subquery().is_some()
-            || matches!(node, Expr::Column(_) | Expr::OuterReferenceColumn(..) | Expr::ScalarVariable(..)
-                | Expr::QuantifiedOperand(_) | Expr::AggregateFunction(_) | Expr::WindowFunction(_)))
+            || matches!(
+                node,
+                Expr::Column(_)
+                    | Expr::OuterReferenceColumn(..)
+                    | Expr::ScalarVariable(..)
+                    | Expr::QuantifiedOperand(_)
+                    | Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+            ))
     })?)
 }
 
@@ -1472,7 +1494,9 @@ impl<'a> ReturningWildcard<'a> {
             match expr {
                 SQLExpr::Nested(inner, _) => named(inner),
                 SQLExpr::Identifier(ident) => Some(ObjectName::from(vec![ident.clone()])),
-                SQLExpr::CompoundIdentifier(parts) => Some(ObjectName::from(parts.clone())),
+                SQLExpr::CompoundIdentifier(parts) => {
+                    Some(ObjectName::from(parts.clone()))
+                }
                 _ => None,
             }
         }
@@ -1493,13 +1517,14 @@ impl<'a> ReturningWildcard<'a> {
                 options: Some(options),
                 written_as_relation: true,
             }),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(expr), options) => {
-                named(expr).map(|name| Self::Relation {
-                    name,
-                    options: Some(options),
-                    written_as_relation: false,
-                })
-            }
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::Expr(expr),
+                options,
+            ) => named(expr).map(|name| Self::Relation {
+                name,
+                options: Some(options),
+                written_as_relation: false,
+            }),
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 parenthesized(expr).map(|name| Self::Relation {
                     name: name.clone(),
@@ -1738,7 +1763,8 @@ impl SqlToRel<'_> {
                 })
             })
             .collect::<Vec<_>>();
-        let row_schema = Arc::new(DFSchema::new_with_metadata(row_fields, HashMap::new())?);
+        let row_schema =
+            Arc::new(DFSchema::new_with_metadata(row_fields, HashMap::new())?);
         let depth = planner_context.push_outer_query_schema(row_schema);
         let bound = self.bind_returning_items(
             scope,
@@ -1789,13 +1815,13 @@ impl SqlToRel<'_> {
             row_columns
                 .iter()
                 .filter(|field| !is_system_column(field))
-                .map(|field| Expr::Column(Column::new(Some(relation.clone()), field.name())))
+                .map(|field| {
+                    Expr::Column(Column::new(Some(relation.clone()), field.name()))
+                })
                 .collect::<Vec<_>>()
         };
-        let joined = crate::statement::joined_relation_columns(
-            scope.binding,
-            scope.target_width,
-        )?;
+        let joined =
+            crate::statement::joined_relation_columns(scope.binding, scope.target_width)?;
         let mut exprs = Vec::with_capacity(items.len());
         let mut labels = Vec::with_capacity(items.len());
         for item in items {
@@ -1826,10 +1852,9 @@ impl SqlToRel<'_> {
                         let columns = joined
                             .iter()
                             .filter(|column| {
-                                column
-                                    .relation
-                                    .as_ref()
-                                    .is_some_and(|qualifier| names_relation(&relation, qualifier))
+                                column.relation.as_ref().is_some_and(|qualifier| {
+                                    names_relation(&relation, qualifier)
+                                })
                             })
                             .cloned()
                             .map(Expr::Column)
@@ -1993,14 +2018,17 @@ impl<'a> ReturningReads<'a> {
                 ReturningStatement::Insert
                 | ReturningStatement::Update
                 | ReturningStatement::Delete => ReturningLayout::Written,
-                ReturningStatement::Merge => ReturningLayout::Applied(scope.target.clone()),
+                ReturningStatement::Merge => {
+                    ReturningLayout::Applied(scope.target.clone())
+                }
             }
         };
         let mut fields = HashMap::new();
         match &layout {
             ReturningLayout::Written => {
                 for field in base_row.fields() {
-                    fields.insert(Column::new_unqualified(field.name()), Arc::clone(field));
+                    fields
+                        .insert(Column::new_unqualified(field.name()), Arc::clone(field));
                 }
             }
             ReturningLayout::Applied(qualifier) => {
@@ -2069,7 +2097,8 @@ impl<'a> ReturningReads<'a> {
             relation_oid,
             reads_relation_oid: false,
             action,
-            merge_action: merge_action.filter(|_| scope.statement == ReturningStatement::Merge),
+            merge_action: merge_action
+                .filter(|_| scope.statement == ReturningStatement::Merge),
             reads_source: false,
             passthrough_sources: Vec::new(),
             passthrough: Vec::new(),
@@ -2083,13 +2112,9 @@ impl<'a> ReturningReads<'a> {
                 Some(read) => Ok(Transformed::new(read, true, TreeNodeRecursion::Jump)),
                 None => Ok(Transformed::no(Expr::Column(column))),
             },
-            Expr::ScalarFunction(function) if self.is_merge_action(&function) => {
-                Ok(Transformed::new(
-                    self.action_column()?,
-                    true,
-                    TreeNodeRecursion::Jump,
-                ))
-            }
+            Expr::ScalarFunction(function) if self.is_merge_action(&function) => Ok(
+                Transformed::new(self.action_column()?, true, TreeNodeRecursion::Jump),
+            ),
             other if other.subquery().is_some() => {
                 self.read_subquery_of(other).map(Transformed::yes)
             }
@@ -2134,17 +2159,12 @@ impl<'a> ReturningReads<'a> {
         let mut fields = self.image_columns(old);
         fields.extend(self.image_columns(new));
         if !self.passthrough_sources.is_empty() {
-            fields.extend(
-                input
-                    .iter()
-                    .skip(target_width)
-                    .map(|(qualifier, field)| {
-                        (
-                            qualifier.cloned(),
-                            Arc::new(field.as_ref().clone().with_nullable(true)),
-                        )
-                    }),
-            );
+            fields.extend(input.iter().skip(target_width).map(|(qualifier, field)| {
+                (
+                    qualifier.cloned(),
+                    Arc::new(field.as_ref().clone().with_nullable(true)),
+                )
+            }));
         }
         Ok(ReturningContext::DualImage {
             eval_schema: Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?),
@@ -2175,7 +2195,11 @@ impl<'a> ReturningReads<'a> {
         if self.reads_source {
             let binding = self.scope.binding.schema();
             let mut present = format!("{}_source_present", action.name);
-            while binding.fields().iter().any(|field| field.name() == &present) {
+            while binding
+                .fields()
+                .iter()
+                .any(|field| field.name() == &present)
+            {
                 present.insert(0, '_');
             }
             fields.push((None, Arc::new(Field::new(present, DataType::Int64, true))));
@@ -2294,7 +2318,9 @@ impl<'a> ReturningReads<'a> {
     fn target_column(&self, name: &str) -> Result<Expr> {
         match &self.layout {
             ReturningLayout::Written => self.image_column(None, name),
-            ReturningLayout::Applied(qualifier) => self.image_column(Some(qualifier), name),
+            ReturningLayout::Applied(qualifier) => {
+                self.image_column(Some(qualifier), name)
+            }
             ReturningLayout::Images {
                 default: Some(image),
                 ..
@@ -2319,12 +2345,20 @@ impl<'a> ReturningReads<'a> {
             (ReturningLayout::Written, _) => {
                 Ok(Expr::Column(Column::new_unqualified(RELATION_OID_COLUMN)))
             }
-            (ReturningLayout::Images { default: Some(_), .. }, _) => not_impl_err!(
+            (
+                ReturningLayout::Images {
+                    default: Some(_), ..
+                },
+                _,
+            ) => not_impl_err!(
                 "RETURNING tableoid in a list that reads the OLD or NEW row is not supported"
             ),
             (_, Some((qualifier, field))) => {
                 self.reads_relation_oid = true;
-                Ok(Expr::Column(Column::new(Some(qualifier.clone()), field.name())))
+                Ok(Expr::Column(Column::new(
+                    Some(qualifier.clone()),
+                    field.name(),
+                )))
             }
             (_, None) => internal_err!("MERGE target exposes no tableoid column"),
         }
@@ -2358,7 +2392,8 @@ impl<'a> ReturningReads<'a> {
     fn is_merge_action(&self, function: &ScalarFunction) -> bool {
         self.merge_action.as_ref().is_some_and(|udf| {
             function.args.is_empty()
-                && (Arc::ptr_eq(&function.func, udf) || function.func.as_ref() == udf.as_ref())
+                && (Arc::ptr_eq(&function.func, udf)
+                    || function.func.as_ref() == udf.as_ref())
         })
     }
 
@@ -2408,9 +2443,9 @@ impl<'a> ReturningReads<'a> {
             self.read_outer(expr)?.data.apply(|node| {
                 let read = match node {
                     Expr::OuterReferenceColumn(..) => std::slice::from_ref(node),
-                    node => node
-                        .subquery()
-                        .map_or(&[][..], |subquery| subquery.outer_ref_columns.as_slice()),
+                    node => node.subquery().map_or(&[][..], |subquery| {
+                        subquery.outer_ref_columns.as_slice()
+                    }),
                 };
                 for reference in read {
                     if !references.contains(reference) {
@@ -2441,7 +2476,8 @@ impl<'a> ReturningReads<'a> {
                     }) => {
                         return Ok(Transformed::yes(LogicalPlan::Subquery(Subquery {
                             subquery,
-                            outer_ref_columns: self.outer_references(outer_ref_columns)?,
+                            outer_ref_columns: self
+                                .outer_references(outer_ref_columns)?,
                             spans,
                         })));
                     }
@@ -2475,7 +2511,9 @@ impl<'a> ReturningReads<'a> {
     /// references to the list's scope read over the evaluation row.
     fn read_subquery_of(&mut self, expr: Expr) -> Result<Expr> {
         Ok(match expr {
-            Expr::ScalarSubquery(subquery) => Expr::ScalarSubquery(self.read_subquery(subquery)?),
+            Expr::ScalarSubquery(subquery) => {
+                Expr::ScalarSubquery(self.read_subquery(subquery)?)
+            }
             Expr::Exists(Exists { subquery, negated }) => Expr::Exists(Exists {
                 subquery: self.read_subquery(subquery)?,
                 negated,

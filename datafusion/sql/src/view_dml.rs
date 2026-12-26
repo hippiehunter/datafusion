@@ -33,13 +33,13 @@
 
 use crate::ast_walk::Walk as AstWalk;
 use crate::planner::{ViewColumnDefault, ViewDmlTarget};
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::Result;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::{BoundSqlExpression, LogicalPlan};
 use sqlparser::ast::{
-    Assignment, AssignmentTarget, ColumnTarget, Expr as SQLExpr, Ident, MergeAction, MergeClause,
-    MergeInsertKind, ObjectName, ObjectNamePart, SelectItem, SetExpr, TableAlias,
-    TableFactor, TableWithJoins, Visitor,
+    Assignment, AssignmentTarget, ColumnTarget, Expr as SQLExpr, Ident, MergeAction,
+    MergeClause, MergeInsertKind, ObjectName, ObjectNamePart, SelectItem, SetExpr,
+    TableAlias, TableFactor, TableWithJoins, Visitor,
 };
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -316,13 +316,11 @@ fn base_insert_columns(
             }
             None => return Err(RewriteFailure::UnknownColumn(column.clone())),
         };
-        let written_before = columns[..index]
-            .iter()
-            .zip(&rewritten)
-            .enumerate()
-            .find(|(earlier, (_, written))| {
+        let written_before = columns[..index].iter().zip(&rewritten).enumerate().find(
+            |(earlier, (_, written))| {
                 written.value == base_column && !(in_part(*earlier) && in_part(index))
-            });
+            },
+        );
         if let Some((_, (named, _))) = written_before {
             return Err(if named.value == column.value {
                 RewriteFailure::NamedTwice(column.clone())
@@ -370,7 +368,8 @@ pub(crate) fn rewrite_merge_clauses(
                     VERB,
                 )?;
             }
-            MergeAction::Update { .. } | MergeAction::Delete | MergeAction::DoNothing => {}
+            MergeAction::Update { .. } | MergeAction::Delete | MergeAction::DoNothing => {
+            }
         }
         view_defaults.push(arm_defaults);
     }
@@ -405,9 +404,8 @@ pub(crate) fn rewrite_update(
     let needs_alias = assignments.iter().any(|assignment| {
         references_qualifier(&assignment.value, &qualifiers)
             || target_names_qualifier(&assignment.target, &qualifiers)
-    })
-        || predicate
-            .is_some_and(|predicate| references_qualifier(predicate, &qualifiers))
+    }) || predicate
+        .is_some_and(|predicate| references_qualifier(predicate, &qualifiers))
         || returning
             .is_some_and(|items| returning_references_qualifier(items, &qualifiers));
 

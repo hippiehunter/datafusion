@@ -366,7 +366,9 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let rebuilt = shared.with_exprs_and_inputs(vec![], vec![filtered]).unwrap();
+        let rebuilt = shared
+            .with_exprs_and_inputs(vec![], vec![filtered])
+            .unwrap();
         assert_eq!(rebuilt.identity(), shared.identity());
         assert!(!rebuilt.is_of_statement());
     }

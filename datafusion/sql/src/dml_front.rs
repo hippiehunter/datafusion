@@ -184,7 +184,10 @@ fn values_item_width(item: &SQLExpr, wildcard_width: WildcardWidth<'_>) -> usize
 }
 
 /// How many target positions a VALUES row fills.
-pub(crate) fn values_row_width(row: &[SQLExpr], wildcard_width: WildcardWidth<'_>) -> usize {
+pub(crate) fn values_row_width(
+    row: &[SQLExpr],
+    wildcard_width: WildcardWidth<'_>,
+) -> usize {
     row.iter()
         .map(|item| values_item_width(item, wildcard_width))
         .sum()

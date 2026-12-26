@@ -43,7 +43,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::dml_carry::{ReturningList, ReturningScope, ReturningStatement, returning_output};
+use crate::dml_carry::{
+    ReturningList, ReturningScope, ReturningStatement, returning_output,
+};
 use crate::planner::{
     ContextProvider, DmlViewEvent, PlannerContext, SqlToRel, WholeRowSource,
 };
@@ -52,20 +54,20 @@ use crate::statement::{substitute_bound_view_reads, view_expression_scope_under}
 use arrow::datatypes::{FieldRef, Schema};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, Result, Spans, TableReference, internal_err, not_impl_err,
-    sqlstate_datafusion_err,
+    Column, DFSchema, DFSchemaRef, Result, Spans, TableReference, internal_err,
+    not_impl_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::dml::written_row_schema;
 use datafusion_expr::logical_plan::builder::project;
 use datafusion_expr::utils::is_system_column;
 use datafusion_expr::{
-    EmptyRelation, Expr, ExprSchemable, Extension, Filter, LogicalPlan, LogicalPlanBuilder,
-    Subquery, UserDefinedLogicalNodeCore, lit,
+    EmptyRelation, Expr, ExprSchemable, Extension, Filter, LogicalPlan,
+    LogicalPlanBuilder, Subquery, UserDefinedLogicalNodeCore, lit,
 };
 use sqlparser::ast::{
-    Expr as SQLExpr, FromTable, Ident, ObjectName, Query, SetExpr, Statement, TableFactor,
-    TableObject,
+    Expr as SQLExpr, FromTable, Ident, ObjectName, Query, SetExpr, Statement,
+    TableFactor, TableObject,
 };
 
 /// The relation a rule reads the row a statement writes under.
@@ -311,7 +313,8 @@ impl DmlRules {
     /// How many statements the rules make of the statement: its actions,
     /// and the statement itself unless a rule replaced it.
     fn products(&self) -> usize {
-        self.actions.len() + usize::from(!matches!(self.statement, DmlRuleOutcome::Replaced))
+        self.actions.len()
+            + usize::from(!matches!(self.statement, DmlRuleOutcome::Replaced))
     }
 }
 
@@ -470,7 +473,10 @@ impl RuleRowValues {
         subquery.subquery = Arc::new(plan);
         subquery.outer_ref_columns = std::mem::take(&mut subquery.outer_ref_columns)
             .into_iter()
-            .map(|expr| self.outer_reference(expr).map(|transformed| transformed.data))
+            .map(|expr| {
+                self.outer_reference(expr)
+                    .map(|transformed| transformed.data)
+            })
             .collect::<Result<_>>()?;
         Ok(())
     }
@@ -479,7 +485,10 @@ impl RuleRowValues {
         if let Some(subquery) = expr.subquery_mut() {
             subquery.outer_ref_columns = std::mem::take(&mut subquery.outer_ref_columns)
                 .into_iter()
-                .map(|expr| self.outer_reference(expr).map(|transformed| transformed.data))
+                .map(|expr| {
+                    self.outer_reference(expr)
+                        .map(|transformed| transformed.data)
+                })
                 .collect::<Result<_>>()?;
             return Ok(Transformed::yes(expr));
         }
@@ -494,7 +503,10 @@ impl RuleRowValues {
             Some(_) => not_impl_err!(
                 "a subquery of a rule qualification reading {}.{}, which the statement \
                  computes",
-                column.relation.as_ref().map_or("", |relation| relation.table()),
+                column
+                    .relation
+                    .as_ref()
+                    .map_or("", |relation| relation.table()),
                 column.name
             ),
         }
@@ -525,10 +537,9 @@ impl RuleRowsBeside {
             .iter()
             .filter(|(qualifier, _)| {
                 qualifier.is_none_or(|qualifier| {
-                    !self
-                        .rows_schema
-                        .iter()
-                        .any(|(rows, _)| rows.is_some_and(|rows| rows.resolved_eq(qualifier)))
+                    !self.rows_schema.iter().any(|(rows, _)| {
+                        rows.is_some_and(|rows| rows.resolved_eq(qualifier))
+                    })
                 })
             })
             .map(|(qualifier, field)| Expr::Column(Column::from((qualifier, field))))
@@ -665,7 +676,13 @@ impl SqlToRel<'_> {
             RuleReturning::Dropped
         };
         let Some(rules) = self.context_provider.dml_rules(statement)? else {
-            return self.plan_rule_statement(statement, scope, &[], returning, planner_context);
+            return self.plan_rule_statement(
+                statement,
+                scope,
+                &[],
+                returning,
+                planner_context,
+            );
         };
         let key = (rules.relation.clone(), rules.command);
         if fired.contains(&key) {
@@ -679,9 +696,13 @@ impl SqlToRel<'_> {
         }
         refuse_rules_under_with(&rules, place)?;
         match (&rules.statement, rules.actions.first()) {
-            (DmlRuleOutcome::Unchanged, _) => {
-                self.plan_rule_statement(statement, scope, &[], returning, planner_context)
-            }
+            (DmlRuleOutcome::Unchanged, _) => self.plan_rule_statement(
+                statement,
+                scope,
+                &[],
+                returning,
+                planner_context,
+            ),
             (DmlRuleOutcome::Unclaimed(conditions), _) => self.plan_rule_statement(
                 statement,
                 scope,
@@ -792,7 +813,8 @@ impl SqlToRel<'_> {
         let Some(qualification) = scope.qualification else {
             return Ok(rows);
         };
-        let predicate = self.sql_to_expr_ref(qualification, rows.schema(), planner_context)?;
+        let predicate =
+            self.sql_to_expr_ref(qualification, rows.schema(), planner_context)?;
         Filter::try_new(predicate, Arc::new(rows)).map(LogicalPlan::Filter)
     }
 
@@ -856,7 +878,9 @@ impl SqlToRel<'_> {
         };
         let per_row = subquery_alias(per_row, ACTION_SOURCE_RELATION)?;
         let columns = per_row.schema().columns();
-        let joined = LogicalPlanBuilder::from(rows).cross_join(per_row)?.build()?;
+        let joined = LogicalPlanBuilder::from(rows)
+            .cross_join(per_row)?
+            .build()?;
         project(joined, columns.into_iter().map(Expr::Column))
     }
 
@@ -873,7 +897,8 @@ impl SqlToRel<'_> {
         let _rule_text = RuleText::entered(self.context_provider);
         let mut predicate: Option<Expr> = None;
         for condition in conditions {
-            let bound = self.sql_to_expr_ref(condition, rows.schema(), planner_context)?;
+            let bound =
+                self.sql_to_expr_ref(condition, rows.schema(), planner_context)?;
             let unclaimed = Expr::IsNotTrue(Box::new(values.substitute(bound)?));
             predicate = Some(match predicate {
                 Some(predicate) => predicate.and(unclaimed),
@@ -916,7 +941,9 @@ impl SqlToRel<'_> {
             return internal_err!("the rule action answering RETURNING returns nothing");
         };
         let Some(answered) = FiringReturning::of(firing) else {
-            return internal_err!("the statement a rule action answers has no RETURNING list");
+            return internal_err!(
+                "the statement a rule action answers has no RETURNING list"
+            );
         };
         let through = self.context_provider.resolve_dml_view_target(
             answered.relation,
@@ -1079,7 +1106,8 @@ impl<'a> FiringReturning<'a> {
                 )
             }
             Statement::Update(update) => {
-                let TableFactor::Table { name, alias, .. } = &update.table.relation else {
+                let TableFactor::Table { name, alias, .. } = &update.table.relation
+                else {
                     return None;
                 };
                 (
@@ -1091,9 +1119,10 @@ impl<'a> FiringReturning<'a> {
                 )
             }
             Statement::Delete(delete) => {
-                let (FromTable::WithFromKeyword(tables) | FromTable::WithoutKeyword(tables)) =
-                    &delete.from;
-                let TableFactor::Table { name, alias, .. } = &tables.first()?.relation else {
+                let (FromTable::WithFromKeyword(tables)
+                | FromTable::WithoutKeyword(tables)) = &delete.from;
+                let TableFactor::Table { name, alias, .. } = &tables.first()?.relation
+                else {
                     return None;
                 };
                 (
@@ -1190,18 +1219,24 @@ fn refuse_rules_under_with(rules: &DmlRules, place: WriteUnderWith) -> Result<()
 /// sub-select.
 fn inserts_query_rows(statement: &Statement) -> bool {
     matches!(statement, Statement::Insert(insert)
-        if insert.source.as_ref().is_some_and(|source| {
-            !matches!(source.body.as_ref(), SetExpr::Values(_))
-        }))
+    if insert.source.as_ref().is_some_and(|source| {
+        !matches!(source.body.as_ref(), SetExpr::Values(_))
+    }))
 }
 
 /// `plan`, a write, writing none of the rows it would write.
 fn writes_no_rows(plan: LogicalPlan) -> Result<LogicalPlan> {
     let LogicalPlan::Dml(mut dml) = plan else {
-        return internal_err!("a statement a rule replaced with nothing did not plan as a write");
+        return internal_err!(
+            "a statement a rule replaced with nothing did not plan as a write"
+        );
     };
     let input = Arc::unwrap_or_clone(dml.input);
-    dml.input = Arc::new(LogicalPlanBuilder::from(input).filter(lit(false))?.build()?);
+    dml.input = Arc::new(
+        LogicalPlanBuilder::from(input)
+            .filter(lit(false))?
+            .build()?,
+    );
     Ok(LogicalPlan::Dml(dml))
 }
 
@@ -1237,11 +1272,16 @@ mod tests {
     use datafusion_expr::expr_fn::exists;
 
     fn scan(name: &str) -> LogicalPlan {
-        let columns = Schema::new(vec![Field::new(format!("{name}_x"), DataType::Int32, true)]);
-        LogicalPlanBuilder::scan(name, Arc::new(LogicalTableSource::new(Arc::new(columns))), None)
-            .unwrap()
-            .build()
-            .unwrap()
+        let columns =
+            Schema::new(vec![Field::new(format!("{name}_x"), DataType::Int32, true)]);
+        LogicalPlanBuilder::scan(
+            name,
+            Arc::new(LogicalTableSource::new(Arc::new(columns))),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
     }
 
     /// The relations `plan` scans, its subqueries included, in name order.
@@ -1291,6 +1331,9 @@ mod tests {
         let stand_in = rows.stand_in();
         assert_eq!(stand_in.plan().schema(), rows.plan().schema());
         assert!(scanned(stand_in.plan()).is_empty());
-        assert_eq!(scanned(&rows.read_in(stand_in.plan().clone()).unwrap()), ["secret"]);
+        assert_eq!(
+            scanned(&rows.read_in(stand_in.plan().clone()).unwrap()),
+            ["secret"]
+        );
     }
 }

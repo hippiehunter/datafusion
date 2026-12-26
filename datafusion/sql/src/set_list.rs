@@ -212,7 +212,14 @@ impl SqlToRel<'_> {
                         &mut rows,
                     )?;
                     for (name, value) in tuple.iter().zip(values) {
-                        self.set_column(&mut columns, &mut names, target, name, &[], value)?;
+                        self.set_column(
+                            &mut columns,
+                            &mut names,
+                            target,
+                            name,
+                            &[],
+                            value,
+                        )?;
                     }
                 }
             }

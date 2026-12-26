@@ -35,6 +35,7 @@ use crate::dml_carry::{
     compute_shared_sublinks, returning_output,
 };
 use crate::dml_front::{InsertConflict, InsertSource};
+use crate::dml_front::{check_updated_column, is_default_identifier_expr};
 use crate::parser::{
     CopyFromStatement, CopyToSource, CopyToStatement, CreateExternalTable, DFParser,
     ExplainStatement, LexOrdering, Statement as DFStatement,
@@ -46,14 +47,14 @@ use crate::planner::{
     ViewDmlError, ViewDmlTarget, object_name_to_qualifier,
 };
 use crate::rule_action::{DmlRuleMode, DmlRulePlanning, RuleRowValues, WriteUnderWith};
-use crate::set_list::{SetColumn, SetList, SetTarget, SetValue, Written, part_default_refusal};
+use crate::set_list::{
+    SetColumn, SetList, SetTarget, SetValue, Written, part_default_refusal,
+};
 use crate::utils::{convert_parser_span, normalize_ident};
-use crate::dml_front::{check_updated_column, is_default_identifier_expr};
 use crate::values::is_default_identifier;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
 use datafusion_common::error::_plan_err;
-use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::parsers::CompressionTypeVariant;
@@ -64,6 +65,8 @@ use datafusion_common::{
     TableReference, ToDFSchema, internal_err, not_impl_err, plan_datafusion_err,
     plan_err,
 };
+use datafusion_common::{refusal_datafusion_err, refusal_err};
+use datafusion_expr::TableSource;
 use datafusion_expr::bound_row::{RowReads, reads_bound_row, rewrite_row_reads};
 use datafusion_expr::dml::{
     ConflictAssignment, ConflictTarget, CopyFrom, CopyTo, DoUpdateAction, EXCLUDED,
@@ -77,9 +80,7 @@ use datafusion_expr::logical_plan::builder::project;
 use datafusion_expr::logical_plan::data_modifying_with::StatementCompletionNode;
 use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::logical_plan::{DdlStatement, TableScan, build_join_schema};
-use datafusion_expr::utils::{
-    expand_wildcard, expr_to_columns, is_system_column,
-};
+use datafusion_expr::utils::{expand_wildcard, expr_to_columns, is_system_column};
 use datafusion_expr::{
     Analyze, BoundSqlExpression, CreateExternalTable as PlanCreateExternalTable,
     CreateIndex as PlanCreateIndex, CreateMemoryTable, CreateMemoryTableSpec,
@@ -88,11 +89,11 @@ use datafusion_expr::{
     CreateTablePartitioning, CreateTablePartitioningStrategy, CreateView,
     CreateViewCheckOption, CreateViewSpec, DescribeTable, DmlStatement, EmptyRelation,
     Explain, ExplainFormat, Expr, ExprSchemable, Filter, JoinType, LogicalPlan,
-    LogicalPlanBuilder, Merge, MergeAction, MergeAssignment, MergeClause, MergeClauseKind, MergeIdentityOverride, MergeInsertExpr,
-    MergeInsertKind, MergeUpdateExpr, PlanType, Projection, SortExpr, ToStringifiedPlan,
-    WriteOp, cast, col,
+    LogicalPlanBuilder, Merge, MergeAction, MergeAssignment, MergeClause,
+    MergeClauseKind, MergeIdentityOverride, MergeInsertExpr, MergeInsertKind,
+    MergeUpdateExpr, PlanType, Projection, SortExpr, ToStringifiedPlan, WriteOp, cast,
+    col,
 };
-use datafusion_expr::TableSource;
 use sqlparser::ast::{
     self, AstBox as SQLBox, IndexColumn, IndexType, OnConflict as SqlOnConflict,
     OnConflictAction as SqlOnConflictAction, OnInsert, OrderByExpr, OrderByOptions,
@@ -137,7 +138,10 @@ fn object_name_value(name: &ObjectName) -> Result<String> {
             part.as_ident()
                 .map(|ident| ident.value.as_str())
                 .ok_or_else(|| {
-                    refusal_datafusion_err!("42601", "expected an identifier in the name {name}")
+                    refusal_datafusion_err!(
+                        "42601",
+                        "expected an identifier in the name {name}"
+                    )
                 })
         })
         .collect::<Result<Vec<_>>>()
@@ -1665,7 +1669,8 @@ impl SqlToRel<'_> {
                     (None, None) => None,
                 };
                 if !column_aliases.is_empty() && query.is_none() {
-                    return refusal_err!("42601",
+                    return refusal_err!(
+                        "42601",
                         "a column name list names the columns of CREATE TABLE ... AS a query"
                     );
                 }
@@ -1712,7 +1717,8 @@ impl SqlToRel<'_> {
                 };
                 if let Some(on_commit) = on_commit {
                     if !temporary {
-                        return refusal_err!("42P16",
+                        return refusal_err!(
+                            "42P16",
                             "ON COMMIT can only be used on temporary tables"
                         );
                     }
@@ -1933,7 +1939,8 @@ impl SqlToRel<'_> {
 
                         let plan = if has_columns {
                             if schema.fields().len() != input_schema.fields().len() {
-                                return refusal_err!("42601",
+                                return refusal_err!(
+                                    "42601",
                                     "Mismatch: {} columns specified, but result has {} columns",
                                     schema.fields().len(),
                                     input_schema.fields().len()
@@ -2074,7 +2081,8 @@ impl SqlToRel<'_> {
                     .into_iter()
                     .map(|view_column_def| {
                         if let Some(options) = view_column_def.options {
-                            refusal_err!("0A000",
+                            refusal_err!(
+                                "0A000",
                                 "Options not supported for view columns: {options:?}"
                             )
                         } else {
@@ -2085,10 +2093,7 @@ impl SqlToRel<'_> {
 
                 let query = SQLBox::into_owned(view.query);
                 if query.select_into().is_some() {
-                    return refusal_err!(
-                        "0A000",
-                        "views must not contain SELECT INTO"
-                    );
+                    return refusal_err!("0A000", "views must not contain SELECT INTO");
                 }
                 // The view's query is planned as a statement of its own, which
                 // a view's definition must not be once it holds a write.
@@ -2400,7 +2405,10 @@ impl SqlToRel<'_> {
             assert_eq!(rewrite.len(), 1);
             self.statement_to_plan(rewrite.pop_front().unwrap()) // length of rewrite is 1
         } else {
-            refusal_err!("0A000", "SHOW TABLES is not supported unless information_schema is enabled")
+            refusal_err!(
+                "0A000",
+                "SHOW TABLES is not supported unless information_schema is enabled"
+            )
         }
     }
 
@@ -2636,7 +2644,8 @@ impl SqlToRel<'_> {
                 .map(|c| c != CompressionTypeVariant::UNCOMPRESSED)
                 .unwrap_or(false)
         {
-            refusal_err!("22023",
+            refusal_err!(
+                "22023",
                 "File compression type cannot be set for PARQUET, AVRO, or ARROW files."
             )?;
         }
@@ -2693,7 +2702,8 @@ impl SqlToRel<'_> {
                 let ident = if let SQLExpr::Identifier(ident) = expr {
                     ident
                 } else {
-                    return Err(refusal_datafusion_err!("42601",
+                    return Err(refusal_datafusion_err!(
+                        "42601",
                         "Column name for {constraint_name} must be an identifier: {expr}"
                     ));
                 };
@@ -2844,7 +2854,10 @@ impl SqlToRel<'_> {
                     refusal_err!("0A000", "Indexes are not currently supported")
                 }
                 TableConstraint::Period { .. } => {
-                    refusal_err!("0A000", "PERIOD constraints are not currently supported")
+                    refusal_err!(
+                        "0A000",
+                        "PERIOD constraints are not currently supported"
+                    )
                 }
                 // Filtered out above; kept only for match exhaustiveness.
                 TableConstraint::NotNull(not_null) => {
@@ -3012,14 +3025,22 @@ impl SqlToRel<'_> {
             SQLExpr::Value(value) => match crate::utils::value_to_string(&value.value) {
                 Some(value_string) => Ok(value_string),
                 None => {
-                    refusal_err!("42601", "Unsupported storage parameter value {:?}", value.value)
+                    refusal_err!(
+                        "42601",
+                        "Unsupported storage parameter value {:?}",
+                        value.value
+                    )
                 }
             },
             SQLExpr::UnaryOp { op, expr, .. } => match op {
                 UnaryOperator::Plus => Ok(format!("+{expr}")),
                 UnaryOperator::Minus => Ok(format!("-{expr}")),
                 _ => {
-                    refusal_err!("42601", "Unsupported unary op {:?} in storage parameter value", op)
+                    refusal_err!(
+                        "42601",
+                        "Unsupported unary op {:?} in storage parameter value",
+                        op
+                    )
                 }
             },
             _ => refusal_err!("42601", "Unsupported storage parameter value {:?}", value),
@@ -3060,7 +3081,10 @@ impl SqlToRel<'_> {
 
         if analyze {
             if format.is_some() {
-                return refusal_err!("0A000", "EXPLAIN ANALYZE with FORMAT is not supported");
+                return refusal_err!(
+                    "0A000",
+                    "EXPLAIN ANALYZE with FORMAT is not supported"
+                );
             }
             Ok(LogicalPlan::Analyze(Analyze {
                 verbose,
@@ -3095,7 +3119,8 @@ impl SqlToRel<'_> {
 
     fn show_variable_to_plan(&self, variable: &[Ident]) -> Result<LogicalPlan> {
         if !self.has_table("information_schema", "df_settings") {
-            return refusal_err!("0A000",
+            return refusal_err!(
+                "0A000",
                 "SHOW [VARIABLE] is not supported unless information_schema is enabled"
             );
         }
@@ -3615,7 +3640,9 @@ impl SqlToRel<'_> {
             .iter()
             .find(|(defaulted, _)| defaulted == column)
             .map(|(_, expression)| expression.expression().clone())
-            .or_else(|| generated.and_then(|generated| generated.explicit_default(column)))
+            .or_else(|| {
+                generated.and_then(|generated| generated.explicit_default(column))
+            })
             .or_else(|| table_source.get_column_default(column).cloned())
             .unwrap_or_else(|| Expr::Literal(ScalarValue::Null, None));
         self.context_provider.bind_column_default(default)
@@ -3709,10 +3736,11 @@ impl SqlToRel<'_> {
                 .unwrap_or_default();
             // Each part is stored in what the ones before it left, starting
             // from a NULL of the column's type.
-            if slots
-                .iter()
-                .any(|slot| targets.get(*slot).is_some_and(|target| !target.path.is_empty()))
-            {
+            if slots.iter().any(|slot| {
+                targets
+                    .get(*slot)
+                    .is_some_and(|target| !target.path.is_empty())
+            }) {
                 let mut stored = Expr::Literal(ScalarValue::Null, None)
                     .cast_to(field.data_type(), &DFSchema::empty())?;
                 for slot in slots {
@@ -3903,10 +3931,12 @@ impl SqlToRel<'_> {
                     view_name: &view_name,
                     column: &column,
                 }),
-            crate::view_dml::RewriteFailure::WrittenTwice(column) => sqlstate_datafusion_err(
-                "42601",
-                format!("multiple assignments to same column \"{column}\""),
-            ),
+            crate::view_dml::RewriteFailure::WrittenTwice(column) => {
+                sqlstate_datafusion_err(
+                    "42601",
+                    format!("multiple assignments to same column \"{column}\""),
+                )
+            }
             crate::view_dml::RewriteFailure::NamedTwice(column) => {
                 repeated_target_column(&column.value, convert_parser_span(column.span))
             }
@@ -3969,19 +3999,21 @@ impl SqlToRel<'_> {
             }
         }
         if let TableFactor::Table { name, .. } = &table {
-            crate::dml_front::refuse_explicit_default(self.context_provider, name, || {
-                crate::dml_front::merge_writes_default(&clauses)
-            })?;
+            crate::dml_front::refuse_explicit_default(
+                self.context_provider,
+                name,
+                || crate::dml_front::merge_writes_default(&clauses),
+            )?;
         }
         let view_target = match &table {
-            TableFactor::Table { name, .. } => self
-                .context_provider
-                .resolve_dml_view_target(
+            TableFactor::Table { name, .. } => {
+                self.context_provider.resolve_dml_view_target(
                     name,
                     DmlViewEvent::Merge(row_actions),
                     &[],
                     None,
-                )?,
+                )?
+            }
             _ => None,
         };
         let mut table = table;
@@ -4636,7 +4668,10 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
     ) -> Result<Vec<Cow<'a, SQLExpr>>> {
         let ast::FunctionArguments::List(list) = &function.args else {
-            return refusal_err!("42601", "ROW() in a tuple assignment takes a value list");
+            return refusal_err!(
+                "42601",
+                "ROW() in a tuple assignment takes a value list"
+            );
         };
         let mut values = Vec::with_capacity(list.args.len());
         for arg in &list.args {
@@ -4671,7 +4706,8 @@ impl SqlToRel<'_> {
                     }
                 }
                 other => {
-                    return refusal_err!("0A000",
+                    return refusal_err!(
+                        "0A000",
                         "Unsupported ROW() argument in a tuple assignment: {other}"
                     );
                 }
@@ -4722,14 +4758,8 @@ impl SqlToRel<'_> {
                     upper_bound,
                     stride: None,
                 }) => AssignmentStep::Slice {
-                    lower: lower_bound
-                        .as_ref()
-                        .map(|bound| bind(bound))
-                        .transpose()?,
-                    upper: upper_bound
-                        .as_ref()
-                        .map(|bound| bind(bound))
-                        .transpose()?,
+                    lower: lower_bound.as_ref().map(|bound| bind(bound)).transpose()?,
+                    upper: upper_bound.as_ref().map(|bound| bind(bound)).transpose()?,
                 },
                 AccessExpr::Dot(SQLExpr::Identifier(ident)) => {
                     AssignmentStep::Field(self.ident_normalizer.normalize(ident.clone()))
@@ -4780,11 +4810,15 @@ impl SqlToRel<'_> {
         if view_target.is_none()
             && let TableFactor::Table { name, .. } = &table.relation
         {
-            crate::dml_front::refuse_explicit_default(self.context_provider, name, || {
-                assignments
-                    .iter()
-                    .any(|assignment| is_default_identifier_expr(&assignment.value))
-            })?;
+            crate::dml_front::refuse_explicit_default(
+                self.context_provider,
+                name,
+                || {
+                    assignments
+                        .iter()
+                        .any(|assignment| is_default_identifier_expr(&assignment.value))
+                },
+            )?;
         }
         // A write on an automatically updatable view retargets onto its base
         // relation before planning, so defaults, hidden row identity and
@@ -5383,7 +5417,8 @@ impl SqlToRel<'_> {
             (None, Some(indexes)) => Some(InsertConflict::IgnoreOnIndex(indexes)),
             (None, None) => None,
             (Some(_), Some(_)) => {
-                return refusal_err!("42601",
+                return refusal_err!(
+                    "42601",
                     "an INSERT takes IGNORE_ROW_ON_DUPKEY_INDEX or ON CONFLICT, not both"
                 );
             }
@@ -5392,7 +5427,8 @@ impl SqlToRel<'_> {
             return refusal_err!("0A000", "Insert-ignore clause not supported");
         }
         if let Some(priority) = &insert.priority {
-            return refusal_err!("0A000",
+            return refusal_err!(
+                "0A000",
                 "Inserts with a `PRIORITY` clause not supported: {priority:?}"
             );
         }
@@ -5583,7 +5619,9 @@ impl SqlToRel<'_> {
         let mut planner_context = outer_planner_context.clone();
         planner_context.set_resolve_unknowns(false);
         let rows = match rule.scope {
-            Some(scope) => self.plan_rule_action_source(query, scope, &mut planner_context)?,
+            Some(scope) => {
+                self.plan_rule_action_source(query, scope, &mut planner_context)?
+            }
             None => self.query_to_plan_ref(query, &mut planner_context)?,
         };
         Ok(rows.schema().fields().len())
@@ -5831,8 +5869,7 @@ impl SqlToRel<'_> {
                 .map(|(_, expression)| expression.expression().clone())
         };
         let column_default = |name: &str| {
-            view_default(name)
-                .or_else(|| table_source.get_column_default(name).cloned())
+            view_default(name).or_else(|| table_source.get_column_default(name).cloned())
         };
 
         // A VALUES position every row leaves to the column's default is not a
@@ -5881,10 +5918,7 @@ impl SqlToRel<'_> {
             // absent from the write contract, the mutation adapter would
             // replace it with the base table's own default.
             for (column, _) in view_column_defaults {
-                if !names
-                    .iter()
-                    .any(|written| written == column)
-                {
+                if !names.iter().any(|written| written == column) {
                     names.push(column.clone());
                 }
             }
@@ -6128,12 +6162,9 @@ impl SqlToRel<'_> {
                             let provided = !records_target_columns
                                 || target_col_names.iter().any(|column| column == name);
                             let explicit = view_default(name).or_else(|| {
-                                generated_columns
-                                    .as_ref()
-                                    .filter(|_| provided)
-                                    .and_then(|generated| {
-                                        generated.explicit_default(name)
-                                    })
+                                generated_columns.as_ref().filter(|_| provided).and_then(
+                                    |generated| generated.explicit_default(name),
+                                )
                             });
                             ValuesDefault::Column(
                                 explicit.or_else(|| column_default(name)),
@@ -6384,12 +6415,14 @@ impl SqlToRel<'_> {
                     &mut target_read_columns,
                 )?)
             }
-            (true, _, Some(_)) => {
-                refusal_err!("0A000", "ON CONFLICT clause cannot be used with INSERT OVERWRITE")?
-            }
-            (_, true, Some(_)) => {
-                refusal_err!("0A000", "ON CONFLICT clause cannot be used with REPLACE INTO")?
-            }
+            (true, _, Some(_)) => refusal_err!(
+                "0A000",
+                "ON CONFLICT clause cannot be used with INSERT OVERWRITE"
+            )?,
+            (_, true, Some(_)) => refusal_err!(
+                "0A000",
+                "ON CONFLICT clause cannot be used with REPLACE INTO"
+            )?,
             (true, true, None) => plan_err!(
                 "Conflicting insert operations: `overwrite` and `replace_into` cannot both be true"
             )?,
@@ -6691,13 +6724,12 @@ impl SqlToRel<'_> {
                         continue;
                     }
                     let value = match value {
-                        SetValue::Whole(_) if is_default => self
-                            .updated_column_default(
-                                &target,
-                                &[],
-                                generated_columns,
-                                table_source.as_ref(),
-                            )?,
+                        SetValue::Whole(_) if is_default => self.updated_column_default(
+                            &target,
+                            &[],
+                            generated_columns,
+                            table_source.as_ref(),
+                        )?,
                         SetValue::OfView(default) => {
                             self.context_provider.bind_column_default(default)?
                         }
@@ -6837,18 +6869,20 @@ impl SqlToRel<'_> {
             )?),
             Some(ast::ConflictTarget::OnConstraint(_)) => constraint
                 .map(|constraint| ConflictTarget::OnConstraint(constraint.to_string())),
-            Some(ast::ConflictTarget::Inference(inference)) => Some(self.infer_arbiters(
-                inference
-                    .elements
-                    .iter()
-                    .map(|element| element.expr.clone())
-                    .collect(),
-                inference.predicate.as_ref(),
-                table_source.as_ref(),
-                view_target.map(|target| (target, &table_ref)),
-                planner_context,
-                target_read_columns,
-            )?),
+            Some(ast::ConflictTarget::Inference(inference)) => Some(
+                self.infer_arbiters(
+                    inference
+                        .elements
+                        .iter()
+                        .map(|element| element.expr.clone())
+                        .collect(),
+                    inference.predicate.as_ref(),
+                    table_source.as_ref(),
+                    view_target.map(|target| (target, &table_ref)),
+                    planner_context,
+                    target_read_columns,
+                )?,
+            ),
         };
 
         Ok(OnConflict::new(conflict_target, action))
@@ -6875,16 +6909,15 @@ impl SqlToRel<'_> {
         target_read_columns: &mut Vec<String>,
     ) -> Result<ConflictTarget> {
         let schema = DFSchema::try_from(table_source.schema())?;
-        let inference_key = |expr: &Expr| {
-            self.context_provider
-                .conflict_inference_key(expr, &schema)
-        };
+        let inference_key =
+            |expr: &Expr| self.context_provider.conflict_inference_key(expr, &schema);
         let view_schema = view
             .map(|(target, qualifier)| view_row_schema(target, &schema, qualifier))
             .transpose()?;
         let clause_schema = view_schema.as_deref().unwrap_or(&schema);
         let mut written_key = |written: &SQLExpr| -> Result<String> {
-            let planned = self.sql_to_expr_ref(written, clause_schema, planner_context)?;
+            let planned =
+                self.sql_to_expr_ref(written, clause_schema, planner_context)?;
             // The clause reads the columns it names.
             target_read_columns.extend(
                 planned
@@ -6923,14 +6956,18 @@ impl SqlToRel<'_> {
             if keys != elements {
                 continue;
             }
-            let index_predicate =
-                candidate.predicate.as_ref().map(inference_key).transpose()?;
+            let index_predicate = candidate
+                .predicate
+                .as_ref()
+                .map(inference_key)
+                .transpose()?;
             if index_predicate.is_none() || index_predicate == predicate {
                 arbiters.push(candidate.id);
             }
         }
         if arbiters.is_empty() {
-            return refusal_err!("42P10",
+            return refusal_err!(
+                "42P10",
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification"
             );
         }
@@ -7095,7 +7132,8 @@ impl SqlToRel<'_> {
         )?;
 
         if !self.has_table("information_schema", "columns") {
-            return refusal_err!("0A000",
+            return refusal_err!(
+                "0A000",
                 "SHOW COLUMNS is not supported unless information_schema is enabled"
             );
         }
@@ -7209,7 +7247,8 @@ ON p.function_name = r.routine_name
         sql_table_name: ObjectName,
     ) -> Result<LogicalPlan> {
         if !self.has_table("information_schema", "tables") {
-            return refusal_err!("0A000",
+            return refusal_err!(
+                "0A000",
                 "SHOW CREATE TABLE is not supported unless information_schema is enabled"
             );
         }

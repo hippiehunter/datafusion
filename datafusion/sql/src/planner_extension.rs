@@ -29,8 +29,8 @@ use datafusion_common::error::{
 };
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Constraints, DFSchema, DataFusionError, Result, Span, TableReference,
-    ScalarValue, config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
+    Constraints, DFSchema, DataFusionError, Result, ScalarValue, Span, TableReference,
+    config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
 };
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::expr::{
@@ -1372,7 +1372,11 @@ pub trait ContextProvider {
     /// Gantry: construct the host's error for a statement that inserts a
     /// non-DEFAULT value into a generated column (`insert`), or updates one to
     /// anything but DEFAULT (`!insert`).
-    fn generated_column_write_error(&self, column: &str, insert: bool) -> DataFusionError {
+    fn generated_column_write_error(
+        &self,
+        column: &str,
+        insert: bool,
+    ) -> DataFusionError {
         sqlstate_datafusion_err_with_detail(
             "428C9",
             if insert {
@@ -1401,7 +1405,9 @@ pub trait ContextProvider {
             } else {
                 format!("column \"{column}\" can only be updated to DEFAULT")
             },
-            format!("Column \"{column}\" is an identity column defined as GENERATED ALWAYS."),
+            format!(
+                "Column \"{column}\" is an identity column defined as GENERATED ALWAYS."
+            ),
         )
     }
 
@@ -2866,10 +2872,7 @@ impl DmlGeneratedColumns {
     pub fn on_null_default(&self, column: &str, update: bool) -> Option<Expr> {
         self.on_null_defaults
             .iter()
-            .find(|default| {
-                default.column == column
-                    && (!update || default.on_update)
-            })
+            .find(|default| default.column == column && (!update || default.on_update))
             .map(|default| default.default.expression().clone())
     }
 
@@ -2893,18 +2896,12 @@ impl DmlGeneratedColumns {
         expression: &BoundSqlExpression,
         assigned: &[String],
     ) -> bool {
-        self.virtual_columns
-            .iter()
-            .any(|name| name == column)
+        self.virtual_columns.iter().any(|name| name == column)
             || expression
                 .expression()
                 .column_refs()
                 .into_iter()
-                .any(|read| {
-                    assigned
-                        .iter()
-                        .any(|assigned| *assigned == read.name)
-                })
+                .any(|read| assigned.iter().any(|assigned| *assigned == read.name))
     }
 }
 

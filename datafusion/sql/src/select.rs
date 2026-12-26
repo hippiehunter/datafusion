@@ -26,16 +26,17 @@ use crate::outer_aggregates::hoist_outer_level_aggregates;
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel, WindowClauseEntry};
 use crate::query::{to_order_by_exprs_with_select, without_repeated_sort_keys};
 use crate::utils::{
-    check_columns_satisfy_exprs, distinctly_named_window_exprs, extract_aliases, rebase_expr, rebase_expr_onto, resolve_aliases_to_exprs,
-    resolve_columns, rewrite_recursive_unnests_bottom_up,
+    check_columns_satisfy_exprs, distinctly_named_window_exprs, extract_aliases,
+    rebase_expr, rebase_expr_onto, resolve_aliases_to_exprs, resolve_columns,
+    rewrite_recursive_unnests_bottom_up,
 };
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::{
     DataFusionErrorBuilder, sqlstate_datafusion_err, sqlstate_datafusion_err_with_hint,
 };
-use datafusion_common::refusal_err;
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -45,7 +46,8 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
 };
 use datafusion_expr::expr::{
-    self, Alias, AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource, WildcardOptions, WildcardRename, WildcardReplace, WindowReference,
+    self, Alias, AllExpr, AnyExpr, Exists, InSubquery, QuantifiedSource, WildcardOptions,
+    WildcardRename, WildcardReplace, WindowReference,
 };
 use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
@@ -66,9 +68,9 @@ use sqlparser::ast::{
     AstBox as SQLBox, AttachedToken, Distinct, Expr as SQLExpr, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, GroupBySetQuantifier, Ident, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, OrderBy, OrderByExpr,
-    OrderByKind, OrderByOptions, Query as SQLQuery, SelectFlavor, SelectItemQualifiedWildcardKind,
-    SetExpr, TableAlias, TableFactor, Value, ValueWithSpan, WildcardAdditionalOptions,
-    WindowSpec, WindowType,
+    OrderByKind, OrderByOptions, Query as SQLQuery, SelectFlavor,
+    SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor, Value,
+    ValueWithSpan, WildcardAdditionalOptions, WindowSpec, WindowType,
 };
 use sqlparser::ast::{NamedWindowDefinition, Select, SelectItem, TableWithJoins};
 
@@ -613,61 +615,73 @@ impl SqlToRel<'_> {
             _ => None,
         };
         let query_order_by = query_order_by.filter(|_| siblings.is_none());
-        let (base_plan, empty_from) = match (&select.connect_by, select.selection.as_deref()) {
-            (Some(connect_by), _) => {
-                let plan = self.plan_hierarchy(
-                    select,
-                    connect_by,
-                    siblings,
-                    query_order_by,
-                    counter.as_ref(),
-                    planner_context,
-                )?;
-                (plan, false)
-            }
-            (None, _) if siblings.is_some() => {
-                return Err(sqlstate_datafusion_err(
-                    "42601",
-                    "ORA-30929: ORDER SIBLINGS BY clause not allowed here",
-                ));
-            }
-            (None, Some(selection))
-                if !select.from.is_empty()
-                    && outer_join_marker::writes_outer_join_marker(selection) =>
-            {
-                let plan = self.plan_marked_outer_joins(
-                    &select.from,
-                    selection,
-                    counter.as_ref(),
-                    planner_context,
-                )?;
-                (plan, false)
-            }
-            (None, selection) => {
-                let plan = self.plan_from_tables_ref(&select.from, planner_context)?;
-                let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
-                let plan = match &counter {
-                    Some(counter) if Self::numbers_rows_of(counter, &plan) => {
-                        let mut written = Vec::new();
-                        if let Some(selection) = selection {
-                            outer_join_marker::conjuncts(selection, &mut written);
+        let (base_plan, empty_from) =
+            match (&select.connect_by, select.selection.as_deref()) {
+                (Some(connect_by), _) => {
+                    let plan = self.plan_hierarchy(
+                        select,
+                        connect_by,
+                        siblings,
+                        query_order_by,
+                        counter.as_ref(),
+                        planner_context,
+                    )?;
+                    (plan, false)
+                }
+                (None, _) if siblings.is_some() => {
+                    return Err(sqlstate_datafusion_err(
+                        "42601",
+                        "ORA-30929: ORDER SIBLINGS BY clause not allowed here",
+                    ));
+                }
+                (None, Some(selection))
+                    if !select.from.is_empty()
+                        && outer_join_marker::writes_outer_join_marker(selection) =>
+                {
+                    let plan = self.plan_marked_outer_joins(
+                        &select.from,
+                        selection,
+                        counter.as_ref(),
+                        planner_context,
+                    )?;
+                    (plan, false)
+                }
+                (None, selection) => {
+                    let plan =
+                        self.plan_from_tables_ref(&select.from, planner_context)?;
+                    let empty_from = matches!(plan, LogicalPlan::EmptyRelation(_));
+                    let plan = match &counter {
+                        Some(counter) if Self::numbers_rows_of(counter, &plan) => {
+                            let mut written = Vec::new();
+                            if let Some(selection) = selection {
+                                outer_join_marker::conjuncts(selection, &mut written);
+                            }
+                            self.plan_counted_rows(
+                                plan,
+                                &written,
+                                counter,
+                                planner_context,
+                            )?
                         }
-                        self.plan_counted_rows(plan, &written, counter, planner_context)?
-                    }
-                    _ => self.plan_selection_ref(selection, plan, planner_context)?,
-                };
-                (plan, empty_from)
-            }
-        };
+                        _ => self.plan_selection_ref(selection, plan, planner_context)?,
+                    };
+                    (plan, empty_from)
+                }
+            };
 
         let projection = select.projection.as_slice();
 
         // Process the SELECT expressions
-        let prepared =
-            self.prepare_select_exprs_ref(&base_plan, projection, empty_from, planner_context)?;
+        let prepared = self.prepare_select_exprs_ref(
+            &base_plan,
+            projection,
+            empty_from,
+            planner_context,
+        )?;
         let select_exprs =
             self.hierarchy_select_list(planner_context, &prepared.items, prepared.exprs);
-        let select_exprs = row_counter::counter_out_of_wildcards(&base_plan, select_exprs);
+        let select_exprs =
+            row_counter::counter_out_of_wildcards(&base_plan, select_exprs);
         let select_exprs = select_exprs
             .into_iter()
             .map(|select_expr| match select_expr {
@@ -785,8 +799,11 @@ impl SqlToRel<'_> {
                 // joins are stated by the WHERE clause alone.
                 let enclosing_marks =
                     planner_context.replace_outer_join_marks(Some(Vec::new()));
-                let having_expr =
-                    self.sql_expr_to_logical_expr(having_expr, having_schema, planner_context);
+                let having_expr = self.sql_expr_to_logical_expr(
+                    having_expr,
+                    having_schema,
+                    planner_context,
+                );
                 planner_context.replace_outer_join_marks(enclosing_marks);
                 let having_expr = having_expr?;
                 let having_expr =
@@ -880,7 +897,9 @@ impl SqlToRel<'_> {
                         .zip(&output_names)
                         .enumerate()
                         .filter_map(|(position, (item, name))| match (item, name) {
-                            (Expr::Alias(_), Some(name)) if alias_map.contains_key(name) => {
+                            (Expr::Alias(_), Some(name))
+                                if alias_map.contains_key(name) =>
+                            {
                                 Some((name.clone(), position))
                             }
                             _ => None,
@@ -1191,10 +1210,13 @@ impl SqlToRel<'_> {
                 order_by_rex = order_by_rex
                     .iter()
                     .map(|sort| {
-                        rebase_expr_onto(&sort.expr, &window_func_exprs, &window_outputs,
+                        rebase_expr_onto(
+                            &sort.expr,
+                            &window_func_exprs,
+                            &window_outputs,
                             &plan,
                         )
-                            .map(|expr| sort.with_expr(expr))
+                        .map(|expr| sort.with_expr(expr))
                     })
                     .collect::<Result<Vec<SortExpr>>>()?;
             }
@@ -1207,7 +1229,8 @@ impl SqlToRel<'_> {
         let plan = if let Some(qualify_expr) = qualify_expr_post_aggr {
             // Validate that QUALIFY is used with window functions
             if window_func_exprs.is_empty() {
-                return refusal_err!("42601",
+                return refusal_err!(
+                    "42601",
                     "QUALIFY clause requires window functions in the SELECT list or QUALIFY clause"
                 );
             }
@@ -1216,13 +1239,16 @@ impl SqlToRel<'_> {
             let resolved = |exprs: &[Expr]| {
                 exprs
                     .iter()
-                .map(|expr| resolve_columns(expr, &plan))
-                .collect::<Result<Vec<Expr>>>()
+                    .map(|expr| resolve_columns(expr, &plan))
+                    .collect::<Result<Vec<Expr>>>()
             };
             let windows_projection_exprs = resolved(&window_func_exprs)?;
 
             // Rewrite the qualify expression to reference columns from the window plan
-            let qualify_expr_post_window = rebase_expr_onto(&qualify_expr, &windows_projection_exprs, &resolved(&window_outputs)?,
+            let qualify_expr_post_window = rebase_expr_onto(
+                &qualify_expr,
+                &windows_projection_exprs,
+                &resolved(&window_outputs)?,
                 &plan,
             )?;
 
@@ -1530,19 +1556,22 @@ impl SqlToRel<'_> {
     ) -> Result<LogicalPlan> {
         let resolve_unknowns = planner_context.take_resolve_unknowns();
         let plan = self.plan_selection_ref(selection, input, planner_context)?;
-        let prepared = self.prepare_select_exprs_ref(&plan, items, false, planner_context)?;
+        let prepared =
+            self.prepare_select_exprs_ref(&plan, items, false, planner_context)?;
         let select_exprs = carried
             .into_iter()
             .map(SelectExpr::Expression)
             .map(Ok)
-            .chain(prepared.exprs.into_iter().map(|select_expr| match select_expr {
-                SelectExpr::Expression(expr) => hoist_outer_level_aggregates(
-                    expr,
-                    plan.schema().as_ref(),
-                    planner_context,
-                )
-                .map(SelectExpr::Expression),
-                other => Ok(other),
+            .chain(prepared.exprs.into_iter().map(|select_expr| {
+                match select_expr {
+                    SelectExpr::Expression(expr) => hoist_outer_level_aggregates(
+                        expr,
+                        plan.schema().as_ref(),
+                        planner_context,
+                    )
+                    .map(SelectExpr::Expression),
+                    other => Ok(other),
+                }
             }))
             .collect::<Result<Vec<_>>>()?;
         let select_exprs = self.project(plan.clone(), select_exprs)?.expressions();
@@ -1558,7 +1587,8 @@ impl SqlToRel<'_> {
                 "window functions are not allowed in a select list over supplied rows",
             ));
         }
-        let select_exprs = self.target_list(select_exprs, plan.schema(), resolve_unknowns)?;
+        let select_exprs =
+            self.target_list(select_exprs, plan.schema(), resolve_unknowns)?;
         self.try_process_unnest(plan, select_exprs)
     }
 
@@ -2128,7 +2158,8 @@ impl SqlToRel<'_> {
                     SelectItemQualifiedWildcardKind::ObjectName(name),
                     options,
                 ) => Some((name, Some(options))),
-                SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. } => {
+                SelectItem::UnnamedExpr(item)
+                | SelectItem::ExprWithAlias { expr: item, .. } => {
                     parenthesized_relation_wildcard(item).map(|name| (name, None))
                 }
                 SelectItem::QualifiedWildcard(..) | SelectItem::Wildcard(_) => None,
@@ -2159,7 +2190,11 @@ impl SqlToRel<'_> {
             }
         }
         let mut prepared_select_exprs = error_builder.error_or(prepared_select_exprs)?;
-        self.label_unaliased_expressions(&items, &mut prepared_select_exprs, plan.schema());
+        self.label_unaliased_expressions(
+            &items,
+            &mut prepared_select_exprs,
+            plan.schema(),
+        );
         Ok(PreparedSelectList {
             exprs: prepared_select_exprs,
             items,
@@ -2176,10 +2211,11 @@ impl SqlToRel<'_> {
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 _,
             ) => Self::reference_start_span(name),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(expr), _) => {
-                Self::relation_name_from_wildcard_expr(expr)
-                    .and_then(|name| Self::reference_start_span(&name))
-            }
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::Expr(expr),
+                _,
+            ) => Self::relation_name_from_wildcard_expr(expr)
+                .and_then(|name| Self::reference_start_span(&name)),
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 parenthesized_relation_wildcard(expr).and_then(Self::reference_start_span)
             }
@@ -2213,9 +2249,12 @@ impl SqlToRel<'_> {
             .map(|(item, prepared)| match (item, prepared) {
                 // A pseudocolumn the dialect carries in a system column is
                 // a result column of its own name.
-                (SelectItem::UnnamedExpr(_), SelectExpr::Expression(Expr::Column(column))) => {
-                    self.context_provider.system_column_output_name(&column.name)
-                }
+                (
+                    SelectItem::UnnamedExpr(_),
+                    SelectExpr::Expression(Expr::Column(column)),
+                ) => self
+                    .context_provider
+                    .system_column_output_name(&column.name),
                 (SelectItem::UnnamedExpr(expression), SelectExpr::Expression(expr))
                     if !unnests_struct(expr, input_schema) =>
                 {
@@ -2312,7 +2351,10 @@ impl SqlToRel<'_> {
                 return Ok(fields);
             }
         }
-        refusal_err!("0A000", "Qualified wildcard with expression not supported: {row_expr}")
+        refusal_err!(
+            "0A000",
+            "Qualified wildcard with expression not supported: {row_expr}"
+        )
     }
 
     fn sql_select_to_rex_ref(
@@ -2372,7 +2414,10 @@ impl SqlToRel<'_> {
             SelectItem::Wildcard(options) => {
                 Self::check_wildcard_options(options)?;
                 if empty_from {
-                    return refusal_err!("42601", "SELECT * with no tables specified is not valid");
+                    return refusal_err!(
+                        "42601",
+                        "SELECT * with no tables specified is not valid"
+                    );
                 }
                 let planned_options =
                     self.plan_wildcard_options(plan, planner_context, options)?;

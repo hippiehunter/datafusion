@@ -132,7 +132,9 @@ fn apart_and_moved(expression: Expr, reads: &dyn RowReads) -> Result<Expr> {
         },
     )?;
     if captured.get() {
-        return internal_err!("a relation of a subquery hides the row its expression is over");
+        return internal_err!(
+            "a relation of a subquery hides the row its expression is over"
+        );
     }
     Ok(moved)
 }
@@ -232,7 +234,11 @@ impl RowWalk<'_> {
 
     /// Rewrite `subquery`, inside the queries `enclosing`, and tell whether
     /// it reads the row.
-    fn subquery(&self, subquery: &mut Subquery, enclosing: &mut Enclosing) -> Result<bool> {
+    fn subquery(
+        &self,
+        subquery: &mut Subquery,
+        enclosing: &mut Enclosing,
+    ) -> Result<bool> {
         let own = schemas_of(&subquery.subquery)?;
         let plan = self.plan(subquery.subquery.as_ref().clone(), &own, enclosing)?;
         if !plan.transformed {
@@ -646,7 +652,8 @@ mod tests {
 
     #[test]
     fn a_subquery_reads_the_row_its_expression_moved_to() {
-        let kept = rewrite_row_reads(reading("ok", "h.id"), &ToBoundRow(row("h"))).unwrap();
+        let kept =
+            rewrite_row_reads(reading("ok", "h.id"), &ToBoundRow(row("h"))).unwrap();
         assert_eq!(references(&kept), [format!("{BOUND_ROW}.id")]);
         assert_eq!(declared(&kept), [format!("{BOUND_ROW}.id")]);
         let moved = rewrite_row_reads(kept, &to_scan("n")).unwrap();
@@ -667,10 +674,7 @@ mod tests {
     /// scan under the name `h` of the relation between them.
     #[test]
     fn a_relation_between_the_row_and_its_reader_does_not_take_the_reference() {
-        let expression = around(
-            "h",
-            reading("ok", "v.id").and(reading("ok", "h.id")),
-        );
+        let expression = around("h", reading("ok", "v.id").and(reading("ok", "h.id")));
         let kept = rewrite_row_reads(expression, &ToBoundRow(row("v"))).unwrap();
         let moved = rewrite_row_reads(kept, &to_scan("h")).unwrap();
         assert_eq!(references(&moved), ["h.id", "inner\0h.id"]);
@@ -682,11 +686,9 @@ mod tests {
             .apply(|node| {
                 if let LogicalPlan::Filter(filter) = node {
                     relations.extend(
-                        filter
-                            .input
-                            .schema()
-                            .iter()
-                            .filter_map(|(relation, _)| relation.map(ToString::to_string)),
+                        filter.input.schema().iter().filter_map(|(relation, _)| {
+                            relation.map(ToString::to_string)
+                        }),
                     );
                 }
                 Ok(TreeNodeRecursion::Continue)
@@ -729,7 +731,8 @@ mod tests {
 
     #[test]
     fn a_column_the_new_row_computes_is_computed_inside_the_subquery() {
-        let kept = rewrite_row_reads(reading("ok", "h.id"), &ToBoundRow(row("h"))).unwrap();
+        let kept =
+            rewrite_row_reads(reading("ok", "h.id"), &ToBoundRow(row("h"))).unwrap();
         let moved = rewrite_row_reads(
             kept,
             &ToScan {
