@@ -4132,7 +4132,7 @@ impl SqlToRel<'_> {
             None
         };
 
-        let (table_name, table_alias) = match table {
+        let (table_name, table_alias, only) = match table {
             TableFactor::Table {
                 name,
                 alias,
@@ -4140,7 +4140,7 @@ impl SqlToRel<'_> {
                 with_hints,
                 version,
                 with_ordinality,
-                only: _,
+                only,
                 partitions,
                 json_path,
                 sample,
@@ -4170,7 +4170,7 @@ impl SqlToRel<'_> {
                 if !index_hints.is_empty() {
                     return not_impl_err!("MERGE target index hints not supported");
                 }
-                (name, alias)
+                (name, alias, only)
             }
             _ => refusal_err!("42601", "MERGE target must be a table")?,
         };
@@ -4194,11 +4194,14 @@ impl SqlToRel<'_> {
         let target_schema = table_source.schema();
         let target_relation =
             dml_target_relation(&self.ident_normalizer, &table_ref, table_alias.as_ref());
-        let mut target_plan = mark_dml_result_relation(
+        let mut target_scan =
             LogicalPlanBuilder::scan(table_ref.clone(), Arc::clone(&table_source), None)?
-                .build()?,
-            TableScan::into_merge_target,
-        )?;
+                .build()?;
+        if only && let LogicalPlan::TableScan(scan) = &mut target_scan {
+            scan.only = true;
+        }
+        let mut target_plan =
+            mark_dml_result_relation(target_scan, TableScan::into_merge_target)?;
         if let Some(alias) = table_alias {
             target_plan = self.apply_table_alias(target_plan, alias)?;
         }
