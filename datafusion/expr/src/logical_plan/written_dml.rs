@@ -350,9 +350,24 @@ impl WrittenDml {
         if on_conflict.is_some() && op != WrittenDmlOp::Insert {
             return internal_err!("only an INSERT has an ON CONFLICT clause");
         }
+        // A list may name several of its columns alike, as every expression
+        // without a name of its own is; the node's schema names each once.
+        let mut named: HashMap<String, usize> = HashMap::new();
         let fields = returning
             .iter()
-            .map(|expr| expr.to_field(scope.as_ref()))
+            .map(|expr| {
+                let (qualifier, field) = expr.to_field(scope.as_ref())?;
+                let repeats = named.entry(field.name().clone()).or_default();
+                let field = match *repeats {
+                    0 => field,
+                    repeat => {
+                        let name = format!("{}:{repeat}", field.name());
+                        Arc::new(field.as_ref().clone().with_name(name))
+                    }
+                };
+                *repeats += 1;
+                Ok((qualifier, field))
+            })
             .collect::<Result<Vec<_>>>()?;
         let schema = Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?);
         Ok(Self {

@@ -926,8 +926,10 @@ impl SqlToRel<'_> {
     /// column's type; the firing statement's list reads the relation's
     /// columns, or those of the view it passes its write on to that relation
     /// through, which are computed from them, and each column it reads is the
-    /// action's entry at that column's position.
-    fn answer_rule_returning(
+    /// action's entry at that column's position. Where `firing` is itself an
+    /// action that answers another statement's list, what this returns
+    /// answers that one in turn, as an action's own list does.
+    pub fn answer_rule_returning(
         &self,
         plan: LogicalPlan,
         firing: &Statement,
