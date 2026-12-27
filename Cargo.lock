@@ -2196,7 +2196,7 @@ dependencies = [
 [[package]]
 name = "sqlparser"
 version = "0.59.0"
-source = "git+https://github.com/hippiehunter/datafusion-sqlparser-rs.git?rev=0a906e59303d649c374944a55fa222945c81d6f7#0a906e59303d649c374944a55fa222945c81d6f7"
+source = "git+https://github.com/hippiehunter/datafusion-sqlparser-rs.git?rev=e8ed309475258e3598133b8ad4fca9c1f83e5676#e8ed309475258e3598133b8ad4fca9c1f83e5676"
 dependencies = [
  "log",
  "recursive",
@@ -2208,7 +2208,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.4.0"
-source = "git+https://github.com/hippiehunter/datafusion-sqlparser-rs.git?rev=0a906e59303d649c374944a55fa222945c81d6f7#0a906e59303d649c374944a55fa222945c81d6f7"
+source = "git+https://github.com/hippiehunter/datafusion-sqlparser-rs.git?rev=e8ed309475258e3598133b8ad4fca9c1f83e5676#e8ed309475258e3598133b8ad4fca9c1f83e5676"
 dependencies = [
  "proc-macro2",
  "quote",
