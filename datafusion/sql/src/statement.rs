@@ -5848,7 +5848,7 @@ impl SqlToRel<'_> {
         // view retargets it.
         let listless_source = if columns.is_empty() && !rule.plans_rows() {
             let target = self.object_name_to_table_reference(table_name.clone())?;
-            Some(self.context_provider.get_table_source(target)?)
+            Some(self.target_table_source(table_name.span(), target)?)
         } else {
             None
         };
