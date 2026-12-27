@@ -44,7 +44,7 @@ use datafusion_common::refusal_err;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{Column, RecursionUnnestOption, UnnestOptions};
+use datafusion_common::{Column, RecursionUnnestOption, UnnestOptions, TableReference};
 use datafusion_common::{
     DFSchema, DataFusionError, DataFusionSqlStateError, Result, ScalarValue, Span,
     internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err,
@@ -2722,11 +2722,11 @@ impl SqlToRel<'_> {
         let LogicalPlan::Projection(projection) = &plan else {
             return internal_err!("a select list plans as a projection, not {plan}");
         };
-        let mut relations = projection
+        let lists_merged_column = projection
             .schema
             .iter()
-            .filter_map(|(relation, _)| relation);
-        if !relations.any(|relation| relation.is_join()) {
+            .any(|(relation, _)| relation.is_some_and(TableReference::is_join));
+        if !lists_merged_column {
             return Ok(plan);
         }
         // The names are told apart anew, now that the merged columns have none
