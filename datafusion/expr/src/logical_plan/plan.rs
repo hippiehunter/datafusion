@@ -3335,16 +3335,20 @@ impl Projection {
     }
 }
 
-/// The join key columns of one USING join, as written on the join.
+/// The columns the join keys of one USING join are of.
 fn using_join_key_columns(join: &Join) -> Result<Vec<(Column, Column)>> {
     join.on
         .iter()
         .map(|(l, r)| {
-            let Some(l) = l.get_as_join_column() else {
-                return internal_err!("Invalid join key. Expected column, found {l:?}");
+            let Some(l) = l.using_key_column() else {
+                return internal_err!(
+                    "Invalid join key. Expected an operand over one column, found {l:?}"
+                );
             };
-            let Some(r) = r.get_as_join_column() else {
-                return internal_err!("Invalid join key. Expected column, found {r:?}");
+            let Some(r) = r.using_key_column() else {
+                return internal_err!(
+                    "Invalid join key. Expected an operand over one column, found {r:?}"
+                );
             };
             Ok((l.to_owned(), r.to_owned()))
         })
@@ -7667,6 +7671,36 @@ mod tests {
         );
         assert_eq!(using_join.join_constraint, JoinConstraint::Using);
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_using_join_key_may_convert_its_column() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
+        let left = table_scan(Some("t1"), &schema, None)?.build()?;
+        let right = table_scan(Some("t2"), &schema, None)?.build()?;
+        let join = |key: Expr| {
+            Join::try_new(
+                Arc::new(left.clone()),
+                Arc::new(right.clone()),
+                vec![(key, col("t2.id"))],
+                None,
+                JoinType::Inner,
+                JoinConstraint::Using,
+                NullEquality::NullEqualsNothing,
+            )
+            .map(LogicalPlan::Join)
+        };
+
+        let converted = binary_expr(col("t1.id"), Operator::Plus, lit(0));
+        let using = join(converted)?.using_columns()?;
+        assert_eq!(using.len(), 1);
+        assert_eq!(
+            using[0].columns,
+            HashSet::from([Column::from("t1.id"), Column::from("t2.id")])
+        );
+
+        assert!(join(lit(1))?.using_columns().is_err());
         Ok(())
     }
 

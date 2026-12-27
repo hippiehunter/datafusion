@@ -1119,6 +1119,19 @@ pub trait ContextProvider {
         Ok(rows)
     }
 
+    /// The left and right values of the column a USING or NATURAL join
+    /// merges, `columns` over the join's `schema`, each converted to the type
+    /// the merged column has. A value that needs no conversion is returned as
+    /// it stands, which an inner join reads in preference to a converted one.
+    /// `None` leaves the type to DataFusion's comparison coercion.
+    fn plan_using_column_values(
+        &self,
+        _columns: [Expr; 2],
+        _schema: &DFSchema,
+    ) -> Result<Option<[Expr; 2]>> {
+        Ok(None)
+    }
+
     /// The select list of one query level, over `schema`, before its
     /// projection is built. `resolve_unknowns` says whether the level gives
     /// its untyped values a type of their own, as PostgreSQL's

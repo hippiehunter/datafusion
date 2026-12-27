@@ -113,9 +113,9 @@ fn is_using_join_column_list(projection: &Projection) -> Result<bool> {
     }
     let (merged, rest) = projection.expr.split_at(join.on.len());
     for ((left_key, _), expr) in join.on.iter().zip(merged) {
-        let Expr::Column(key) = left_key else {
+        let Some(key) = left_key.using_key_column() else {
             return internal_err!(
-                "Invalid join key. Expected column, found {left_key:?}"
+                "Invalid join key. Expected an operand over one column, found {left_key:?}"
             );
         };
         let Expr::Alias(alias) = expr else {
@@ -1490,36 +1490,21 @@ impl Unparser<'_> {
 
     /// Convert the components of a USING clause to the USING AST. Returns
     /// 'None' if the conditions are not compatible with a USING expression,
-    /// e.g. non-column expressions or non-matching names.
+    /// e.g. operands over no single column or over non-matching names.
     fn join_using_to_sql(
         &self,
         join_conditions: &[(Expr, Expr)],
     ) -> Option<ast::JoinConstraint> {
         let mut object_names = Vec::with_capacity(join_conditions.len());
         for (left, right) in join_conditions {
-            match (left, right) {
-                (
-                    Expr::Column(Column {
-                        relation: _,
-                        name: left_name,
-                        spans: _,
-                    }),
-                    Expr::Column(Column {
-                        relation: _,
-                        name: right_name,
-                        spans: _,
-                    }),
-                ) if left_name == right_name => {
-                    // For example, if the join condition `t1.id = t2.id`
-                    // this is represented as two columns like `[t1.id, t2.id]`
-                    // This code forms `id` (without relation name)
-                    let ident = self.new_ident_quoted_if_needs(left_name.to_string());
-                    object_names.push(ast::ObjectName::from(vec![ident]));
-                }
-                // USING is only valid with matching column names; arbitrary expressions
-                // are not allowed
-                _ => return None,
+            // `t1.id` and `t2.id`, however each is converted to be compared,
+            // are the keys `USING (id)` states.
+            let name = &left.using_key_column()?.name;
+            if *name != right.using_key_column()?.name {
+                return None;
             }
+            let ident = self.new_ident_quoted_if_needs(name.to_string());
+            object_names.push(ast::ObjectName::from(vec![ident]));
         }
         Some(ast::JoinConstraint::Using(object_names))
     }

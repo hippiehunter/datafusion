@@ -130,7 +130,7 @@ impl SqlToRel<'_> {
                             alias: None,
                             args: None,
                             with_hints: vec![],
-                            version: None,
+                            version: table.version.clone(),
                             with_ordinality: false,
                             only: relation.only,
                             partitions: vec![],

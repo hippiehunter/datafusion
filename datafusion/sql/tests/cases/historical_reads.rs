@@ -154,6 +154,7 @@ fn a_position_stays_with_the_item_that_names_it() {
     for (sql, expected) in [
         ("SELECT * FROM j1 AS OF SYSTEM TIME 7", vec![at(7)]),
         ("SELECT * FROM j1 FOR SYSTEM_TIME AS OF 7", vec![at(7)]),
+        ("TABLE j1 AS OF SYSTEM TIME 7", vec![at(7)]),
         (
             "SELECT * FROM (SELECT * FROM j1 AS OF SYSTEM TIME 7) x",
             vec![at(7)],

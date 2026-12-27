@@ -2109,6 +2109,15 @@ impl Expr {
         }
     }
 
+    /// The column a key of a USING join is of: the one column the key reads.
+    /// A key is that column itself, or the operand the comparison of the
+    /// pair converts it to.
+    pub fn using_key_column(&self) -> Option<&Column> {
+        let mut columns = self.column_refs().into_iter();
+        let column = columns.next()?;
+        columns.next().is_none().then_some(column)
+    }
+
     /// Return all references to columns in this expression.
     ///
     /// # Example

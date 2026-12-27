@@ -16,20 +16,28 @@
 // under the License.
 
 use crate::planner::{PlannerContext, SqlToRel};
-use arrow::datatypes::DataType;
 use datafusion_common::error::sqlstate_datafusion_err_with_detail;
 use datafusion_common::refusal_datafusion_err;
 use datafusion_common::{
-    Column, Result, TableReference, not_impl_err, sqlstate_datafusion_err,
+    Column, DFSchema, NullEquality, Result, TableReference, not_impl_err,
+    sqlstate_datafusion_err,
 };
 use datafusion_expr::expr::{Alias, Case, Cast};
+use datafusion_expr::logical_plan::{
+    Join as LogicalJoin, JoinConstraint as LogicalJoinConstraint,
+};
 use datafusion_expr::type_coercion::binary::comparison_coercion;
 use datafusion_expr::utils::is_system_column;
-use datafusion_expr::{Expr, JoinType, LogicalPlan, LogicalPlanBuilder, lit};
+use datafusion_expr::{
+    BinaryExpr, Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, Operator,
+    lit,
+};
 use sqlparser::ast::{
-    Join, JoinConstraint, JoinOperator, ObjectName, TableFactor, TableWithJoins,
+    BinaryOperator, Join, JoinConstraint, JoinOperator, ObjectName, TableFactor,
+    TableWithJoins,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 impl SqlToRel<'_> {
     pub(crate) fn plan_table_with_joins_ref(
@@ -224,11 +232,17 @@ impl SqlToRel<'_> {
 
     /// A USING or NATURAL join in PostgreSQL's merged-column model.
     ///
+    /// Each pair of join columns compares as `left.name = right.name` does in
+    /// ON. The join's keys are the two operands of that comparison, so a key
+    /// is its column or a conversion of it.
+    ///
     /// The join itself keeps both inputs' columns. The projection placed over
     /// it is the join's column list: one merged column per join name first —
-    /// the left input's value for an inner or left join, the right input's for
-    /// a right join, whichever is not null for a full join, in the two inputs'
-    /// common type — then each input's columns in its own order, the inputs'
+    /// the left input's value for a left join, the right input's for a right
+    /// join, whichever is not null for a full join, and for an inner join the
+    /// one that needs no conversion, the left one where that does not decide,
+    /// all in the two inputs' common type — then each input's columns in its
+    /// own order, the inputs'
     /// copies of the join columns among them, and, for `USING (...) AS alias`,
     /// the merged columns again under that alias. The copies and the aliased
     /// columns are reachable by their qualifier (so `t.*` is `t`'s columns in
@@ -257,41 +271,34 @@ impl SqlToRel<'_> {
             .chain(hidden_columns(&right)?)
             .collect();
 
+        let join_schema = left.schema().join(right.schema())?;
+        let mut compared = Vec::with_capacity(keys.len());
         let mut merged_exprs = Vec::with_capacity(keys.len());
         let mut alias_copies = Vec::new();
         for ((name, l), r) in keys.iter().zip(&left_keys).zip(&right_keys) {
-            let left_type = left
-                .schema()
-                .qualified_field_from_column(l)?
-                .1
-                .data_type()
-                .clone();
-            let right_type = right
-                .schema()
-                .qualified_field_from_column(r)?
-                .1
-                .data_type()
-                .clone();
-            let common = if left_type == right_type {
-                left_type.clone()
-            } else {
-                comparison_coercion(&left_type, &right_type).ok_or_else(|| {
-                    refusal_datafusion_err!("42804",
-                        "JOIN/USING types {left_type} and {right_type} cannot be matched"
-                    )
-                })?
-            };
-            let cast_to_common = |column: &Column, data_type: &DataType| {
-                let expr = Expr::Column(column.clone());
-                if *data_type == common {
-                    expr
-                } else {
-                    Expr::Cast(Cast::new(Box::new(expr), common.clone()))
-                }
-            };
-            let left_value = cast_to_common(l, &left_type);
-            let right_value = cast_to_common(r, &right_type);
+            let left_column = Expr::Column(l.clone());
+            let right_column = Expr::Column(r.clone());
+            // The comparison is planned before the merged column asks for a
+            // type: a pair no operator takes is refused as that.
+            let equality = self.plan_binary_operator(
+                BinaryOperator::Eq,
+                left_column.clone(),
+                right_column.clone(),
+                &join_schema,
+            )?;
+            let equality =
+                self.plan_condition_expr(equality, "JOIN/USING", &join_schema)?;
+            compared.push(compared_operands(equality, l, r));
+            let [left_value, right_value] = self.using_column_values(
+                [left_column.clone(), right_column.clone()],
+                &join_schema,
+            )?;
             let merged = match join_type {
+                JoinType::Inner
+                    if left_value != left_column && right_value == right_column =>
+                {
+                    right_value
+                }
                 JoinType::Inner
                 | JoinType::Left
                 | JoinType::LeftSemi
@@ -321,13 +328,15 @@ impl SqlToRel<'_> {
             merged_exprs.push(merged.alias(name.clone()));
         }
 
-        let join = LogicalPlanBuilder::from(left)
-            .join_using(
-                right,
-                join_type,
-                keys.iter().map(Column::from_name).collect(),
-            )?
-            .build()?;
+        let join = LogicalPlan::Join(LogicalJoin::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            compared,
+            None,
+            join_type,
+            LogicalJoinConstraint::Using,
+            NullEquality::NullEqualsNothing,
+        )?);
         let key_columns: HashSet<&Column> = left_keys.iter().chain(&right_keys).collect();
         let mut exprs = merged_exprs;
         // Each input's columns in its own order, its copies of the join
@@ -352,6 +361,60 @@ impl SqlToRel<'_> {
         exprs.extend(alias_copies);
         LogicalPlanBuilder::from(join).project(exprs)?.build()
     }
+
+    /// The two values of a merged column, in the type the column has: the
+    /// context's, or DataFusion's comparison type where the context names none.
+    fn using_column_values(
+        &self,
+        columns: [Expr; 2],
+        schema: &DFSchema,
+    ) -> Result<[Expr; 2]> {
+        if let Some(values) = self
+            .context_provider
+            .plan_using_column_values(columns.clone(), schema)?
+        {
+            return Ok(values);
+        }
+        let [left, right] = columns;
+        let left_type = left.get_type(schema)?;
+        let right_type = right.get_type(schema)?;
+        if left_type == right_type {
+            return Ok([left, right]);
+        }
+        let common = comparison_coercion(&left_type, &right_type).ok_or_else(|| {
+            refusal_datafusion_err!(
+                "42804",
+                "JOIN/USING types {left_type} and {right_type} cannot be matched"
+            )
+        })?;
+        Ok(
+            [(left, left_type), (right, right_type)].map(|(column, data_type)| {
+                if data_type == common {
+                    column
+                } else {
+                    Expr::Cast(Cast::new(Box::new(column), common.clone()))
+                }
+            }),
+        )
+    }
+}
+
+/// The join keys of the USING columns `left` and `right`: the operands their
+/// planned `equality` compares. A comparison planned as anything else than `=`
+/// over one operand of each, such as a call over both, keys the columns, and
+/// the rules that read USING keys give the pair its meaning.
+fn compared_operands(equality: Expr, left: &Column, right: &Column) -> (Expr, Expr) {
+    if let Expr::BinaryExpr(BinaryExpr {
+        left: left_operand,
+        op: Operator::Eq,
+        right: right_operand,
+    }) = equality
+        && left_operand.using_key_column() == Some(left)
+        && right_operand.using_key_column() == Some(right)
+    {
+        return (*left_operand, *right_operand);
+    }
+    (Expr::Column(left.clone()), Expr::Column(right.clone()))
 }
 
 /// The columns a USING join beneath `plan` hides from unqualified lookup and
