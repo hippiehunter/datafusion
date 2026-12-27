@@ -29,7 +29,7 @@ use datafusion_common::refusal_err;
 use datafusion_common::error::sqlstate_datafusion_err;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    DFSchema, DataFusionError, Result, ScalarValue, internal_datafusion_err,
+    DFSchema, DataFusionError, Diagnostic, Result, ScalarValue, internal_datafusion_err,
     not_impl_err,
 };
 use datafusion_expr::expr::{BinaryExpr, Placeholder};
@@ -47,6 +47,18 @@ use std::str::FromStr;
 
 fn literal_syntax_error(message: &str) -> DataFusionError {
     DataFusionError::SQL(format!("ParserError({message:?})").into_boxed_str(), None)
+}
+
+/// The refusal of `param`, a parameter written at `span` that the statement
+/// does not have.
+fn missing_parameter(
+    param: &str,
+    span: sqlparser::tokenizer::Span,
+) -> DataFusionError {
+    let message = format!("there is no parameter {param}");
+    sqlstate_datafusion_err("42P02", message.clone()).with_diagnostic(
+        Diagnostic::new_error(message, crate::utils::convert_parser_span(span)),
+    )
 }
 
 impl SqlToRel<'_> {
@@ -214,19 +226,13 @@ impl SqlToRel<'_> {
         let index = param[1..].parse::<usize>();
         let idx = match index {
             Ok(0) => {
-                return Err(sqlstate_datafusion_err(
-                    "42P02",
-                    format!("there is no parameter {param}"),
-                ));
+                return Err(missing_parameter(&param, span));
             }
             Ok(index)
                 if planner_context.parameter_list_is_fixed()
                     && index > param_data_types.len() =>
             {
-                return Err(sqlstate_datafusion_err(
-                    "42P02",
-                    format!("there is no parameter {param}"),
-                ));
+                return Err(missing_parameter(&param, span));
             }
             Ok(index) => index - 1,
             Err(_) => {
@@ -244,7 +250,7 @@ impl SqlToRel<'_> {
                             format!("${}", pos + 1),
                             param_data_types.get(pos).cloned(),
                         ))),
-                        None => refusal_err!("42P02", "there is no parameter {param}"),
+                        None => Err(missing_parameter(&param, span)),
                     }
                 };
             }

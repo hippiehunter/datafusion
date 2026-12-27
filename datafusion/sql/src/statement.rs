@@ -19,7 +19,7 @@ use sqlparser::ast::{
     CheckConstraint, ForeignKeyConstraint, PrimaryKeyConstraint, UniqueConstraint,
 };
 use sqlparser::ast::{
-    CreateTableLikeDefaults, CreateTableLikeOption, TableLikeOptionKind,
+    CreateTableLikeDefaults, CreateTableLikeOption, Spanned, TableLikeOptionKind,
 };
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -3271,6 +3271,23 @@ impl SqlToRel<'_> {
         self.qualify_dml_rows(scan, condition)
     }
 
+    /// The source of the table a statement writes. A table that is not found is
+    /// reported where the statement names it, at `written`.
+    fn target_table_source(
+        &self,
+        written: sqlparser::tokenizer::Span,
+        table: TableReference,
+    ) -> Result<Arc<dyn TableSource>> {
+        self.context_provider
+            .get_table_source(table.clone())
+            .map_err(|error| {
+                error.with_diagnostic(Diagnostic::new_error(
+                    format!("table \"{table}\" is written here"),
+                    convert_parser_span(written),
+                ))
+            })
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn delete_to_plan_ref(
         &self,
@@ -3327,8 +3344,9 @@ impl SqlToRel<'_> {
         };
 
         // Do a table lookup to verify the table exists
+        let written = table_name.span();
         let table_ref = self.object_name_to_table_reference(table_name)?;
-        let table_source = self.context_provider.get_table_source(table_ref.clone())?;
+        let table_source = self.target_table_source(written, table_ref.clone())?;
         let table_schema = DFSchema::try_from(table_source.schema())?;
         let target_relation =
             dml_target_relation(&self.ident_normalizer, &table_ref, table_alias.as_ref());
@@ -4186,8 +4204,9 @@ impl SqlToRel<'_> {
             _ => refusal_err!("42601", "MERGE target must be a table")?,
         };
 
+        let written = table_name.span();
         let table_ref = self.object_name_to_table_reference(table_name)?;
-        let table_source = self.context_provider.get_table_source(table_ref.clone())?;
+        let table_source = self.target_table_source(written, table_ref.clone())?;
         let table_source = match view_target
             .as_ref()
             .and_then(|target| target.base_source.as_ref())
@@ -5019,8 +5038,9 @@ impl SqlToRel<'_> {
             .dml_view_uses_instead_of_trigger(&table_name, DmlViewEvent::Update);
 
         // Do a table lookup to verify the table exists
+        let written = table_name.span();
         let table_name = self.object_name_to_table_reference(table_name)?;
-        let table_source = self.context_provider.get_table_source(table_name.clone())?;
+        let table_source = self.target_table_source(written, table_name.clone())?;
         let table_schema = Arc::new(DFSchema::try_from_qualified_schema(
             table_name.clone(),
             &table_source.schema(),
@@ -5925,10 +5945,11 @@ impl SqlToRel<'_> {
             Vec::new()
         };
         // Do a table lookup to verify the table exists
+        let written = table_name.span();
         let table_name = self.object_name_to_table_reference(table_name.clone())?;
         let table_source = match listless_source {
             Some(source) => source,
-            None => self.context_provider.get_table_source(table_name.clone())?,
+            None => self.target_table_source(written, table_name.clone())?,
         };
         let table_schema = DFSchema::try_from(table_source.schema())?;
         // A system column the statement reads is a column of the target's
@@ -7238,8 +7259,9 @@ impl SqlToRel<'_> {
             return crate::view_dml::stamp_base_source(plan, &view_target);
         }
         // Do a table lookup to verify the table exists
+        let written = table_name.span();
         let table_name = self.object_name_to_table_reference(table_name)?;
-        let table_source = self.context_provider.get_table_source(table_name.clone())?;
+        let table_source = self.target_table_source(written, table_name.clone())?;
         let table_schema = DFSchema::try_from(table_source.schema())?;
 
         // For INSERT DEFAULT VALUES, we create a synthetic VALUES clause with DEFAULT for each column
