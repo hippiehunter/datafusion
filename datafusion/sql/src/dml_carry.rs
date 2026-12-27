@@ -26,10 +26,11 @@
 //! columns. They are planned here, before logical optimization, so projection
 //! pruning keeps them: the DML node reads every column of its input.
 //!
-//! A positive `IN` over an uncorrelated subquery and a correlated `EXISTS` of
-//! the WHERE clause are pulled up into [`JoinType::LeftSemiCarry`] joins, the
-//! sublinks PostgreSQL's `pull_up_sublinks` turns into semi joins, so the
-//! partner row a target row matched first is carried with it.
+//! The WHERE clause's positive `IN` over an uncorrelated subquery and
+//! correlated `EXISTS` without a locking clause are pulled up into
+//! [`JoinType::LeftSemiCarry`] joins, as PostgreSQL's `pull_up_sublinks`
+//! turns them into semi joins, so the partner row a target row matched first
+//! is carried with it.
 //!
 //! An uncorrelated scalar or `EXISTS` sublink of the WHERE clause or the SET
 //! list is computed once per statement, PostgreSQL's initplan, and
@@ -814,7 +815,10 @@ fn semi_join_of(
                     local.push(conjunct.clone());
                 }
             }
-            if correlated.is_empty() {
+            // Pulling up EXISTS moves the correlation out of the inner
+            // query. A locking EXISTS must instead lock only the first row
+            // that satisfies it for this outer row.
+            if correlated.is_empty() || level_locks_rows(&filter.input)? {
                 return Ok(None);
             }
             for conjunct in &correlated {
@@ -1255,6 +1259,23 @@ fn locking_level_input(plan: &LogicalPlan) -> Option<&LogicalPlan> {
     }
 }
 
+/// A table alias belongs to this query level. A derived table, view or
+/// common table expression locks its own rows at its own level.
+fn level_locks_rows(plan: &LogicalPlan) -> Result<bool> {
+    let visited = plan.apply(|node| {
+        Ok(match node {
+            LogicalPlan::SubqueryAlias(alias) if !alias.is_table_alias() => {
+                TreeNodeRecursion::Jump
+            }
+            LogicalPlan::TableScan(scan) if scan.row_lock.is_some() => {
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(visited == TreeNodeRecursion::Stop)
+}
+
 /// The FROM items of a query level, each with whether a lock reaches one of
 /// its table scans, and the level's own predicates: its filters and join
 /// conditions, not those inside a FROM item.
@@ -1265,13 +1286,7 @@ fn collect_level(
 ) -> Result<()> {
     match plan {
         LogicalPlan::SubqueryAlias(alias) => {
-            // A query level of its own locks its rows itself: to this level
-            // it is a relation it does not lock.
-            let locked = alias.is_table_alias()
-                && alias.input.exists(|node| {
-                    Ok(matches!(node, LogicalPlan::TableScan(scan) if scan.row_lock.is_some()))
-                })?;
-            items.push((alias.alias.clone(), locked));
+            items.push((alias.alias.clone(), level_locks_rows(plan)?));
         }
         LogicalPlan::TableScan(scan) => {
             items.push((scan.table_name.clone(), scan.row_lock.is_some()));
