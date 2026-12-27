@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::error::{
     FunctionCallFailure, FunctionCallFailureKind, function_call_err,
@@ -51,7 +51,8 @@ use datafusion_expr::{
 
 use sqlparser::ast::{
     BinaryOperator, Expr as SQLExpr, Function as SQLFunction, Ident, ObjectName,
-    Query as SQLQuery, SetOperator, TableAlias, TableFactor, UnaryOperator, Value,
+    Query as SQLQuery, SetOperator, TableAlias, TableFactor, TablePartition,
+    UnaryOperator, Value,
 };
 
 use crate::definition_plan::FunctionRelationCall;
@@ -623,6 +624,15 @@ pub trait ContextProvider {
         false
     }
 
+    /// Gantry: whether the text being planned is a stored definition's rather
+    /// than a statement's. Release 0.9.8 stored definitions that name a column
+    /// a USING join merged by its name alone beside other columns of the name,
+    /// which is ambiguous in a statement; the name means the merged column
+    /// there. `false`, the default, plans every text as a statement's.
+    fn reads_stored_text(&self) -> bool {
+        false
+    }
+
     /// How a locking clause's `OF` names resolve ([`LockOfNames`]).
     fn lock_of_names(&self) -> LockOfNames {
         LockOfNames::Relations
@@ -1003,6 +1013,37 @@ pub trait ContextProvider {
         _rule_relation: Option<&str>,
     ) -> Result<Option<ViewDmlTarget>> {
         Ok(None)
+    }
+
+    /// Gantry: the partition `partition` of the table `table`, both as the
+    /// statement names them after each other. `values` are those of a
+    /// `PARTITION FOR (value, ...)`, planned over no row, or why they do not
+    /// plan. The one place that says what such a pair names, and refuses one
+    /// that names no partition.
+    fn resolve_table_partition(
+        &self,
+        _table: &ObjectName,
+        _partition: &TablePartition,
+        _values: Result<Vec<Expr>>,
+    ) -> Result<NamedTablePartition> {
+        refusal_err!("0A000", "naming a partition of a table is not supported")
+    }
+
+    /// Gantry: how an INSERT into the partition
+    /// [`Self::resolve_table_partition`] finds writes it: the partition is the
+    /// relation written, so that a row its own bounds do not admit is refused,
+    /// and the table is what the statement's names and the rights it needs are
+    /// of.
+    fn resolve_insert_partition(
+        &self,
+        _table: &ObjectName,
+        _partition: &TablePartition,
+        _values: Result<Vec<Expr>>,
+    ) -> Result<ViewDmlTarget> {
+        refusal_err!(
+            "0A000",
+            "INSERT into a partition of a table is not supported"
+        )
     }
 
     /// Gantry: the columns of `relation`, the source of the relation a
@@ -1756,6 +1797,17 @@ pub trait ContextProvider {
     /// variables.
     fn pl_variable(&self, _parts: &[Ident]) -> Result<Option<PlVariable>> {
         Ok(None)
+    }
+
+    /// Gantry: the fields a statement reads of a variable ([`Self::pl_variable`])
+    /// of the type `declared` under the variable's name (`rec.f`, `rec.*`), in
+    /// their order; `None` for a variable that is no record. The default knows
+    /// the records whose carrier is the struct of their fields.
+    fn pl_record_fields(&self, declared: &Field) -> Option<Fields> {
+        match declared.data_type() {
+            DataType::Struct(members) => Some(members.clone()),
+            _ => None,
+        }
     }
 
     /// Gantry: the typed bind of `expr` when it is one of the expressions
@@ -2791,11 +2843,23 @@ impl MergeRowActions {
     }
 }
 
+/// A partition a statement names after its table
+/// ([`ContextProvider::resolve_table_partition`]).
+#[derive(Debug, Clone)]
+pub struct NamedTablePartition {
+    /// The table, where the statement names a synonym of it.
+    pub table: Option<ObjectName>,
+    /// The condition over a row of the table that the partition holds it.
+    pub holds: Expr,
+}
+
 /// How a write against an automatically updatable view retargets onto the
 /// view's base relation. Produced by
 /// [`ContextProvider::resolve_dml_view_target`]; consumed by the SQL
 /// planner's DML planning, which performs the retarget in place of any
-/// post-planning rewrite.
+/// post-planning rewrite. An INSERT into a partition of a table retargets onto
+/// the partition in the same way
+/// ([`ContextProvider::resolve_insert_partition`]).
 #[derive(Debug, Clone)]
 pub struct ViewDmlTarget {
     /// The base relation the write lands on: a table, or a view beneath the

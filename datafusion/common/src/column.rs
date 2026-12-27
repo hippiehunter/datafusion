@@ -20,7 +20,10 @@
 use crate::error::{_schema_err, add_possible_columns_to_diag};
 use crate::utils::parse_identifiers_normalized;
 use crate::utils::quote_identifier;
-use crate::{DFSchema, Diagnostic, Result, SchemaError, Spans, TableReference};
+use crate::{
+    DFSchema, DataFusionError, Diagnostic, Result, SchemaError, Span, Spans,
+    TableReference,
+};
 use arrow::datatypes::{Field, FieldRef};
 use std::collections::HashSet;
 use std::fmt;
@@ -28,16 +31,18 @@ use std::fmt;
 /// The columns one USING / NATURAL join clause ties together.
 ///
 /// A USING join exposes one merged column per join name. When the plan
-/// carries that column — an unqualified field beside the two inputs' own
-/// copies — the copies are `hidden`: still reachable by their qualifier, but
-/// left out of `*` and never what an unqualified name means. A plan built
-/// straight from the join, without the merged column, instead keeps one copy
-/// visible: the right-side one for a RIGHT join (`preferred`), the left one
-/// otherwise, since that is the copy that is never null when the row exists.
+/// carries that column (`merged`, a column of the join itself:
+/// [`TableReference::join`]) beside the two inputs' own copies, the copies are
+/// `hidden`: still reachable by their qualifier, but left out of `*` and never
+/// what an unqualified name means. A plan built straight from the join,
+/// without the merged column, instead keeps one copy visible: the right-side
+/// one for a RIGHT join (`preferred`), the left one otherwise, since that is
+/// the copy that is never null when the row exists.
 #[derive(Debug, Clone)]
 pub struct UsingColumns {
     pub columns: HashSet<Column>,
     pub preferred: Option<Column>,
+    pub merged: Option<Column>,
     pub hidden: HashSet<Column>,
 }
 
@@ -46,6 +51,7 @@ impl UsingColumns {
         Self {
             columns,
             preferred: None,
+            merged: None,
             hidden: HashSet::new(),
         }
     }
@@ -54,13 +60,38 @@ impl UsingColumns {
         Self {
             columns,
             preferred: Some(preferred),
+            merged: None,
             hidden: HashSet::new(),
+        }
+    }
+
+    /// The join column `merged` stands for, whose copies are `hidden`.
+    pub fn with_merged(
+        columns: HashSet<Column>,
+        merged: Column,
+        hidden: HashSet<Column>,
+    ) -> Self {
+        Self {
+            columns,
+            preferred: None,
+            merged: Some(merged),
+            hidden,
         }
     }
 
     pub fn with_hidden(mut self, hidden: HashSet<Column>) -> Self {
         self.hidden = hidden;
         self
+    }
+
+    /// The columns hidden among those of `schema`. A schema without the merged
+    /// column, as of a select list that names a copy alone, hides none.
+    pub fn hidden_in(&self, schema: &DFSchema) -> impl Iterator<Item = &Column> {
+        let hides = self
+            .merged
+            .as_ref()
+            .is_none_or(|merged| schema.has_column(merged));
+        self.hidden.iter().filter(move |_| hides)
     }
 }
 
@@ -202,7 +233,19 @@ impl Column {
         &self.name
     }
 
-    /// Serialize column into a flat name string
+    /// The relation a query names the column by: its relation, unless that is
+    /// the join that merged the column ([`TableReference::join`]), whose
+    /// columns a query names without one.
+    pub fn written_relation(&self) -> Option<&TableReference> {
+        self.relation
+            .as_ref()
+            .filter(|relation| !relation.is_join())
+    }
+
+    /// Serialize column into a flat name string, which tells it from every
+    /// other column of its schema: the name
+    /// [`DFSchema::field_names`](crate::DFSchema::field_names) gives it. It is
+    /// not for display, which leaves out a relation no query can name.
     pub fn flat_name(&self) -> String {
         match &self.relation {
             Some(r) => format!("{}.{}", r, self.name),
@@ -210,9 +253,10 @@ impl Column {
         }
     }
 
-    /// Serialize column into a quoted flat name string
+    /// The column as a query writes it, its identifiers quoted where they need
+    /// it.
     pub fn quoted_flat_name(&self) -> String {
-        match &self.relation {
+        match self.written_relation() {
             Some(r) => {
                 format!(
                     "{}.{}",
@@ -243,7 +287,9 @@ impl Column {
     ///
     /// In this case, both `t1.id` and `t2.id` will match unqualified column `id`. To express this possibility, use
     /// `using_columns`. Each entry in this array is a set of columns that are bound together via a `USING` clause. So
-    /// in this example this would be `[{t1.id, t2.id}]`.
+    /// in this example this would be `[{t1.id, t2.id}]`. Where the schemas hold the column that stands for both, the
+    /// one the join merged, the name means that column, and it is ambiguous beside a column of another relation or
+    /// join.
     ///
     /// Regarding ambiguity check, `schemas` is structured to allow levels of schemas to be passed in.
     /// For example:
@@ -278,10 +324,24 @@ impl Column {
                 0 => continue,
                 1 => return Ok(Column::from(qualified_fields[0])),
                 _ => {
-                    let columns = schema_level
+                    let mut columns = schema_level
                         .iter()
                         .flat_map(|s| s.columns_with_unqualified_name(&self.name))
                         .collect::<Vec<_>>();
+                    let hidden = using_columns
+                        .iter()
+                        .filter(|using| {
+                            using
+                                .merged
+                                .as_ref()
+                                .is_some_and(|merged| columns.contains(merged))
+                        })
+                        .flat_map(|using| &using.hidden)
+                        .collect::<HashSet<_>>();
+                    columns.retain(|column| !hidden.contains(column));
+                    if let [column] = columns.as_slice() {
+                        return Ok(column.clone());
+                    }
                     // An unqualified field beside qualified ones of the same
                     // name is what the unqualified name means, the same rule
                     // `DFSchema::qualified_field_with_unqualified_name` applies.
@@ -305,25 +365,11 @@ impl Column {
                     }
 
                     // If not due to USING columns then due to ambiguous column name
-                    return _schema_err!(SchemaError::AmbiguousReference {
-                        field: Box::new(Column::new_unqualified(&self.name)),
-                    })
-                    .map_err(|err| {
-                        let mut diagnostic = Diagnostic::new_error(
-                            format!("column '{}' is ambiguous", &self.name),
-                            self.spans().first(),
-                        );
-                        // TODO If [`DFSchema`] had spans, we could show the
-                        // user which columns are candidates, or which table
-                        // they come from. For now, let's list the table names
-                        // only.
-                        add_possible_columns_to_diag(
-                            &mut diagnostic,
-                            &Column::new_unqualified(&self.name),
-                            &columns,
-                        );
-                        err.with_diagnostic(diagnostic)
-                    });
+                    return Err(ambiguous_reference(
+                        &self.name,
+                        self.spans().first(),
+                        &columns,
+                    ));
                 }
             }
         }
@@ -364,6 +410,25 @@ impl Column {
             ..self.clone()
         }
     }
+}
+
+/// The refusal of the unqualified `name`, written at `span`, which each of
+/// `columns` answers to.
+pub fn ambiguous_reference(
+    name: &str,
+    span: Option<Span>,
+    columns: &[Column],
+) -> DataFusionError {
+    let field = Column::new_unqualified(name);
+    let mut diagnostic =
+        Diagnostic::new_error(format!("column '{name}' is ambiguous"), span);
+    // A schema has no spans, so the candidates are named rather than shown
+    // where they are written.
+    add_possible_columns_to_diag(&mut diagnostic, &field, columns);
+    crate::schema_datafusion_err!(SchemaError::AmbiguousReference {
+        field: Box::new(field),
+    })
+    .with_diagnostic(diagnostic)
 }
 
 impl From<&str> for Column {
@@ -408,9 +473,13 @@ impl std::str::FromStr for Column {
     }
 }
 
+/// The column as a query names it ([`Column::written_relation`]).
 impl fmt::Display for Column {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.flat_name())
+        match self.written_relation() {
+            Some(relation) => write!(f, "{relation}.{}", self.name),
+            None => write!(f, "{}", self.name),
+        }
     }
 }
 
@@ -418,6 +487,7 @@ impl fmt::Display for Column {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, SchemaBuilder};
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     fn create_qualified_schema(qualifier: &str, names: Vec<&str>) -> Result<DFSchema> {
@@ -493,5 +563,75 @@ mod tests {
         assert_eq!(err.strip_backtrace(), expected);
 
         Ok(())
+    }
+
+    /// The rows of `copies` joined USING (k), and what the join says of `k`.
+    fn joined_using_k(
+        number: usize,
+        copies: [&str; 2],
+    ) -> Result<(DFSchema, UsingColumns)> {
+        let merged = Column::new(Some(TableReference::join(0, number)), "k");
+        let copies = copies.map(|table| Column::new(Some(table), "k"));
+        let fields = std::iter::once(&merged)
+            .chain(&copies)
+            .map(|column| {
+                let field = Field::new("k", DataType::Boolean, true);
+                (column.relation.clone(), Arc::new(field))
+            })
+            .collect();
+        let schema = DFSchema::new_with_metadata(fields, HashMap::new())?;
+        let copies = HashSet::from(copies);
+        let using = UsingColumns::with_merged(copies.clone(), merged, copies);
+        Ok((schema, using))
+    }
+
+    #[test]
+    fn a_merged_column_is_what_its_name_means() -> Result<()> {
+        let k = || Column::from_name("k");
+        let (left, left_using) = joined_using_k(0, ["a", "b"])?;
+        let (right, right_using) = joined_using_k(1, ["c", "d"])?;
+        let merged = left_using.merged.clone().expect("a merged column");
+
+        assert_eq!(
+            k().normalize_with_schemas_and_ambiguity_check(
+                &[&[&left]],
+                std::slice::from_ref(&left_using)
+            )?,
+            merged
+        );
+
+        // A schema holds the columns two joins merged under one name, and the
+        // name means neither of them, nor one beside another relation's.
+        let both = left.join(&right)?;
+        let other = left.join(&create_qualified_schema("c", vec!["k"])?)?;
+        for schema in [&both, &other] {
+            let err = k()
+                .normalize_with_schemas_and_ambiguity_check(
+                    &[&[schema]],
+                    &[left_using.clone(), right_using.clone()],
+                )
+                .expect_err("several columns are named k");
+            assert_eq!(
+                err.strip_backtrace(),
+                "Schema error: Ambiguous reference to unqualified field k"
+            );
+        }
+
+        // Rows that kept a copy alone hide nothing.
+        let copy = create_qualified_schema("a", vec!["k"])?;
+        assert_eq!(left_using.hidden_in(&copy).count(), 0);
+        assert_eq!(left_using.hidden_in(&both).count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn the_join_of_a_merged_column_is_not_shown() {
+        let merged = Column::new(Some(TableReference::join(0, 0)), "K");
+        assert_eq!(merged.to_string(), "K");
+        assert_eq!(merged.quoted_flat_name(), "\"K\"");
+        assert_eq!(merged.written_relation(), None);
+        // Two of them stay two columns.
+        let other = Column::new(Some(TableReference::join(0, 1)), "K");
+        assert_ne!(merged.flat_name(), other.flat_name());
     }
 }

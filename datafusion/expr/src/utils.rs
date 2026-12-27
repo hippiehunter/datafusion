@@ -35,8 +35,8 @@ use datafusion_common::tree_node::{
 use datafusion_common::refusal_err;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionSqlStateError, HashMap,
-    MissingFromEntryReference, Result, ScalarValue, TableReference, internal_err,
-    plan_err,
+    MissingFromEntryReference, Result, ScalarValue, TableReference, UsingColumns,
+    internal_err, plan_err,
 };
 
 use indexmap::IndexSet;
@@ -323,11 +323,14 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
 }
 
 /// Find excluded columns in the schema, if any
-/// SELECT * EXCLUDE(col1, col2), would return `vec![col1, col2]`
+/// SELECT * EXCLUDE(col1, col2), would return `vec![col1, col2]`. Without a
+/// `qualifier` each name is read as an unqualified reference beside the USING
+/// joins `using_columns` tells of.
 fn get_excluded_columns(
     excluded_names: &[String],
     schema: &DFSchema,
     qualifier: Option<&TableReference>,
+    using_columns: &[UsingColumns],
 ) -> Result<Vec<Column>> {
     // Excluded columns should be unique
     let n_elem = excluded_names.len();
@@ -340,8 +343,16 @@ fn get_excluded_columns(
 
     let mut result = vec![];
     for col_name in unique_names {
-        let (qualifier, field) = schema.qualified_field_with_name(qualifier, col_name)?;
-        result.push(Column::from((qualifier, field)));
+        result.push(match qualifier {
+            Some(qualifier) => {
+                Column::from(schema.qualified_field_with_name(Some(qualifier), col_name)?)
+            }
+            None => Column::from_name(col_name)
+                .normalize_with_schemas_and_ambiguity_check(
+                    &[&[schema]],
+                    using_columns,
+                )?,
+        });
     }
     Ok(result)
 }
@@ -412,25 +423,24 @@ fn get_exprs_except_skipped(
         .collect::<Vec<Expr>>()
 }
 
-/// The columns a USING join hides from `*`: the inputs' own copies of each
-/// join name once the merged column stands for them.
-fn exclude_using_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
-    Ok(plan
-        .using_columns()?
-        .into_iter()
-        .flat_map(|using| using.hidden)
-        .collect())
-}
-
 /// Resolves an `Expr::Wildcard` to a collection of `Expr::Column`'s.
 pub fn expand_wildcard(
     schema: &DFSchema,
     plan: &LogicalPlan,
     wildcard_options: Option<&WildcardOptions>,
 ) -> Result<Vec<Expr>> {
-    let mut columns_to_skip = exclude_using_columns(plan)?;
+    // A USING join hides the inputs' own copies of each join name from `*`
+    // once the merged column stands for them.
+    let using_columns = plan.using_columns()?;
+    let mut columns_to_skip: HashSet<Column> = using_columns
+        .iter()
+        .flat_map(|using| using.hidden_in(plan.schema()))
+        .cloned()
+        .collect();
     let excluded_columns = wildcard_options
-        .map(|options| get_excluded_columns(&options.except, schema, None))
+        .map(|options| {
+            get_excluded_columns(&options.except, schema, None, &using_columns)
+        })
         .transpose()?
         .unwrap_or_default();
     // Add each excluded `Column` to columns_to_skip
@@ -464,7 +474,9 @@ pub fn expand_qualified_wildcard(
         .into_datafusion());
     }
     let columns_to_skip: HashSet<Column> = wildcard_options
-        .map(|options| get_excluded_columns(&options.except, schema, Some(qualifier)))
+        .map(|options| {
+            get_excluded_columns(&options.except, schema, Some(qualifier), &[])
+        })
         .transpose()?
         .unwrap_or_default()
         .into_iter()

@@ -390,12 +390,10 @@ fn check_column_satisfies_expr(columns: &[Expr], expr: &Expr) -> Result<()> {
         )
         .with_help(format!("Either add '{expr}' to GROUP BY clause, or use an aggregate function like ANY_VALUE({expr})"), None);
         let column = match expr {
-            Expr::Column(Column {
-                relation: Some(relation),
-                name,
-                ..
-            }) => format!("{}.{name}", relation.table()),
-            Expr::Column(Column { name, .. }) => name.clone(),
+            Expr::Column(column) => match column.written_relation() {
+                Some(relation) => format!("{}.{}", relation.table(), column.name),
+                None => column.name.clone(),
+            },
             other => other.to_string(),
         };
         return Err(sqlstate_datafusion_err(
@@ -601,12 +599,16 @@ impl RecursiveUnnestRewriter<'_> {
     }
 
     /// The label by which the placeholders of the list `expr`, expanded
-    /// `level` times, are named: its schema name, with a number where another
-    /// list of the projection, or one expanded before, has the name. A schema
-    /// name leaves out what tells some lists apart, as the arguments of the
-    /// call whose rows a subquery gathers.
+    /// `level` times, are named: a column as a query names it, any other list
+    /// by its schema name, with a number where another list of the projection,
+    /// or one expanded before, has the name. A schema name leaves out what
+    /// tells some lists apart, as the arguments of the call whose rows a
+    /// subquery gathers.
     fn placeholder_label(&self, expr: &Expr, level: usize) -> String {
-        let name = expr.schema_name().to_string();
+        let name = match expr {
+            Expr::Column(column) => column.to_string(),
+            expr => expr.schema_name().to_string(),
+        };
         let mut label = name.clone();
         let mut repeats = 0;
         while self.names_another_list(&label, expr, level) {

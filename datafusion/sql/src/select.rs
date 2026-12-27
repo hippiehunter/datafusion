@@ -55,11 +55,12 @@ use datafusion_expr::expr::{
 use datafusion_expr::expr_rewriter::{
     normalize_col, normalize_col_with_schemas_and_ambiguity_check, normalize_sorts,
 };
-use datafusion_expr::logical_plan::builder::projection_output_name;
+use datafusion_expr::logical_plan::builder::{
+    DEDUPLICATED_OUTPUT_NAME_METADATA_KEY, projection_output_name,
+};
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    enumerate_grouping_sets, expr_as_column_expr, expr_to_columns, find_aggregate_exprs,
-    find_window_exprs,
+    enumerate_grouping_sets, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
 };
 use datafusion_expr::{
     Aggregate, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -200,7 +201,7 @@ fn check_subqueries_read_groups<'e>(
             .iter()
             .find(|column| !has_column_as_named(groups, column))
         {
-            let column = match &column.relation {
+            let column = match column.written_relation() {
                 Some(relation) => format!("{}.{}", relation.table(), column.name),
                 None => column.name.clone(),
             };
@@ -2188,12 +2189,10 @@ impl SqlToRel<'_> {
             },
         )?;
 
-        let mut using_columns = HashSet::new();
-        expr_to_columns(&filter_expr, &mut using_columns)?;
         let filter_expr = normalize_col_with_schemas_and_ambiguity_check(
             filter_expr,
             &[&[plan.schema()], &fallback_schemas, &outer_query_schema_vec],
-            &[using_columns.into()],
+            &plan.using_columns()?,
         )?;
 
         self.plan_condition_expr(filter_expr, "WHERE", plan.schema())
@@ -2670,7 +2669,9 @@ impl SqlToRel<'_> {
         })
     }
 
-    /// Wrap a plan in a projection
+    /// Wrap a plan in a projection, the select list of a query. A column a
+    /// join of its FROM clause merged is of that join inside the query alone;
+    /// the query's own column has its name.
     pub(crate) fn project(
         &self,
         input: LogicalPlan,
@@ -2717,7 +2718,33 @@ impl SqlToRel<'_> {
             })
             .collect::<Vec<_>>();
 
-        LogicalPlanBuilder::from(input).project(expr)?.build()
+        let plan = LogicalPlanBuilder::from(input).project(expr)?.build()?;
+        let LogicalPlan::Projection(projection) = &plan else {
+            return internal_err!("a select list plans as a projection, not {plan}");
+        };
+        let mut relations = projection
+            .schema
+            .iter()
+            .filter_map(|(relation, _)| relation);
+        if !relations.any(|relation| relation.is_join()) {
+            return Ok(plan);
+        }
+        // The names are told apart anew, now that the merged columns have none
+        // but their own.
+        let exprs = projection
+            .expr
+            .iter()
+            .map(|expr| {
+                let item = as_listed(expr).clone();
+                match item.qualified_name() {
+                    (Some(relation), name) if relation.is_join() => item.alias(name),
+                    _ => item,
+                }
+            })
+            .collect::<Vec<_>>();
+        LogicalPlanBuilder::from(Arc::clone(&projection.input))
+            .project(exprs)?
+            .build()
     }
 
     /// Create an aggregate plan.
@@ -3600,6 +3627,24 @@ fn bind_unnest_order_by_to_output(
             })
         })
         .collect()
+}
+
+/// The item of a select list that `expr` of its projection stands for: without
+/// the name the projection tells it from an earlier item of its own name by.
+fn as_listed(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Alias(Alias {
+            expr,
+            metadata: Some(metadata),
+            ..
+        }) if metadata
+            .inner()
+            .contains_key(DEDUPLICATED_OUTPUT_NAME_METADATA_KEY) =>
+        {
+            expr.as_ref()
+        }
+        expr => expr,
+    }
 }
 
 /// The `index`-th output column of `plan`, as a column reference.

@@ -105,10 +105,10 @@ use sqlparser::ast::{
 use sqlparser::ast::{
     AccessExpr, Assignment, AssignmentTarget, ColumnDef, ColumnTarget, CreateIndex,
     CreateTable, CreateTableOptions, CreateTableWithData, Delete, DescribeAlias,
-    Expr as SQLExpr, ForeignKeyColumnOrPeriod, FromTable, Ident, Insert, ObjectName,
-    Query, SelectItem, SetExpr, ShowCreateObject, ShowStatementFilter, SqlOption,
-    Statement, Subscript, TableConstraint, TableFactor, TableWithJoins, UnaryOperator,
-    Value, Visitor,
+    Expr as SQLExpr, ForeignKeyColumnOrPeriod, FromTable, Ident, Insert, InsertPartition,
+    ObjectName, Query, SelectItem, SetExpr, ShowCreateObject, ShowStatementFilter,
+    SqlOption, Statement, Subscript, TableConstraint, TableFactor, TablePartition,
+    TablePartitionSelector, TableWithJoins, UnaryOperator, Value, Visitor,
 };
 
 /// The catalog spelling of a possibly qualified name: each part's identifier
@@ -455,9 +455,14 @@ fn historical_target(name: &str) -> DataFusionError {
 /// Descendant and partition expansion inherit the role (and an UPDATE/DELETE
 /// target's lock) from this scan; every other relation stays unmarked and
 /// unlocked. A target whose source inlines a logical plan — a view whose
-/// INSTEAD OF triggers own the write — has no result relation scan.
+/// INSTEAD OF triggers own the write — has no result relation scan. The rows
+/// of a partition the statement names (`names_partition`) are those a filter
+/// keeps of the scan of its table: the table stays the relation written, whose
+/// statement triggers fire and in which an UPDATE moves a row to another
+/// partition.
 fn mark_dml_result_relation(
     plan: LogicalPlan,
+    names_partition: bool,
     role: fn(TableScan) -> TableScan,
 ) -> Result<LogicalPlan> {
     match plan {
@@ -466,12 +471,31 @@ fn mark_dml_result_relation(
         }
         LogicalPlan::TableScan(scan) => Ok(LogicalPlan::TableScan(role(scan))),
         LogicalPlan::SubqueryAlias(alias) => {
-            let input =
-                mark_dml_result_relation(Arc::unwrap_or_clone(alias.input), role)?;
+            let input = mark_dml_result_relation(
+                Arc::unwrap_or_clone(alias.input),
+                names_partition,
+                role,
+            )?;
             datafusion_expr::SubqueryAlias::try_new(Arc::new(input), alias.alias)
                 .map(LogicalPlan::SubqueryAlias)
         }
+        LogicalPlan::Filter(rows) if names_partition => {
+            let input = mark_dml_result_relation(
+                Arc::unwrap_or_clone(rows.input),
+                names_partition,
+                role,
+            )?;
+            Filter::try_new(rows.predicate, Arc::new(input)).map(LogicalPlan::Filter)
+        }
         other => Ok(other),
+    }
+}
+
+/// The partition an UPDATE or DELETE of `target` names after its table.
+fn target_partition(target: &TableFactor) -> Option<&TablePartition> {
+    match target {
+        TableFactor::Table { partitions, .. } => partitions.first(),
+        _ => None,
     }
 }
 
@@ -3271,6 +3295,42 @@ impl SqlToRel<'_> {
         self.qualify_dml_rows(scan, condition)
     }
 
+    /// The values of the `FOR` of `partition`, planned over no row; none for a
+    /// partition named by its name.
+    fn partition_values(
+        &self,
+        partition: &TablePartition,
+        planner_context: &mut PlannerContext,
+    ) -> Result<Vec<Expr>> {
+        let TablePartitionSelector::For(values) = &partition.selector else {
+            return Ok(Vec::new());
+        };
+        let no_row = DFSchema::empty();
+        values
+            .iter()
+            .map(|value| self.sql_to_expr(value.clone(), &no_row, planner_context))
+            .collect()
+    }
+
+    /// Refuse an UPDATE or DELETE of `target` that names a partition of
+    /// anything but a partitioned table. It is asked of the relation the
+    /// statement names, before a view retargets the write onto a table that
+    /// may have a partition of that name.
+    fn judge_target_partition(
+        &self,
+        target: &TableFactor,
+        planner_context: &mut PlannerContext,
+    ) -> Result<()> {
+        if let TableFactor::Table { name, .. } = target
+            && let Some(partition) = target_partition(target)
+        {
+            let values = self.partition_values(partition, planner_context);
+            self.context_provider
+                .resolve_table_partition(name, partition, values)?;
+        }
+        Ok(())
+    }
+
     /// The source of the table a statement writes. A table that is not found is
     /// reported where the statement names it, at `written`.
     fn target_table_source(
@@ -3301,6 +3361,9 @@ impl SqlToRel<'_> {
         rule: DmlRulePlanning<'_>,
         outer_planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        if view_target.is_none() {
+            self.judge_target_partition(&table.relation, outer_planner_context)?;
+        }
         // A delete through an automatically updatable view retargets onto its
         // base relation, restricted to the rows the view shows. The rows a
         // rule reads are those of the relation it is on.
@@ -3371,7 +3434,11 @@ impl SqlToRel<'_> {
             aliased,
         );
         if !rule.plans_rows() {
-            scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
+            scan = mark_dml_result_relation(
+                scan,
+                target_partition(&table.relation).is_some(),
+                TableScan::into_update_delete_target,
+            )?;
         } else if let Some(target) = view_target {
             scan = crate::view_dml::read_base_source(scan, target)?;
         }
@@ -4231,7 +4298,7 @@ impl SqlToRel<'_> {
             scan.only = true;
         }
         let mut target_plan =
-            mark_dml_result_relation(target_scan, TableScan::into_merge_target)?;
+            mark_dml_result_relation(target_scan, false, TableScan::into_merge_target)?;
         if let Some(alias) = table_alias {
             target_plan = self.apply_table_alias(target_plan, alias)?;
         }
@@ -4981,6 +5048,9 @@ impl SqlToRel<'_> {
                 },
             )?;
         }
+        if view_target.is_none() {
+            self.judge_target_partition(&table.relation, outer_planner_context)?;
+        }
         // A write on an automatically updatable view retargets onto its base
         // relation before planning, so defaults, hidden row identity and
         // RETURNING all resolve against the base relation. The recursion
@@ -5076,7 +5146,11 @@ impl SqlToRel<'_> {
             aliased,
         );
         if !rule.plans_rows() {
-            scan = mark_dml_result_relation(scan, TableScan::into_update_delete_target)?;
+            scan = mark_dml_result_relation(
+                scan,
+                target_partition(&table.relation).is_some(),
+                TableScan::into_update_delete_target,
+            )?;
         } else if let Some(target) = view_target {
             scan = crate::view_dml::read_base_source(scan, target)?;
         }
@@ -5574,12 +5648,13 @@ impl SqlToRel<'_> {
                 return not_impl_err!("INSERT INTO table functions not supported");
             }
         };
-        if insert.partitioned.is_some() {
-            return refusal_err!("0A000", "Partitioned inserts not yet supported");
-        }
-        if !insert.after_columns.is_empty() {
-            return refusal_err!("0A000", "After-columns clause not supported");
-        }
+        let partition = match &insert.partitioned {
+            Some(InsertPartition::Table(partition)) => Some(partition),
+            Some(InsertPartition::Columns(_)) => {
+                return refusal_err!("0A000", "Partitioned inserts not yet supported");
+            }
+            None => None,
+        };
         let on_conflict = match &insert.on {
             Some(OnInsert::OnConflict(conflict)) => Some(conflict),
             Some(OnInsert::DuplicateKeyUpdate(_)) => {
@@ -5629,6 +5704,7 @@ impl SqlToRel<'_> {
         let mut plan = if let Some(source) = &insert.source {
             self.insert_to_plan_ref(
                 table_name,
+                partition,
                 &insert.columns,
                 insert.column_targets.as_deref(),
                 InsertSource::Query(source.as_ref()),
@@ -5643,6 +5719,11 @@ impl SqlToRel<'_> {
                 rule,
                 planner_context,
             )?
+        } else if partition.is_some() {
+            return refusal_err!(
+                "0A000",
+                "INSERT of DEFAULT VALUES into a partition is not supported"
+            );
         } else {
             self.insert_default_values_to_plan(
                 table_name.clone(),
@@ -5814,6 +5895,8 @@ impl SqlToRel<'_> {
     pub(crate) fn insert_to_plan_ref(
         &self,
         table_name: &ObjectName,
+        // The partition of the table the statement names, which it writes.
+        partition: Option<&TablePartition>,
         columns: &[Ident],
         column_targets: Option<&[ColumnTarget]>,
         source: InsertSource<'_>,
@@ -5867,17 +5950,27 @@ impl SqlToRel<'_> {
             None => columns,
         };
         // An insert into an automatically updatable view retargets onto its
-        // base relation, with the column list materialized so the base
-        // relation's own defaults fill the unwritten columns. The rows a rule
-        // reads are those of the relation it is on.
-        if !rule.plans_named_rows()
-            && let Some(view_target) = self.context_provider.resolve_dml_view_target(
+        // base relation, and one into a partition onto that partition, with
+        // the column list materialized so the base relation's own defaults
+        // fill the unwritten columns. The rows a rule reads are those of the
+        // relation it is on.
+        let retarget = match partition {
+            Some(partition) => {
+                let values = self.partition_values(partition, outer_planner_context);
+                let target = self
+                    .context_provider
+                    .resolve_insert_partition(table_name, partition, values)?;
+                Some(target)
+            }
+            None if rule.plans_named_rows() => None,
+            None => self.context_provider.resolve_dml_view_target(
                 table_name,
                 DmlViewEvent::Insert,
                 written_columns,
                 rule.rows_of(),
-            )?
-        {
+            )?,
+        };
+        if let Some(view_target) = retarget {
             // A host whose INSERT targets every column writes every view
             // column, and the width check refuses a narrower source.
             let source_width = if columns.is_empty()
@@ -5898,6 +5991,7 @@ impl SqlToRel<'_> {
             .map_err(|failure| self.view_write_refusal(failure, &view_target))?;
             let plan = self.insert_to_plan_ref(
                 &rewritten.table,
+                None,
                 &rewritten.columns,
                 column_targets,
                 source,
@@ -7328,6 +7422,7 @@ impl SqlToRel<'_> {
 
         let mut plan = self.insert_to_plan_ref(
             &object_name,
+            None,
             columns,
             None,
             InsertSource::Query(source.as_ref()),

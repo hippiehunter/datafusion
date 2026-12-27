@@ -100,8 +100,8 @@ use std::{sync::Arc, vec};
 /// [`SqlToRel::sql_statement_to_plan`]: crate::planner::SqlToRel::sql_statement_to_plan
 /// [`expr_to_sql`]: crate::unparser::expr_to_sql
 /// Whether `projection` is the column list the planner places over a USING
-/// join: the join's key names, aliased unqualified, first; after them nothing
-/// but columns of the join's own schema.
+/// join: a column of the join itself ([`TableReference::join`]) for each of its
+/// key names first; after them nothing but columns of the join's own schema.
 fn is_using_join_column_list(projection: &Projection) -> Result<bool> {
     let LogicalPlan::Join(join) = projection.input.as_ref() else {
         return Ok(false);
@@ -121,7 +121,8 @@ fn is_using_join_column_list(projection: &Projection) -> Result<bool> {
         let Expr::Alias(alias) = expr else {
             return Ok(false);
         };
-        if alias.relation.is_some() || alias.name != key.name {
+        let merges = alias.relation.as_ref().is_some_and(TableReference::is_join);
+        if !merges || alias.name != key.name {
             return Ok(false);
         }
     }

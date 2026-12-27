@@ -253,8 +253,9 @@ impl DFSchema {
         // An unqualified field may share its name with qualified ones: an
         // unqualified reference binds to the unqualified field (see
         // `qualified_field_with_unqualified_name`), and a qualified reference
-        // names its field exactly. A USING join's merged column relies on
-        // this — it is the unqualified `i` standing beside `t1.i` and `t2.i`.
+        // names its field exactly. The output `i` of a projection stands
+        // beside `t1.i` and `t2.i` so. The column a USING join merges is no
+        // unqualified field: it is of its join (`TableReference::join`).
         Ok(())
     }
 
@@ -1231,7 +1232,7 @@ impl Display for DFSchema {
             f,
             "fields:[{}], metadata:{:?}",
             self.iter()
-                .map(|(q, f)| qualified_name(q, f.name()))
+                .map(|field| Column::from(field).to_string())
                 .collect::<Vec<String>>()
                 .join(", "),
             self.inner.metadata
@@ -1370,6 +1371,8 @@ impl SchemaExt for Schema {
     }
 }
 
+/// The name by which the field `name` of `qualifier` is told from every other of
+/// its schema ([`Column::flat_name`]).
 pub fn qualified_name(qualifier: Option<&TableReference>, name: &str) -> String {
     match qualifier {
         Some(q) => format!("{q}.{name}"),

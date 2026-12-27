@@ -993,7 +993,7 @@ impl Unparser<'_> {
                 col.name.to_string()
             };
 
-        if let Some(table_ref) = &col.relation {
+        if let Some(table_ref) = col.written_relation() {
             let mut id = if self.dialect.full_qualified_col() {
                 table_ref.to_vec()
             } else {

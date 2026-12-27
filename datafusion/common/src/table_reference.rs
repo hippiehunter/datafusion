@@ -115,6 +115,10 @@ impl std::fmt::Display for TableReference {
     }
 }
 
+/// What begins the name of a relation that [`TableReference::join`] gives. An
+/// SQL identifier holds no NUL.
+const JOIN: &str = "join\0";
+
 impl TableReference {
     /// Convenience method for creating a typed none `None`
     pub fn none() -> Option<TableReference> {
@@ -159,6 +163,32 @@ impl TableReference {
             schema: schema.into(),
             table: table.into(),
         }
+    }
+
+    /// The relation the columns are of that a USING or NATURAL join merges:
+    /// the join `number` of the FROM clause of the query `level` queries deep.
+    /// No name a query writes is one, and nothing shows it: a query names a
+    /// merged column by its name alone ([`Column::written_relation`]).
+    ///
+    /// [`Column::written_relation`]: crate::Column::written_relation
+    pub fn join(level: usize, number: usize) -> TableReference {
+        Self::bare(format!("{JOIN}{number}\0{level}"))
+    }
+
+    /// Whether this is the relation a join's merged columns are of
+    /// ([`Self::join`]).
+    pub fn is_join(&self) -> bool {
+        matches!(self, Self::Bare { table } if table.starts_with(JOIN))
+    }
+
+    /// The number a join has in its FROM clause, `None` for a relation that is
+    /// no join ([`Self::join`]).
+    pub fn join_number(&self) -> Option<&str> {
+        let Self::Bare { table } = self else {
+            return None;
+        };
+        let (number, _level) = table.strip_prefix(JOIN)?.split_once('\0')?;
+        Some(number)
     }
 
     /// Retrieve the table name, regardless of qualification.
@@ -402,6 +432,24 @@ mod tests {
             };
             let actual = TableReference::from("TABLE()");
             assert_eq!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn a_join_is_a_relation_no_name_is() {
+        let join = TableReference::join(2, 10);
+        assert!(join.is_join());
+        assert_eq!(join.join_number(), Some("10"));
+        assert_ne!(join, TableReference::join(1, 10));
+        assert_ne!(join, TableReference::join(2, 1));
+        // A plan is stored with its relations quoted.
+        assert_eq!(TableReference::parse_str(&join.to_quoted_string()), join);
+        for relation in [
+            TableReference::bare("join"),
+            TableReference::partial("join", "t"),
+        ] {
+            assert!(!relation.is_join());
+            assert_eq!(relation.join_number(), None);
         }
     }
 

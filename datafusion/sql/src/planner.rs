@@ -324,6 +324,8 @@ pub struct PlannerContext {
     /// The function relations that return a scalar, by the SELECT whose
     /// FROM clause wrote them.
     scalar_function_relations: ScalarFunctionRelations,
+    /// The USING and NATURAL joins of the FROM clause being planned.
+    using_joins: UsingJoins,
     /// Stack of outer query schemas for resolving columns in nested subqueries.
     /// The last element is the immediate outer query's schema.
     /// Earlier elements are schemas from further ancestor queries.
@@ -425,6 +427,13 @@ pub(crate) struct RangeVariables {
     /// table expression) gives several columns one name, those names: a
     /// reference to one is ambiguous (42702).
     ambiguous_columns: HashMap<TableReference, Vec<String>>,
+    /// For each column a USING or NATURAL join merged, the columns of that
+    /// name of the joined items, which the merged one stands for wherever a
+    /// name is written without a relation.
+    merged_copies: HashMap<Column, HashSet<Column>>,
+    /// The names of the columns without a relation that a FROM item gives
+    /// which has no name itself, a derived table without an alias.
+    unnamed_columns: HashSet<String>,
 }
 
 impl RangeVariables {
@@ -481,6 +490,80 @@ pub(crate) struct NameScope<'a> {
     pub(crate) level: Option<usize>,
 }
 
+/// A column of a schema and the relation it is of.
+pub(crate) type ScopeColumn<'a> = (Option<&'a TableReference>, &'a FieldRef);
+
+impl<'a> NameScope<'a> {
+    /// The copies among `columns`' rows of the columns joins merged that are
+    /// among `columns`.
+    fn copies_merged_into(
+        &self,
+        columns: impl IntoIterator<Item = ScopeColumn<'a>>,
+    ) -> HashSet<&'a Column> {
+        let range_variables = self.range_variables;
+        columns
+            .into_iter()
+            .filter(|(relation, _)| relation.is_some_and(TableReference::is_join))
+            .filter_map(|column| range_variables.merged_copies.get(&Column::from(column)))
+            .flatten()
+            .collect()
+    }
+
+    /// The columns of these rows that neither `*` lists nor a name written
+    /// without a relation means: the copies a merged column stands for.
+    pub(crate) fn hidden_columns(&self) -> HashSet<&'a Column> {
+        self.copies_merged_into(self.schema.iter())
+    }
+
+    /// The column of these rows the name `name`, written without a relation,
+    /// means: the one column it is of, that of a join standing for its copies.
+    /// `None` when there is none.
+    ///
+    /// Rows of no FROM clause, as those a row pattern's variables or a MODEL
+    /// clause's rules read, can give a column without a relation the name of
+    /// others; the name then means that one. The text of a definition release
+    /// 0.9.8 stored (`reads_stored_text`) names a column a join merged, or one
+    /// without a relation, by its name alone whatever else has the name.
+    ///
+    /// # Errors
+    /// The columns the name is of, when they are several.
+    pub(crate) fn column_named(
+        &self,
+        name: &str,
+        reads_stored_text: impl FnOnce() -> bool,
+    ) -> Result<Option<ScopeColumn<'a>>, Vec<Column>> {
+        let mut columns = self.schema.qualified_fields_with_unqualified_name(name);
+        if columns.len() > 1 {
+            let hidden = self.copies_merged_into(columns.iter().copied());
+            columns.retain(|column| !hidden.contains(&Column::from(*column)));
+        }
+        if columns.len() <= 1 {
+            return Ok(columns.pop());
+        }
+        // The one column without a relation, or of a relation `beside` admits.
+        let only = |beside: fn(&TableReference) -> bool| {
+            let mut preferred = columns
+                .iter()
+                .filter(|(relation, _)| relation.is_none_or(beside));
+            preferred.next().filter(|_| preferred.next().is_none())
+        };
+        let meant = if !self.range_variables.unnamed_columns.contains(name) {
+            only(|_| false)
+        } else {
+            None
+        };
+        let meant = if meant.is_none() && reads_stored_text() {
+            only(TableReference::is_join)
+        } else {
+            meant
+        };
+        match meant {
+            Some(column) => Ok(Some(*column)),
+            None => Err(columns.into_iter().map(Column::from).collect()),
+        }
+    }
+}
+
 /// One window a query level's WINDOW clause defines.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowClauseEntry {
@@ -506,6 +589,27 @@ pub(super) struct ScalarFunctionRelations {
     written: HashSet<(TableReference, String)>,
     /// Written by the FROM clauses of the enclosing SELECTs.
     enclosing: HashSet<(TableReference, String)>,
+}
+
+/// The USING and NATURAL joins a FROM clause wrote so far, each of which
+/// names the columns it merges by its number and how deep in the statement
+/// its query is ([`TableReference::join`]): no two joins whose columns one
+/// query reads have one name, and a query written twice names them alike.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct UsingJoins {
+    /// The number of SELECTs around the FROM clause.
+    level: usize,
+    /// The number of joins it wrote.
+    written: usize,
+}
+
+/// What the enclosing SELECT's FROM clause recorded
+/// ([`PlannerContext::enter_select_scope`]).
+#[derive(Debug)]
+pub(super) struct SelectScope {
+    scalar_function_relations: ScalarFunctionRelations,
+    using_joins: UsingJoins,
+    unnamed_columns: HashSet<String>,
 }
 
 impl Default for PlannerContext {
@@ -549,6 +653,7 @@ impl PlannerContext {
             null_extended_whole_rows: HashSet::new(),
             range_variables: Arc::default(),
             scalar_function_relations: ScalarFunctionRelations::default(),
+            using_joins: UsingJoins::default(),
             outer_query_schema_stack: Vec::new(),
             outer_range_variables: Vec::new(),
             hidden_reads: RefCell::default(),
@@ -829,16 +934,59 @@ impl PlannerContext {
     /// Enter a SELECT: its FROM clause has written no relation yet, and the
     /// function relations in scope so far belong to enclosing queries.
     /// Returns the scope to restore with [`Self::leave_select_scope`].
-    pub(super) fn enter_select_scope(&mut self) -> ScalarFunctionRelations {
-        let enclosing = self.scalar_function_relations.clone();
+    pub(super) fn enter_select_scope(&mut self) -> SelectScope {
+        let enclosing = SelectScope {
+            scalar_function_relations: self.scalar_function_relations.clone(),
+            using_joins: self.using_joins,
+            unnamed_columns: self.replace_unnamed_columns(HashSet::new()),
+        };
         let written = std::mem::take(&mut self.scalar_function_relations.written);
         self.scalar_function_relations.enclosing.extend(written);
+        self.using_joins = UsingJoins {
+            level: enclosing.using_joins.level + 1,
+            written: 0,
+        };
         enclosing
     }
 
     /// Leave the SELECT entered with [`Self::enter_select_scope`].
-    pub(super) fn leave_select_scope(&mut self, enclosing: ScalarFunctionRelations) {
-        self.scalar_function_relations = enclosing;
+    pub(super) fn leave_select_scope(&mut self, enclosing: SelectScope) {
+        self.scalar_function_relations = enclosing.scalar_function_relations;
+        self.using_joins = enclosing.using_joins;
+        self.replace_unnamed_columns(enclosing.unnamed_columns);
+    }
+
+    fn replace_unnamed_columns(&mut self, columns: HashSet<String>) -> HashSet<String> {
+        if self.range_variables.unnamed_columns.is_empty() && columns.is_empty() {
+            return columns;
+        }
+        let range_variables = Arc::make_mut(&mut self.range_variables);
+        std::mem::replace(&mut range_variables.unnamed_columns, columns)
+    }
+
+    /// The relation of the columns the next USING or NATURAL join of the FROM
+    /// clause being planned merges.
+    pub(super) fn next_using_join(&mut self) -> TableReference {
+        let UsingJoins { level, written } = &mut self.using_joins;
+        let join = TableReference::join(*level, *written);
+        *written += 1;
+        join
+    }
+
+    /// Record that `merged`, a column a join of the FROM clause being planned
+    /// merged, stands for `copies`.
+    pub(super) fn set_merged_copies(&mut self, merged: Column, copies: HashSet<Column>) {
+        Arc::make_mut(&mut self.range_variables)
+            .merged_copies
+            .insert(merged, copies);
+    }
+
+    /// Record that a FROM item without a name gives the column `name`, which
+    /// has no relation.
+    pub(super) fn set_unnamed_column(&mut self, name: String) {
+        Arc::make_mut(&mut self.range_variables)
+            .unnamed_columns
+            .insert(name);
     }
 
     /// Record range variables that an outer join can null-extend and that a

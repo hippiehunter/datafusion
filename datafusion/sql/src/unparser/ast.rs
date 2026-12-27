@@ -435,7 +435,7 @@ pub struct TableRelationBuilder {
     args: Option<Vec<ast::FunctionArg>>,
     with_hints: Vec<ast::Expr>,
     version: Option<ast::TableVersion>,
-    partitions: Vec<ast::Ident>,
+    partitions: Vec<ast::TablePartition>,
     index_hints: Vec<ast::TableIndexHints>,
 }
 
@@ -460,7 +460,7 @@ impl TableRelationBuilder {
         self.version = value;
         self
     }
-    pub fn partitions(&mut self, value: Vec<ast::Ident>) -> &mut Self {
+    pub fn partitions(&mut self, value: Vec<ast::TablePartition>) -> &mut Self {
         self.partitions = value;
         self
     }

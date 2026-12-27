@@ -15,15 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow::datatypes::{DataType, FieldRef, Fields};
+use arrow::datatypes::{FieldRef, Fields};
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::refusal_datafusion_err;
 use datafusion_common::error::column_not_found;
 use datafusion_common::{
     Column, DFSchema, DataFusionError, DataFusionSqlStateError, Diagnostic,
     MissingFromEntryReference, Result, ScalarValue, SchemaError, Span, TableReference,
-    assert_or_internal_err, exec_datafusion_err, internal_err, not_impl_err,
-    plan_datafusion_err, plan_err,
+    ambiguous_reference, assert_or_internal_err, exec_datafusion_err, internal_err,
+    not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{
     Case, Expr,
@@ -89,18 +89,6 @@ impl SqlToRel<'_> {
                 return Ok(variable.value.clone());
             }
             let (resolved, name) = self.identifier_in_scope(id, schema, planner_context)?;
-            // A name several columns of one level answer to is still a
-            // column: the reference is refused as ambiguous where it is
-            // bound, never read as a variable.
-            let resolved = match resolved {
-                Some(resolved) => Some(resolved),
-                None if variable.is_some()
-                    && column_named_in_scope(&name, schema, planner_context) =>
-                {
-                    Some(Expr::Column(Column::new_unqualified(name.clone())))
-                }
-                None => None,
-            };
             match (resolved, variable) {
                 (Some(_), Some(variable))
                     if variable.precedence == PlVariablePrecedence::Ambiguous =>
@@ -142,6 +130,38 @@ impl SqlToRel<'_> {
         }
     }
 
+    /// The column the bare name `name`, written at `span`, means among those of
+    /// `own`, the rows of the query being planned; `None` where none has it. A
+    /// name several of them have is refused as ambiguous, and is never a
+    /// variable of a PL unit.
+    fn own_column(
+        &self,
+        name: &str,
+        span: sqlparser::tokenizer::Span,
+        own: &NameScope<'_>,
+    ) -> Result<Option<Expr>> {
+        let named = own
+            .column_named(name, || self.context_provider.reads_stored_text())
+            .map_err(|columns| {
+                let span = crate::utils::convert_parser_span(span);
+                ambiguous_reference(name, span, &columns)
+            })?;
+        let Some((qualifier, _)) = named else {
+            return Ok(None);
+        };
+        refuse_ambiguous_column(qualifier, name, own.range_variables)?;
+        let mut column = Column::new(
+            qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
+            name,
+        );
+        if self.options.collect_spans
+            && let Some(span) = crate::utils::convert_parser_span(span)
+        {
+            column.spans_mut().add_span(span);
+        }
+        Ok(Some(Expr::Column(column)))
+    }
+
     /// The column, outer reference or whole-row value the bare name `id`
     /// denotes in the query levels in scope, from the innermost outward, and
     /// the name a reference nothing answers to keeps.
@@ -152,28 +172,19 @@ impl SqlToRel<'_> {
         planner_context: &PlannerContext,
     ) -> Result<(Option<Expr>, String)> {
         let id_span = id.span;
-        let own = planner_context.range_variables();
+        let own = NameScope {
+            schema,
+            range_variables: planner_context.range_variables(),
+            level: None,
+        };
         // Don't use `col()` here because it will try to
         // interpret names with '.' as if they were
         // compound identifiers, but this is not a compound
         // identifier. (e.g. it is "foo.bar" not foo.bar)
         let mut normalize_ident = self.ident_normalizer.normalize(id.clone());
 
-        // Check for qualified field with unqualified name
-        if let Ok((qualifier, _)) =
-            schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
-        {
-            refuse_ambiguous_column(qualifier, &normalize_ident, own)?;
-            let mut column = Column::new(
-                qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
-                normalize_ident.clone(),
-            );
-            if self.options.collect_spans
-                && let Some(span) = crate::utils::convert_parser_span(id_span)
-            {
-                column.spans_mut().add_span(span);
-            }
-            return Ok((Some(Expr::Column(column)), normalize_ident));
+        if let Some(column) = self.own_column(&normalize_ident, id_span, &own)? {
+            return Ok((Some(column), normalize_ident));
         }
 
         if let Some(provider_name) = self
@@ -181,47 +192,31 @@ impl SqlToRel<'_> {
             .resolve_unquoted_column_name(id, schema)
         {
             normalize_ident = provider_name;
-            if let Ok((qualifier, _)) =
-                schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
-            {
-                refuse_ambiguous_column(qualifier, &normalize_ident, own)?;
-                let mut column = Column::new(
-                    qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
-                    normalize_ident.clone(),
-                );
-                if self.options.collect_spans
-                    && let Some(span) = crate::utils::convert_parser_span(id_span)
-                {
-                    column.spans_mut().add_span(span);
-                }
-                return Ok((Some(Expr::Column(column)), normalize_ident));
+            if let Some(column) = self.own_column(&normalize_ident, id_span, &own)? {
+                return Ok((Some(column), normalize_ident));
             }
-        }
-
-        // Several columns of the query answer to the name: it is one of them,
-        // and no column of a query around it. The reference is settled or
-        // refused as ambiguous where it is bound.
-        if schema.has_column_with_unqualified_name(&normalize_ident) {
-            return Ok((None, normalize_ident));
         }
 
         // Check the outer query schema stack (supports multi-level correlation)
         // Search from innermost to outermost ancestor
         for scope in planner_context.enclosing_name_scopes() {
-            let found = scope
-                .schema
-                .qualified_field_with_unqualified_name(normalize_ident.as_str());
-            // The innermost query that has a column of the name decides, also
-            // where it has several.
-            if found.is_err() && has_bare_column(scope.schema, &normalize_ident) {
-                let error = ambiguous_column_error(&normalize_ident);
-                let message = error.message().into_owned();
-                return Err(error.with_diagnostic(Diagnostic::new_error(
-                    message,
-                    crate::utils::convert_parser_span(id_span),
-                )));
-            }
-            if let Ok((qualifier, field)) = found {
+            let named = match scope.column_named(&normalize_ident, || {
+                self.context_provider.reads_stored_text()
+            }) {
+                Ok(named) => named,
+                Err(_) if !has_bare_column(scope.schema, &normalize_ident) => None,
+                // The innermost query that has a column of the name decides,
+                // also where it has several.
+                Err(_) => {
+                    let error = ambiguous_column_error(&normalize_ident);
+                    let message = error.message().into_owned();
+                    return Err(error.with_diagnostic(Diagnostic::new_error(
+                        message,
+                        crate::utils::convert_parser_span(id_span),
+                    )));
+                }
+            };
+            if let Some((qualifier, field)) = named {
                 refuse_ambiguous_column(
                     qualifier,
                     &normalize_ident,
@@ -297,9 +292,9 @@ impl SqlToRel<'_> {
         let members = match &variable.value {
             Expr::Placeholder(Placeholder {
                 field: Some(field), ..
-            }) => match field.data_type() {
-                DataType::Struct(members) => members.clone(),
-                _ => return Ok(None),
+            }) => match self.context_provider.pl_record_fields(field) {
+                Some(members) => members,
+                None => return Ok(None),
             },
             _ => return Ok(None),
         };
@@ -449,7 +444,7 @@ impl SqlToRel<'_> {
         else {
             return Ok(None);
         };
-        let DataType::Struct(members) = declared.data_type() else {
+        let Some(members) = self.context_provider.pl_record_fields(declared) else {
             return Ok(None);
         };
         let field = self.ident_normalizer.normalize(field.clone());
@@ -1359,9 +1354,17 @@ impl SqlToRel<'_> {
                 ),
                 other => (None, other),
             };
-            let Ok((found, field)) =
-                schema.qualified_field_with_name(qualifier.as_ref(), column)
-            else {
+            let named = match &qualifier {
+                Some(qualifier) => schema
+                    .qualified_field_with_name(Some(qualifier), column)
+                    .ok(),
+                // A name of several columns reads the fields of none.
+                None => scope
+                    .column_named(column, || self.context_provider.reads_stored_text())
+                    .ok()
+                    .flatten(),
+            };
+            let Some((found, field)) = named else {
                 continue;
             };
             if let Some(written) = &qualifier
@@ -1502,20 +1505,6 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
         )),
         _ => internal_err!("Incorrect number of identifiers: {}", idents.len()),
     }
-}
-
-/// Whether a column of some query level in scope has the unqualified name
-/// `name`, even where several columns of one level have it.
-fn column_named_in_scope(
-    name: &str,
-    schema: &DFSchema,
-    planner_context: &PlannerContext,
-) -> bool {
-    schema.has_column_with_unqualified_name(name)
-        || planner_context
-            .outer_query_schema_stack()
-            .iter()
-            .any(|outer| outer.has_column_with_unqualified_name(name))
 }
 
 /// Whether a column of `scope`, the rows of an enclosing query, answers to the

@@ -34,7 +34,7 @@ use crate::builder::{
     disambiguated_alias, projection_output_name, unique_field_aliases, unnest_with_options,
 };
 use crate::expr::{
-    Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
+    Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
     intersect_metadata_for_union,
 };
 use crate::expr_rewriter::{
@@ -3356,30 +3356,41 @@ fn using_join_key_columns(join: &Join) -> Result<Vec<(Column, Column)>> {
 }
 
 /// The USING columns a projection placed over a USING join exposes, when the
-/// projection carries the join's merged columns: one unqualified field per
-/// join name, beside which every qualified field of that name is a copy the
-/// merged column hides. `None` when the projection does not carry them all.
+/// projection carries the join's merged columns: one column of the join itself
+/// ([`TableReference::join`]) per join name, computed by the projection, which
+/// hides every other column of that name. `None` when the projection does not
+/// carry them all.
 fn merged_using_columns(
     projection: &Projection,
     join: &Join,
 ) -> Result<Option<Vec<UsingColumns>>> {
-    let schema = projection.schema.as_ref();
     let mut entries = Vec::new();
     for (l, r) in using_join_key_columns(join)? {
-        let name = l.name.as_str();
-        let merged_present = schema
-            .iter()
-            .any(|(qualifier, field)| qualifier.is_none() && field.name() == name);
-        if !merged_present {
+        let merged = projection.expr.iter().find_map(|expr| match expr {
+            Expr::Alias(Alias {
+                relation: Some(relation),
+                name,
+                ..
+            }) if relation.is_join() && *name == l.name => {
+                Some(Column::new(Some(relation.clone()), name))
+            }
+            _ => None,
+        });
+        let Some(merged) = merged else {
             return Ok(None);
-        }
-        let hidden = schema
+        };
+        let hidden = projection
+            .schema
             .iter()
-            .filter(|(qualifier, field)| qualifier.is_some() && field.name() == name)
+            .filter(|(_, field)| *field.name() == merged.name)
             .map(Column::from)
+            .filter(|column| *column != merged)
             .collect();
-        let columns = HashSet::from([l, r]);
-        entries.push(UsingColumns::new(columns).with_hidden(hidden));
+        entries.push(UsingColumns::with_merged(
+            HashSet::from([l, r]),
+            merged,
+            hidden,
+        ));
     }
     Ok(Some(entries))
 }
@@ -3477,21 +3488,14 @@ fn ambiguous_column_names(plan: &LogicalPlan) -> Result<Vec<String>> {
     if readable().all(|(_, field)| names.insert(field.name())) {
         return Ok(Vec::new());
     }
-    let mut merged = HashSet::new();
-    let mut seen = HashSet::new();
+    let mut hidden = HashSet::new();
     for using in plan.using_columns()? {
-        if using.hidden.is_empty() {
-            if let Some(copy) = using.columns.iter().next() {
-                seen.insert(copy.name.clone());
-            }
-            merged.extend(using.columns);
-        } else {
-            merged.extend(using.hidden);
-        }
+        hidden.extend(using.hidden_in(plan.schema()).cloned());
     }
+    let mut seen = HashSet::new();
     let mut ambiguous = Vec::new();
     for (qualifier, field) in readable() {
-        if merged.contains(&Column::from((qualifier, field))) {
+        if hidden.contains(&Column::from((qualifier, field))) {
             continue;
         }
         let name = field.name();
@@ -5158,6 +5162,10 @@ fn calc_func_dependencies_for_project(
             .position(|item| item == name)
             .unwrap_or(COMPUTED)
     };
+    let input_column_of = |expr: &Expr| match expr {
+        Expr::Column(column) => input_column(&column.flat_name()),
+        expr => input_column(&expr.to_string()),
+    };
     // The input column each output column is, by output position. A
     // dependence of the input holds between the output columns at the
     // positions of its input columns, so every output column takes one
@@ -5188,8 +5196,8 @@ fn calc_func_dependencies_for_project(
                         .collect::<Vec<_>>(),
                 )
             }
-            Expr::Alias(alias) => Ok(vec![input_column(&format!("{}", alias.expr))]),
-            _ => Ok(vec![input_column(&format!("{expr}"))]),
+            Expr::Alias(alias) => Ok(vec![input_column_of(&alias.expr)]),
+            _ => Ok(vec![input_column_of(expr)]),
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()

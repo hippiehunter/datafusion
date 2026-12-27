@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::planner::{PlannerContext, SqlToRel};
-use datafusion_common::error::sqlstate_datafusion_err_with_detail;
+use crate::planner::{NameScope, PlannerContext, SqlToRel};
+use datafusion_common::error::{
+    sqlstate_datafusion_err_with_detail, unqualified_field_not_found,
+};
 use datafusion_common::refusal_datafusion_err;
 use datafusion_common::{
-    Column, DFSchema, NullEquality, Result, TableReference, not_impl_err,
-    sqlstate_datafusion_err,
+    Column, DFSchema, NullEquality, Result, TableReference, ambiguous_reference,
+    not_impl_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::logical_plan::{
@@ -52,6 +54,9 @@ impl SqlToRel<'_> {
         };
         let old_outer_from_schema = planner_context.outer_from_schema();
         for join in &t.joins {
+            // `left` holds every item joined before it, and in the place of a
+            // column a join before it merged the one a later join merged.
+            planner_context.set_outer_from_schema(old_outer_from_schema.clone());
             planner_context.extend_outer_from_schema(left.schema())?;
             left = self.parse_relation_join_ref(left, join, planner_context)?;
         }
@@ -174,15 +179,25 @@ impl SqlToRel<'_> {
                 // USING aliases name the merged join keys, not a base row.
                 // They can shadow an outer range variable of the same name.
                 planner_context.set_whole_row_source(alias.clone(), None);
-                self.plan_using_join(left, right, join_type, &keys, Some(&alias))
+                self.plan_using_join(
+                    left,
+                    right,
+                    join_type,
+                    &keys,
+                    Some(&alias),
+                    planner_context,
+                )
             }
             JoinConstraint::Using(object_names) => {
                 let keys = self.using_clause_keys(object_names)?;
-                self.plan_using_join(left, right, join_type, &keys, None)
+                self.plan_using_join(left, right, join_type, &keys, None, planner_context)
             }
             JoinConstraint::Natural => {
-                let left_names: HashSet<String> = visible_column_names(&left)?;
-                let keys: Vec<String> = visible_column_names(&right)?
+                let names = |plan: &LogicalPlan| {
+                    visible_column_names(&input_scope(plan, planner_context))
+                };
+                let left_names = names(&left);
+                let keys: Vec<String> = names(&right)
                     .into_iter()
                     .filter(|name| left_names.contains(name))
                     .collect();
@@ -198,7 +213,14 @@ impl SqlToRel<'_> {
                             ordered.push(field.name().clone());
                         }
                     }
-                    self.plan_using_join(left, right, join_type, &ordered, None)
+                    self.plan_using_join(
+                        left,
+                        right,
+                        join_type,
+                        &ordered,
+                        None,
+                        planner_context,
+                    )
                 }
             }
             // A join other than CROSS JOIN takes ON, USING or NATURAL. One
@@ -244,12 +266,14 @@ impl SqlToRel<'_> {
     /// all in the two inputs' common type — then each input's columns in its
     /// own order, the inputs'
     /// copies of the join columns among them, and, for `USING (...) AS alias`,
-    /// the merged columns again under that alias. The copies and the aliased
+    /// the merged columns again under that alias. A merged column is of the
+    /// join itself ([`TableReference::join`]), so that rows hold the columns
+    /// several joins merged under one name. The copies and the aliased
     /// columns are reachable by their qualifier (so `t.*` is `t`'s columns in
     /// `t`'s order), but are neither what an unqualified name means nor part of
-    /// `*` (see `LogicalPlan::using_columns`). A copy that is itself unqualified —
-    /// the merged column of an unaliased join below — has no qualifier to be
-    /// reached by, so the new merged column replaces it outright.
+    /// `*` (see `LogicalPlan::using_columns`). A copy no name reaches — the
+    /// merged column of an unaliased join below, or a column of an item
+    /// without a name — is replaced outright by the new merged column.
     fn plan_using_join(
         &self,
         left: LogicalPlan,
@@ -257,19 +281,24 @@ impl SqlToRel<'_> {
         join_type: JoinType,
         keys: &[String],
         alias: Option<&TableReference>,
+        planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        let left_scope = input_scope(&left, planner_context);
         let left_keys = keys
             .iter()
-            .map(|key| normalize_visible_column(&left, key))
+            .map(|key| self.join_column(&left_scope, key))
             .collect::<Result<Vec<Column>>>()?;
+        let right_scope = input_scope(&right, planner_context);
         let right_keys = keys
             .iter()
-            .map(|key| normalize_visible_column(&right, key))
+            .map(|key| self.join_column(&right_scope, key))
             .collect::<Result<Vec<Column>>>()?;
-        let hidden_below: HashSet<Column> = hidden_columns(&left)?
+        let hidden_below: HashSet<Column> = [&left_scope, &right_scope]
             .into_iter()
-            .chain(hidden_columns(&right)?)
+            .flat_map(NameScope::hidden_columns)
+            .cloned()
             .collect();
+        let merging = planner_context.next_using_join();
 
         let join_schema = left.schema().join(right.schema())?;
         let mut compared = Vec::with_capacity(keys.len());
@@ -325,7 +354,11 @@ impl SqlToRel<'_> {
                     name.clone(),
                 )));
             }
-            merged_exprs.push(merged.alias(name.clone()));
+            merged_exprs.push(Expr::Alias(Alias::new(
+                merged,
+                Some(merging.clone()),
+                name.clone(),
+            )));
         }
 
         let join = LogicalPlan::Join(LogicalJoin::try_new(
@@ -341,12 +374,11 @@ impl SqlToRel<'_> {
         let mut exprs = merged_exprs;
         // Each input's columns in its own order, its copies of the join
         // columns where they stand, so `t.*` reads `t`'s columns in `t`'s
-        // order. An unqualified copy is the merged column of an unaliased join
-        // below, which the new merged column replaces.
+        // order.
         for (qualifier, field) in join.schema().iter() {
             let column = Column::from((qualifier, field));
             if hidden_below.contains(&column)
-                || (column.relation.is_none() && key_columns.contains(&column))
+                || (column.written_relation().is_none() && key_columns.contains(&column))
             {
                 continue;
             }
@@ -359,7 +391,26 @@ impl SqlToRel<'_> {
             }
         }
         exprs.extend(alias_copies);
-        LogicalPlanBuilder::from(join).project(exprs)?.build()
+        let plan = LogicalPlanBuilder::from(join).project(exprs)?.build()?;
+        for using in plan.using_columns()? {
+            if let Some(merged) = using.merged
+                && merged.relation.as_ref() == Some(&merging)
+            {
+                planner_context.set_merged_copies(merged, using.hidden);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The column of a join input, whose rows are `input`, that the USING name
+    /// `name` means: what the name written in the query would.
+    fn join_column(&self, input: &NameScope<'_>, name: &str) -> Result<Column> {
+        let named = input
+            .column_named(name, || self.context_provider.reads_stored_text())
+            .map_err(|columns| ambiguous_reference(name, None, &columns))?;
+        named
+            .map(Column::from)
+            .ok_or_else(|| unqualified_field_not_found(name, input.schema))
     }
 
     /// The two values of a merged column, in the type the column has: the
@@ -417,37 +468,30 @@ fn compared_operands(equality: Expr, left: &Column, right: &Column) -> (Expr, Ex
     (Expr::Column(left.clone()), Expr::Column(right.clone()))
 }
 
-/// The columns a USING join beneath `plan` hides from unqualified lookup and
-/// from `*`.
-fn hidden_columns(plan: &LogicalPlan) -> Result<HashSet<Column>> {
-    Ok(plan
-        .using_columns()?
-        .into_iter()
-        .flat_map(|using| using.hidden)
-        .collect())
+/// The rows of `plan`, an input of a join of the FROM clause being planned, as
+/// a name written in the query reads them.
+fn input_scope<'a>(
+    plan: &'a LogicalPlan,
+    planner_context: &'a PlannerContext,
+) -> NameScope<'a> {
+    NameScope {
+        schema: plan.schema(),
+        range_variables: planner_context.range_variables(),
+        level: None,
+    }
 }
 
-/// The names `plan` exposes to an unqualified reference or to `*`.
-fn visible_column_names(plan: &LogicalPlan) -> Result<HashSet<String>> {
-    let hidden = hidden_columns(plan)?;
-    Ok(plan
-        .schema()
+/// The names of the columns `*` lists of `rows`.
+fn visible_column_names(rows: &NameScope<'_>) -> HashSet<String> {
+    let hidden = rows.hidden_columns();
+    rows.schema
         .iter()
         .filter(|(qualifier, field)| {
             !is_system_column(field.as_ref())
                 && !hidden.contains(&Column::from((*qualifier, *field)))
         })
         .map(|(_, field)| field.name().clone())
-        .collect())
-}
-
-/// Resolve a USING name against one join input, as an unqualified reference
-/// written in the query would be.
-fn normalize_visible_column(plan: &LogicalPlan, name: &str) -> Result<Column> {
-    Column::from_name(name).normalize_with_schemas_and_ambiguity_check(
-        &[&[plan.schema()]],
-        &plan.using_columns()?,
-    )
+        .collect()
 }
 
 /// PostgreSQL's `check_lateral_ref_ok`: a RIGHT or FULL join keeps every row

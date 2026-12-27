@@ -238,6 +238,7 @@ impl SqlToRel<'_> {
             )?);
             let mut write = self.insert_to_plan_ref(
                 &planned.target.table,
+                planned.target.partition.as_ref(),
                 &planned.columns,
                 None,
                 InsertSource::Rows(&target_rows),

@@ -65,7 +65,7 @@ pub mod utils;
 
 /// Reexport arrow crate
 pub use arrow;
-pub use column::{Column, UsingColumns};
+pub use column::{Column, UsingColumns, ambiguous_reference};
 pub use dfschema::{
     DFSchema, DFSchemaRef, ExprSchema, SchemaExt, ToDFSchema, qualified_name,
 };

@@ -1652,6 +1652,8 @@ impl Expr {
     ///
     /// 1. [`Expr::Alias`], which shows only the alias itself
     /// 2. [`Expr::Cast`] / [`Expr::TryCast`], which only displays the expression
+    /// 3. [`Expr::Column`] alone, which is told from every other column
+    ///    ([`Column::flat_name`]), also from one that is displayed as it is
     ///
     /// # Example
     /// ```
@@ -1665,7 +1667,7 @@ impl Expr {
     ///
     /// [`Schema`]: arrow::datatypes::Schema
     pub fn schema_name(&self) -> impl Display + '_ {
-        SchemaDisplay(self)
+        SchemaName(self)
     }
 
     /// Human readable display formatting for this expression.
@@ -3089,6 +3091,31 @@ macro_rules! expr_vec_fmt {
     }};
 }
 
+/// The name of the field an expression produces: what [`SchemaDisplay`]
+/// displays, save that a column or an alias gives the field its relation
+/// whatever that is ([`Column::flat_name`]).
+struct SchemaName<'a>(&'a Expr);
+impl Display for SchemaName<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Expr::Column(Column {
+                relation: Some(relation),
+                name,
+                ..
+            })
+            | Expr::Alias(Alias {
+                relation: Some(relation),
+                name,
+                ..
+            }) => write!(f, "{relation}.{name}"),
+            Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) => {
+                write!(f, "{}", SchemaName(expr))
+            }
+            expr => write!(f, "{}", SchemaDisplay(expr)),
+        }
+    }
+}
+
 struct SchemaDisplay<'a>(&'a Expr);
 impl Display for SchemaDisplay<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -3123,7 +3150,7 @@ impl Display for SchemaDisplay<'_> {
                 name,
                 relation: Some(relation),
                 ..
-            }) => write!(f, "{relation}.{name}"),
+            }) if !relation.is_join() => write!(f, "{relation}.{name}"),
             Expr::Alias(Alias { name, .. }) => write!(f, "{name}"),
             Expr::Between(Between {
                 expr,
@@ -3979,6 +4006,28 @@ mod test {
     };
     use arrow::datatypes::{Field, Schema};
     use std::any::Any;
+
+    #[test]
+    fn a_merged_column_names_its_join_in_a_schema_alone() {
+        let merged = |number: usize| {
+            Expr::Column(Column::new(Some(TableReference::join(0, number)), "k"))
+        };
+        assert_eq!(merged(0).to_string(), "k");
+        assert_eq!(
+            (merged(0) + lit(1)).schema_name().to_string(),
+            "k + Int32(1)"
+        );
+        assert_ne!(
+            merged(0).schema_name().to_string(),
+            merged(1).schema_name().to_string()
+        );
+        let schema_name = merged(0).schema_name().to_string();
+        let (relation, name) = merged(0).qualified_name();
+        assert_eq!(
+            schema_name,
+            datafusion_common::qualified_name(relation.as_ref(), &name)
+        );
+    }
 
     #[test]
     fn sort_schema_names_follow_materialized_aliases() {

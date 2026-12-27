@@ -496,14 +496,14 @@ impl Display for SchemaError {
                 write!(f, "No field named {}", field.quoted_flat_name())?;
                 let lower_valid_fields = valid_fields
                     .iter()
-                    .map(|column| column.flat_name().to_lowercase())
+                    .map(|column| column.to_string().to_lowercase())
                     .collect::<Vec<String>>();
 
                 let valid_fields_names = valid_fields
                     .iter()
-                    .map(|column| column.flat_name())
+                    .map(|column| column.to_string())
                     .collect::<Vec<String>>();
-                if lower_valid_fields.contains(&field.flat_name().to_lowercase()) {
+                if lower_valid_fields.contains(&field.to_string().to_lowercase()) {
                     write!(
                         f,
                         ". Column names are case sensitive. You can use double quotes to refer to the \"{}\" column \
@@ -533,11 +533,11 @@ impl Display for SchemaError {
                 write!(f, ".")
             }
             Self::DuplicateQualifiedField { qualifier, name } => {
+                let field = Column::new(Some(qualifier.as_ref().clone()), name);
                 write!(
                     f,
-                    "Schema contains duplicate qualified field name {}.{}",
-                    qualifier.to_quoted_string(),
-                    quote_identifier(name)
+                    "Schema contains duplicate qualified field name {}",
+                    field.quoted_flat_name()
                 )
             }
             Self::DuplicateUnqualifiedField { name } => {
@@ -1336,7 +1336,7 @@ pub fn add_possible_columns_to_diag(
         .iter()
         .filter_map(|f| {
             if normalized_levenshtein(f.name(), field.name()) >= 0.5 {
-                Some(f.flat_name())
+                Some(f.to_string())
             } else {
                 None
             }

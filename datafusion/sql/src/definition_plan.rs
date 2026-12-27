@@ -1143,7 +1143,6 @@ impl SqlToRel<'_> {
             return not_impl_err!("INSERT INTO a table function planned as written");
         };
         if insert.partitioned.is_some()
-            || !insert.after_columns.is_empty()
             || insert.ignore
             || insert.priority.is_some()
             || insert.insert_alias.is_some()

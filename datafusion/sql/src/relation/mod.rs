@@ -1334,10 +1334,10 @@ fn written_lateral(factor: &TableFactor) -> bool {
 /// a USING join hides behind its merged columns have no name to be reached by
 /// under it.
 fn project_visible_columns(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let hidden: HashSet<Column> = plan
-        .using_columns()?
-        .into_iter()
-        .flat_map(|using| using.hidden)
+    let using_columns = plan.using_columns()?;
+    let hidden: HashSet<&Column> = using_columns
+        .iter()
+        .flat_map(|using| using.hidden_in(plan.schema()))
         .collect();
     if hidden.is_empty() {
         return Ok(plan);
@@ -2115,17 +2115,20 @@ impl SqlToRel<'_> {
 /// gives more than one column: those a derived table or common table
 /// expression records ([`SubqueryAlias::ambiguous_columns`]), and none for
 /// any other item, which hides what an enclosing query recorded for its
-/// name. A join's items recorded their own when they were planned.
+/// name. A join's items recorded their own when they were planned. The
+/// columns an item without a name gives no relation are recorded by theirs.
 fn register_ambiguous_columns(plan: &LogicalPlan, planner_context: &mut PlannerContext) {
     if matches!(plan, LogicalPlan::Join(_)) {
         return;
     }
     let mut relations: Vec<&TableReference> = Vec::new();
-    for (qualifier, _) in plan.schema().iter() {
-        if let Some(qualifier) = qualifier
-            && !relations.contains(&qualifier)
-        {
-            relations.push(qualifier);
+    for (qualifier, field) in plan.schema().iter() {
+        match qualifier {
+            None => planner_context.set_unnamed_column(field.name().clone()),
+            Some(qualifier) if !relations.contains(&qualifier) => {
+                relations.push(qualifier);
+            }
+            Some(_) => {}
         }
     }
     for relation in relations {

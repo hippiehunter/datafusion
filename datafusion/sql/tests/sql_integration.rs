@@ -3623,7 +3623,7 @@ fn join_with_ambiguous_column() {
     assert_snapshot!(
         plan,
         @r#"
-        Projection: id
+        Projection: id AS id
           Projection: a.id AS id, a.id, a.first_name, a.last_name, a.age, a.state, a.salary, a.birth_date, a.😀, b.id, b.first_name, b.last_name, b.age, b.state, b.salary, b.birth_date, b.😀
             Inner Join: Using a.id = b.id
               SubqueryAlias: a
@@ -3641,7 +3641,7 @@ fn natural_left_join() {
     assert_snapshot!(
         plan,
         @r#"
-        Projection: l_item_id
+        Projection: l_item_id AS l_item_id
           Projection: a.l_item_id AS l_item_id, a.l_description AS l_description, a.price AS price, a.l_item_id, a.l_description, a.price, b.l_item_id, b.l_description, b.price
             Left Join: Using a.l_item_id = b.l_item_id, a.l_description = b.l_description, a.price = b.price
               SubqueryAlias: a
@@ -3659,7 +3659,7 @@ fn natural_right_join() {
     assert_snapshot!(
         plan,
         @r#"
-        Projection: l_item_id
+        Projection: l_item_id AS l_item_id
           Projection: b.l_item_id AS l_item_id, b.l_description AS l_description, b.price AS price, a.l_item_id, a.l_description, a.price, b.l_item_id, b.l_description, b.price
             Right Join: Using a.l_item_id = b.l_item_id, a.l_description = b.l_description, a.price = b.price
               SubqueryAlias: a
@@ -5135,7 +5135,7 @@ fn join_with_using() {
     assert_snapshot!(
         plan,
         @r#"
-Projection: person.first_name, id
+Projection: person.first_name, id AS id
   Projection: person.id AS id, person.id, person.first_name, person.last_name, person.age, person.state, person.salary, person.birth_date, person.😀, person2.id, person2.first_name, person2.last_name, person2.age, person2.state, person2.salary, person2.birth_date, person2.😀
     Inner Join: Using person.id = person2.id
       TableScan: person
@@ -9217,6 +9217,95 @@ fn test_using_join_wildcard_schema() {
             "t3.d".to_string()
         ]
     );
+}
+
+/// A column a USING join merges is of its join: the rows of a FROM clause hold
+/// one of each join under one name, and nothing shows which join it is of.
+#[test]
+fn a_from_clause_holds_the_merged_columns_of_several_joins() {
+    const AMBIGUOUS: &str =
+        "Schema error: Ambiguous reference to unqualified field order_id";
+    let left = "(orders o1 JOIN orders o2 USING (order_id))";
+    let right = "(orders o3 JOIN orders o4 USING (order_id))";
+    for from in [
+        format!("{left}, {right}"),
+        format!("{left} CROSS JOIN {right}"),
+        format!("{left} JOIN {right} ON o1.order_id = o3.order_id"),
+        format!("{left} LEFT JOIN {right} ON o1.order_id = o3.order_id"),
+        "orders o1 FULL JOIN orders o2 USING (order_id), \
+         orders o3 FULL JOIN orders o4 USING (order_id)"
+            .to_string(),
+    ] {
+        logical_plan(&format!("SELECT o1.order_id, o4.qty FROM {from}")).unwrap();
+        let plan = logical_plan(&format!("SELECT * FROM {from}")).unwrap();
+        let names = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| projection_output_name(field))
+            .collect::<Vec<_>>();
+        // `order_id` once and the five other columns of each of the two
+        // orders, for each join.
+        assert_eq!(names.len(), 22, "{from}");
+        assert_eq!(
+            names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| **name == "order_id")
+                .map(|(position, _)| position)
+                .collect::<Vec<_>>(),
+            [0, 11],
+            "{from}"
+        );
+        assert!(!plan.to_string().contains('\0'), "{plan}");
+        let error = logical_plan(&format!("SELECT order_id FROM {from}")).unwrap_err();
+        assert_eq!(error.strip_backtrace(), AMBIGUOUS, "{from}");
+        assert!(!error.to_string().contains('\0'), "{error}");
+    }
+    // The three joins merge one column.
+    let from = format!("{left} JOIN {right} USING (order_id)");
+    let plan = logical_plan(&format!("SELECT order_id FROM {from}")).unwrap();
+    assert_eq!(plan.schema().field_names(), ["order_id"]);
+}
+
+/// A name written without a relation means the one column that has it, and is
+/// ambiguous where several do, whether a relation, a join or an item without a
+/// name gives them.
+#[test]
+fn a_name_counts_the_column_of_every_from_item() {
+    for sql in [
+        "SELECT order_id FROM orders o1 JOIN orders o2 USING (order_id), orders o3",
+        "SELECT 1 FROM (orders o1 JOIN orders o2 USING (order_id)) JOIN orders o3 \
+         ON order_id = 1",
+        "SELECT 1 FROM orders o1 JOIN orders o2 USING (order_id) CROSS JOIN orders o3 \
+         JOIN orders o4 USING (order_id)",
+        "SELECT order_id FROM (SELECT 1 AS order_id), orders",
+        "SELECT 1 FROM orders o1, orders o2 \
+         WHERE o1.order_id = o2.order_id AND order_id = 1",
+        "SELECT 1 FROM person WHERE EXISTS (SELECT 1 FROM orders o1, orders o2 \
+         WHERE o1.order_id = o2.order_id AND order_id = id)",
+    ] {
+        let error = logical_plan(sql).expect_err(sql);
+        assert!(
+            error.strip_backtrace().contains("mbiguous"),
+            "{sql}: {error}"
+        );
+    }
+    // A select list that names a copy hides nothing from the query around it.
+    let plan = logical_plan(
+        "SELECT * FROM (SELECT o1.order_id, o2.qty \
+         FROM orders o1 JOIN orders o2 USING (order_id))",
+    )
+    .unwrap();
+    assert_eq!(plan.schema().field_names(), ["o1.order_id", "o2.qty"]);
+    // A query reads the merged column of the one around it past its own join.
+    let plan = logical_plan(
+        "SELECT (SELECT max(o3.qty) FROM orders o3 JOIN orders o4 USING (qty) \
+         WHERE o3.order_id = merged) \
+         FROM (SELECT order_id AS merged FROM orders o1 JOIN orders o2 USING (order_id)) q",
+    )
+    .unwrap();
+    assert!(!plan.to_string().contains('\0'), "{plan}");
 }
 
 // SQL/MED statements are parser-owned utility commands. Hosts execute them
