@@ -441,6 +441,14 @@ fn rebase_create_table_like_constraints(
     )
 }
 
+/// The refusal to write the relation `name` as it was: its past is read only.
+fn historical_target(name: &str) -> DataFusionError {
+    sqlstate_datafusion_err(
+        "25006",
+        format!("cannot write to \"{name}\" AS OF SYSTEM TIME: its past states are read-only"),
+    )
+}
+
 /// Make the planned DML target the statement's result relation before FROM,
 /// USING or a MERGE source joins it. Those sources may name the same table
 /// again, so the role — not the table name — identifies the rows written.
@@ -453,6 +461,9 @@ fn mark_dml_result_relation(
     role: fn(TableScan) -> TableScan,
 ) -> Result<LogicalPlan> {
     match plan {
+        LogicalPlan::TableScan(scan) if scan.version.is_some() => {
+            Err(historical_target(scan.table_name.table()))
+        }
         LogicalPlan::TableScan(scan) => Ok(LogicalPlan::TableScan(role(scan))),
         LogicalPlan::SubqueryAlias(alias) => {
             let input =
@@ -4153,7 +4164,7 @@ impl SqlToRel<'_> {
                     return not_impl_err!("MERGE target table hints not supported");
                 }
                 if version.is_some() {
-                    return not_impl_err!("MERGE target table version not supported");
+                    return Err(historical_target(&name.to_string()));
                 }
                 if with_ordinality {
                     return not_impl_err!("MERGE target WITH ORDINALITY not supported");
@@ -6490,10 +6501,12 @@ impl SqlToRel<'_> {
             .collect::<Result<Vec<Expr>>>()?;
         let mut source = project(source, exprs)?;
         // A rule fired by the insert reads each inserted row as NEW: the
-        // value the statement writes to each column, and for a column it
-        // leaves to the sequence the host draws from, a draw of its own.
+        // value the statement writes to each column, for a column it leaves
+        // to the sequence the host draws from, a draw of its own, and for a
+        // generated column its generation expression over NEW's other
+        // columns, which the row the host writes takes only later.
         let rule_values = |source: &LogicalPlan| -> Result<RuleRowValues> {
-            let new = source
+            let mut new = source
                 .schema()
                 .iter()
                 .map(|(qualifier, field)| {
@@ -6517,6 +6530,26 @@ impl SqlToRel<'_> {
                     Ok((field.name().clone(), value))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(generated) = &generated_columns
+                && !generated.generated_expressions.is_empty()
+            {
+                let row_values = new.iter().cloned().collect::<HashMap<_, _>>();
+                for (column, expression) in &generated.generated_expressions {
+                    let (Some((_, value)), Some(index)) = (
+                        new.iter_mut().find(|(name, _)| name == column),
+                        table_schema.index_of_column_by_name(None, column),
+                    ) else {
+                        return plan_err!(
+                            "generated expression targets unknown column {column}"
+                        );
+                    };
+                    *value = self.assign_to_column(
+                        substitute_bound_row_columns(expression, &row_values)?,
+                        table_schema.field(index),
+                        source.schema(),
+                    )?;
+                }
+            }
             Ok(RuleRowValues::new(Vec::new(), new))
         };
         match rule.mode {

@@ -68,7 +68,8 @@ pub use plan::{
     PathFinding, PathMode, PlanType, Projection, RecursiveQuery, Repartition,
     RepetitionQuantifier, RowLimiting, SkipType, Sort, StringifiedPlan, Subquery,
     SubqueryAlias, TableScan,
-    TableScanRowLock, TableScanRowLockMode, TableScanRowLockWaitPolicy,
+    TableScanRowLock, TableScanRowLockMode, TableScanRowLockWaitPolicy, TableScanStaleness,
+    TableScanVersion,
     ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,
     values_rows_are_payload,
 };

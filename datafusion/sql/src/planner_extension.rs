@@ -30,7 +30,7 @@ use datafusion_common::error::{
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
     Constraints, DFSchema, DataFusionError, Result, ScalarValue, Span, TableReference,
-    config::ConfigOptions, file_options::file_type::FileType, not_impl_err,
+    config::ConfigOptions, file_options::file_type::FileType, not_impl_err, refusal_err,
 };
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::expr::{
@@ -39,7 +39,9 @@ use datafusion_expr::expr::{
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::expr_schema::is_type_only_cast_target;
 use datafusion_expr::logical_plan::xml_table::XmlTable;
-use datafusion_expr::logical_plan::{GraphPattern, GraphTable, LogicalPlan, RowLimiting};
+use datafusion_expr::logical_plan::{
+    GraphPattern, GraphTable, LogicalPlan, RowLimiting, TableScanStaleness,
+};
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion_expr::{
     AggregateUDF, BoundSqlExpression, Cast, DmlCheckOption, Expr, ExprSchemable,
@@ -159,6 +161,9 @@ pub enum SqlJsonFunction {
     MemberValue,
     /// The quoted key text one `JSON_OBJECTAGG` member contributes.
     MemberKey,
+    /// [`Self::MemberKey`] of a `JSON_OBJECTAGG` that builds a `jsonb`
+    /// document, which refuses a NULL key as `jsonb_object_agg` does.
+    JsonbMemberKey,
     /// `JSON_VALUE(context, path ...)`: the context item, the path, the
     /// `PASSING` object, the `RETURNING` type, then the `ON EMPTY` and
     /// `ON ERROR` behaviours with their defaults.
@@ -633,6 +638,32 @@ pub trait ContextProvider {
         name: TableReference,
     ) -> Result<Arc<dyn TableSource>> {
         self.get_table_source(name)
+    }
+
+    /// Refuse to read the relation `name`, whose source is `source`,
+    /// `AS OF SYSTEM TIME`, unless it keeps the rows it had.
+    fn check_historical_read(
+        &self,
+        name: &TableReference,
+        _source: &dyn TableSource,
+    ) -> Result<()> {
+        refusal_err!(
+            "0A000",
+            "AS OF SYSTEM TIME is not supported for \"{}\"",
+            name.table()
+        )
+    }
+
+    /// How stale the statement lets the relation `name`, whose source is
+    /// `source`, be: the meaning of the hints of its `WITH (hints)` clause.
+    /// The default knows none that changes what a scan reads.
+    fn plan_table_staleness(
+        &self,
+        _name: &TableReference,
+        _source: &dyn TableSource,
+        _hints: &[SQLExpr],
+    ) -> Result<Option<TableScanStaleness>> {
+        Ok(None)
     }
 
     /// Resolve the semantic row shape and selected properties copied by one

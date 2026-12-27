@@ -397,6 +397,10 @@ fn source<'a>(relation: &'a LogicalPlan, renamed_relation: bool) -> Result<Sourc
             .collect(),
     };
     let not_a_relation = Source::NotARelation(CreateViewNotUpdatable::NotARelation);
+    // The rows of a past state are not those a write would change.
+    if reads_a_past_state(relation) {
+        return Ok(not_a_relation);
+    }
     Ok(match relation {
         LogicalPlan::TableScan(scan) => read(scan),
         LogicalPlan::SubqueryAlias(alias) => match alias.input.as_ref() {
@@ -414,6 +418,16 @@ fn source<'a>(relation: &'a LogicalPlan, renamed_relation: bool) -> Result<Sourc
         },
         other => Source::NotARelation(not_updatable_because(other)),
     })
+}
+
+/// Whether the relation `plan` reads directly is read `AS OF SYSTEM TIME`.
+fn reads_a_past_state(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::TableScan(scan) => scan.version.is_some(),
+        LogicalPlan::SubqueryAlias(alias) => reads_a_past_state(&alias.input),
+        LogicalPlan::Projection(projection) => reads_a_past_state(&projection.input),
+        _ => false,
+    }
 }
 
 /// The base column name each output of `projection`, the projection that

@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use super::DdlStatement;
 use super::dml::{CopyFrom, CopyTo};
@@ -155,6 +156,79 @@ impl Display for TableScanRowLock {
             write!(f, " {}", self.wait_policy)?;
         }
         Ok(())
+    }
+}
+
+/// The state of its relation a [`TableScan`] reads, where the statement names
+/// one other than the rows its own snapshot sees.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+pub enum TableScanVersion {
+    /// `AS OF SYSTEM TIME position`, the position as the statement wrote it: a
+    /// constant expression, which can read parameters and the clock. A plan
+    /// that is kept keeps it so, and each execution evaluates it anew.
+    AsOf(Box<Expr>),
+    /// The position one execution resolved the written one to, in that
+    /// execution's copy of the plan.
+    Resolved(u64),
+}
+
+impl Display for TableScanVersion {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AsOf(position) => write!(f, "{position}"),
+            Self::Resolved(position) => write!(f, "{position}"),
+        }
+    }
+}
+
+impl<'a> TreeNodeContainer<'a, Expr> for TableScanVersion {
+    fn apply_elements<F: FnMut(&'a Expr) -> Result<TreeNodeRecursion>>(
+        &'a self,
+        f: F,
+    ) -> Result<TreeNodeRecursion> {
+        match self {
+            Self::AsOf(position) => position.apply_elements(f),
+            Self::Resolved(_) => Ok(TreeNodeRecursion::Continue),
+        }
+    }
+
+    fn map_elements<F: FnMut(Expr) -> Result<Transformed<Expr>>>(
+        self,
+        f: F,
+    ) -> Result<Transformed<Self>> {
+        match self {
+            Self::AsOf(position) => {
+                position.map_elements(f)?.map_data(|e| Ok(Self::AsOf(e)))
+            }
+            resolved => Ok(Transformed::no(resolved)),
+        }
+    }
+}
+
+/// How far behind its sources the statement lets a materialized view be where
+/// a [`TableScan`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableScanStaleness {
+    /// Read the stored rows as they are.
+    SkipCatchup,
+    /// Read no row that lags behind the sources.
+    RequireFresh,
+    /// Read rows that lag behind by at most this long.
+    AllowStale {
+        /// The longest lag accepted.
+        max_staleness: Duration,
+    },
+}
+
+impl Display for TableScanStaleness {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SkipCatchup => f.write_str("skip_catchup"),
+            Self::RequireFresh => f.write_str("require_fresh"),
+            Self::AllowStale { max_staleness } => {
+                write!(f, "allow_stale <= '{} us'", max_staleness.as_micros())
+            }
+        }
     }
 }
 
@@ -1859,10 +1933,19 @@ impl LogicalPlan {
             }
             LogicalPlan::TableScan(ts) => {
                 self.assert_no_inputs(inputs)?;
-                Ok(LogicalPlan::TableScan(TableScan {
-                    filters: expr,
-                    ..ts.clone()
-                }))
+                // `expressions()` yields the written position after the
+                // filters, of which the caller can return another number.
+                let mut scan = ts.clone();
+                if let Some(TableScanVersion::AsOf(position)) = &mut scan.version {
+                    let Some(written) = expr.pop() else {
+                        return internal_err!(
+                            "a scan AS OF SYSTEM TIME takes its position back, got no expression"
+                        );
+                    };
+                    **position = written;
+                }
+                scan.filters = expr;
+                Ok(LogicalPlan::TableScan(scan))
             }
             LogicalPlan::EmptyRelation(_) | LogicalPlan::DescribeTable(_) => {
                 // All of these plan types have no inputs / exprs so should not be called
@@ -2626,6 +2709,8 @@ impl LogicalPlan {
                         filters,
                         fetch,
                         row_lock,
+                        version,
+                        staleness,
                         ..
                     }) => {
                         let projected_fields = match projection {
@@ -2695,6 +2780,14 @@ impl LogicalPlan {
 
                         if let Some(lock) = row_lock {
                             write!(f, ", row_lock=[{lock}]")?;
+                        }
+
+                        if let Some(version) = version {
+                            write!(f, ", as_of=[{version}]")?;
+                        }
+
+                        if let Some(staleness) = staleness {
+                            write!(f, ", staleness=[{staleness}]")?;
                         }
 
                         Ok(())
@@ -3863,6 +3956,12 @@ pub struct TableScan {
     /// role — never the table name — identifies the written rows. It is not a
     /// row lock: a MERGE target is read unlocked.
     pub result_relation: bool,
+    /// `AS OF SYSTEM TIME`: the past state of the relation this scan reads.
+    /// Another scan of the same relation can read another one.
+    pub version: Option<TableScanVersion>,
+    /// What this scan requires of the freshness of the materialized view it
+    /// reads. `None` leaves it to the session.
+    pub staleness: Option<TableScanStaleness>,
 }
 
 impl Debug for TableScan {
@@ -3877,6 +3976,8 @@ impl Debug for TableScan {
             .field("row_lock", &self.row_lock)
             .field("only", &self.only)
             .field("result_relation", &self.result_relation)
+            .field("version", &self.version)
+            .field("staleness", &self.staleness)
             .finish_non_exhaustive()
     }
 }
@@ -3891,6 +3992,8 @@ impl PartialEq for TableScan {
             && self.row_lock == other.row_lock
             && self.only == other.only
             && self.result_relation == other.result_relation
+            && self.version == other.version
+            && self.staleness == other.staleness
     }
 }
 
@@ -3916,6 +4019,10 @@ impl PartialOrd for TableScan {
             pub only: &'a bool,
             /// DML result-relation role.
             pub result_relation: &'a bool,
+            /// `AS OF SYSTEM TIME` position.
+            pub version: &'a Option<TableScanVersion>,
+            /// Freshness required of a materialized view.
+            pub staleness: &'a Option<TableScanStaleness>,
         }
         let comparable_self = ComparableTableScan {
             table_name: &self.table_name,
@@ -3925,6 +4032,8 @@ impl PartialOrd for TableScan {
             row_lock: &self.row_lock,
             only: &self.only,
             result_relation: &self.result_relation,
+            version: &self.version,
+            staleness: &self.staleness,
         };
         let comparable_other = ComparableTableScan {
             table_name: &other.table_name,
@@ -3934,6 +4043,8 @@ impl PartialOrd for TableScan {
             row_lock: &other.row_lock,
             only: &other.only,
             result_relation: &other.result_relation,
+            version: &other.version,
+            staleness: &other.staleness,
         };
         comparable_self
             .partial_cmp(&comparable_other)
@@ -3952,6 +4063,8 @@ impl Hash for TableScan {
         self.row_lock.hash(state);
         self.only.hash(state);
         self.result_relation.hash(state);
+        self.version.hash(state);
+        self.staleness.hash(state);
     }
 }
 
@@ -4008,6 +4121,8 @@ impl TableScan {
             row_lock: None,
             only: false,
             result_relation: false,
+            version: None,
+            staleness: None,
         })
     }
 
@@ -4025,11 +4140,15 @@ impl TableScan {
             row_lock,
             only,
             result_relation,
+            version,
+            staleness,
         } = self;
         let mut scan = Self::try_new(table_name, source, projection, filters, fetch)?;
         scan.row_lock = row_lock;
         scan.only = only;
         scan.result_relation = result_relation;
+        scan.version = version;
+        scan.staleness = staleness;
         Ok(scan)
     }
 
@@ -5742,6 +5861,78 @@ mod tests {
         ])
     }
 
+    fn scan_as_of(version: Option<TableScanVersion>) -> LogicalPlan {
+        let plan = table_scan(Some("employee"), &employee_schema(), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let LogicalPlan::TableScan(mut scan) = plan else {
+            unreachable!("a scan builds a table scan")
+        };
+        scan.filters = vec![col("id").gt(lit(1i32))];
+        scan.version = version;
+        LogicalPlan::TableScan(scan)
+    }
+
+    #[test]
+    fn scans_of_two_states_of_a_relation_are_two_plans() {
+        let as_of = |position: Expr| Some(TableScanVersion::AsOf(Box::new(position)));
+        let states = [
+            None,
+            as_of(lit(1i64)),
+            as_of(lit(2i64)),
+            Some(TableScanVersion::Resolved(1)),
+        ]
+        .map(scan_as_of);
+        let hash = |plan: &LogicalPlan| {
+            let mut hasher = DefaultHasher::new();
+            plan.hash(&mut hasher);
+            hasher.finish()
+        };
+        for (index, state) in states.iter().enumerate() {
+            for (other_index, other) in states.iter().enumerate() {
+                assert_eq!(state == other, index == other_index);
+                assert_eq!(hash(state) == hash(other), index == other_index);
+            }
+        }
+        let LogicalPlan::TableScan(fresh) = scan_as_of(None) else {
+            unreachable!("a scan")
+        };
+        let mut hinted = fresh.clone();
+        hinted.staleness = Some(TableScanStaleness::RequireFresh);
+        assert_ne!(fresh, hinted);
+        let kept = hinted.try_reproject(Some(vec![0])).unwrap();
+        assert_eq!(kept.staleness, Some(TableScanStaleness::RequireFresh));
+    }
+
+    /// The position is an expression of the scan beside its filters: a
+    /// parameter in it is one of the plan's, and it comes back in its place.
+    #[test]
+    fn the_position_of_a_scan_is_one_of_its_expressions() {
+        let plan = scan_as_of(Some(TableScanVersion::AsOf(Box::new(placeholder("$1")))));
+        assert_eq!(
+            plan.expressions(),
+            vec![col("id").gt(lit(1i32)), placeholder("$1")]
+        );
+        assert_eq!(
+            plan.with_new_exprs(plan.expressions(), vec![]).unwrap(),
+            plan
+        );
+        let bound = plan
+            .replace_params_with_values(&ParamValues::List(vec![ScalarAndMetadata::from(
+                ScalarValue::Int64(Some(7)),
+            )]))
+            .unwrap();
+        let LogicalPlan::TableScan(scan) = bound else {
+            panic!("a scan stays a scan");
+        };
+        assert_eq!(
+            scan.version,
+            Some(TableScanVersion::AsOf(Box::new(lit(7i64))))
+        );
+        assert_eq!(scan.filters.len(), 1);
+    }
+
     /// A grouped input is unique in its grouping column. Projected after a
     /// computed column, that column is at the second output position, and
     /// the output is unique in that position and not in the first.
@@ -6442,6 +6633,8 @@ mod tests {
             row_lock: None,
             only: false,
             result_relation: false,
+            version: None,
+            staleness: None,
         }));
         let col = schema.field_names()[0].clone();
 
@@ -6476,6 +6669,8 @@ mod tests {
             row_lock: None,
             only: false,
             result_relation: false,
+            version: None,
+            staleness: None,
         }));
         let col = schema.field_names()[0].clone();
 

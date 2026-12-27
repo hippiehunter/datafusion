@@ -978,6 +978,13 @@ fn apply_locks_to_plan(
                 }
                 LockScope::Within(inherited) => applied.extend(inherited),
             }
+            if scan.version.is_some() && !applied.is_empty() {
+                return refusal_err!(
+                    "25006",
+                    "row locks cannot be acquired against AS OF SYSTEM TIME snapshots: \"{}\"",
+                    scan.table_name.table()
+                );
+            }
             for index in applied {
                 let lock = TableScanRowLock {
                     unaliased: !table_alias,

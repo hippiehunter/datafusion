@@ -418,7 +418,7 @@ impl SqlToRel<'_> {
         // json-to-bytea cast. JSON_VALUE and JSON_QUERY coerce their result
         // through bytea's input function, which the cast is.
         if !matches!(name, "json_value" | "json_query" | "json_exists")
-            && self.is_bytea_type(&target)?
+            && self.is_written_type(&target, &SQLDataType::Bytea)?
         {
             let text = self.finish_cast_expr(
                 expr,
@@ -433,16 +433,16 @@ impl SqlToRel<'_> {
         self.finish_cast_expr(expr, &target, CastKind::Cast, None, schema)
     }
 
-    /// Whether a written type is `bytea`, as the type planner spells it.
-    fn is_bytea_type(&self, data_type: &SQLDataType) -> Result<bool> {
-        if matches!(data_type, SQLDataType::Bytea) {
+    /// Whether a written type is `named`, as the type planner spells it.
+    fn is_written_type(&self, written: &SQLDataType, named: &SQLDataType) -> Result<bool> {
+        if written == named {
             return Ok(true);
         }
         let canonical = match self.context_provider.get_type_planner() {
-            Some(type_planner) => type_planner.canonical_type_spelling(data_type)?,
+            Some(type_planner) => type_planner.canonical_type_spelling(written)?,
             None => None,
         };
-        Ok(matches!(canonical, Some(SQLDataType::Bytea)))
+        Ok(canonical.as_ref() == Some(named))
     }
 
     /// PostgreSQL's rules for `RETURNING type FORMAT JSON ENCODING name`: the
@@ -465,7 +465,7 @@ impl SqlToRel<'_> {
                 ),
             ));
         }
-        if !self.is_bytea_type(returning)? {
+        if !self.is_written_type(returning, &SQLDataType::Bytea)? {
             return Err(sqlstate_datafusion_err(
                 "0A000",
                 "cannot set JSON encoding for non-bytea output types",
@@ -1076,9 +1076,18 @@ impl SqlToRel<'_> {
             let value = self.plan_json_member(value, schema, planner_context)?;
             let jsonb = self.is_jsonb_expr(&key, schema)?
                 || self.is_jsonb_expr(&value, schema)?;
+            let builds_jsonb = match &clauses.returning {
+                Some(returning) => self.is_written_type(returning, &SQLDataType::JSONB)?,
+                None => jsonb,
+            };
+            let key_form = if builds_jsonb {
+                SqlJsonFunction::JsonbMemberKey
+            } else {
+                SqlJsonFunction::MemberKey
+            };
             (
                 vec![
-                    self.sql_json_form_call(SqlJsonFunction::MemberKey, vec![key])?,
+                    self.sql_json_form_call(key_form, vec![key])?,
                     self.sql_json_form_call(SqlJsonFunction::MemberValue, vec![value])?,
                     lit(clauses.unique_keys),
                     lit(absent_on_null),

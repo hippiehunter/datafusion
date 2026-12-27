@@ -561,9 +561,9 @@ impl LogicalPlan {
                 // update extension to just observer Exprs
                 extension.node.expressions().apply_elements(f)
             }
-            LogicalPlan::TableScan(TableScan { filters, .. }) => {
-                filters.apply_elements(f)
-            }
+            LogicalPlan::TableScan(TableScan {
+                filters, version, ..
+            }) => (filters, version).apply_ref_elements(f),
             LogicalPlan::Unnest(unnest) => {
                 let exprs = unnest
                     .exec_columns
@@ -791,7 +791,9 @@ impl LogicalPlan {
                 row_lock,
                 only,
                 result_relation,
-            }) => filters.map_elements(f)?.update_data(|filters| {
+                version,
+                staleness,
+            }) => (filters, version).map_elements(f)?.update_data(|(filters, version)| {
                 LogicalPlan::TableScan(TableScan {
                     table_name,
                     source,
@@ -802,6 +804,8 @@ impl LogicalPlan {
                     row_lock,
                     only,
                     result_relation,
+                    version,
+                    staleness,
                 })
             }),
             LogicalPlan::Distinct(Distinct::On(DistinctOn {

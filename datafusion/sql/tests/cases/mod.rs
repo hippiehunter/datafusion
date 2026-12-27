@@ -20,6 +20,7 @@ mod data_modifying_with;
 mod diagnostic;
 mod dml_returning;
 mod function_relations;
+mod historical_reads;
 mod name_scope_planning;
 mod null_test_planning;
 mod oracle_connect_by;

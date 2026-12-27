@@ -2826,6 +2826,7 @@ impl<'a, F: ConformanceFunctionProvider> ContextProvider
             SqlJsonFunction::Array => "json_array_constructor",
             SqlJsonFunction::MemberValue => "json_member_value",
             SqlJsonFunction::MemberKey => "json_member_key",
+            SqlJsonFunction::JsonbMemberKey => "jsonb_member_key",
             SqlJsonFunction::Value => "json_value",
             SqlJsonFunction::Query => "json_query",
             SqlJsonFunction::Exists => "json_exists",

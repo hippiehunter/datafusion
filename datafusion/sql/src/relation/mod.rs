@@ -39,13 +39,14 @@ use crate::planner::{
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::descent::check_descent;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::refusal_err;
+use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Column, DFSchema, Diagnostic, Result, Spans, TableReference, UnnestOptions,
-    internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
+    Column, DFSchema, DataFusionError, Diagnostic, Result, Spans, TableReference,
+    UnnestOptions, internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::builder::subquery_alias;
+use datafusion_expr::logical_plan::TableScanVersion;
 use datafusion_expr::{
     EdgeDirection, EdgePattern, GraphColumn, GraphPattern, GraphPatternElement,
     GraphPatternExpr, GraphTable, JsonTable, JsonTableColumnDef, JsonTableErrorHandling,
@@ -58,7 +59,7 @@ use sqlparser::ast::{
     FunctionArgExpr, Ident, JsonOnBehavior, JsonQueryWrapper, JsonQuotesBehavior,
     Spanned, SqlJsonTable, SqlJsonTableColumn, SqlJsonTableExistsColumn,
     SqlJsonTableNestedColumn, SqlJsonTableRegularColumn, TableAlias, TableAliasColumnDef,
-    TableFactor,
+    TableFactor, TableVersion,
 };
 
 mod join;
@@ -84,6 +85,38 @@ fn cte_read<'a>(
         TableReference::Bare { table } => planner_context.cte_reference(table),
         TableReference::Partial { .. } | TableReference::Full { .. } => Ok(None),
     }
+}
+
+/// The refusal of `version` after the FROM item `name`: a range of positions,
+/// or a clause over rows that have no past state.
+fn refused_version(name: &str, version: &TableVersion) -> DataFusionError {
+    let form = match version {
+        TableVersion::ForSystemTimeAsOf(_) => "AS OF SYSTEM TIME",
+        TableVersion::ForSystemTimeFromTo { .. } => "FOR SYSTEM_TIME FROM ... TO",
+        TableVersion::ForSystemTimeBetween { .. } => "FOR SYSTEM_TIME BETWEEN ... AND",
+        TableVersion::ForSystemTimeContainedIn { .. } => "FOR SYSTEM_TIME CONTAINED IN",
+        TableVersion::ForSystemTimeAll => "FOR SYSTEM_TIME ALL",
+        TableVersion::OracleAsOf { .. } => "a flashback query",
+        TableVersion::OracleVersionsBetween { .. } => "VERSIONS BETWEEN",
+        TableVersion::Function(_) => "a table version function",
+    };
+    refusal_datafusion_err!("0A000", "{form} is not supported for \"{name}\"")
+}
+
+/// Refuse a clause that asks for another state of the rows of the WITH query
+/// `name`: it reads its relations in the states its own FROM items name.
+fn refuse_state_of_rows(
+    name: &str,
+    version: Option<&TableVersion>,
+    with_hints: &[SQLExpr],
+) -> Result<()> {
+    if let Some(version) = version {
+        return Err(refused_version(name, version));
+    }
+    if with_hints.is_empty() {
+        return Ok(());
+    }
+    refusal_err!("0A000", "table hints are not supported for WITH query \"{name}\"")
 }
 
 fn normalized_json_table_ident(ident: &Ident) -> String {
@@ -407,23 +440,31 @@ impl SqlToRel<'_> {
                 alias,
                 args: Some(func_args),
                 with_ordinality,
+                version,
                 ..
-            } => self.plan_function_relations(
-                vec![SetReturningCall {
-                    name: name.clone(),
-                    args: func_args.args.clone(),
-                    column_defs: Vec::new(),
-                }],
-                *with_ordinality,
-                alias.clone(),
-                planner_context,
-            )?,
+            } => {
+                if let Some(version) = version {
+                    return Err(refused_version(&name.to_string(), version));
+                }
+                self.plan_function_relations(
+                    vec![SetReturningCall {
+                        name: name.clone(),
+                        args: func_args.args.clone(),
+                        column_defs: Vec::new(),
+                    }],
+                    *with_ordinality,
+                    alias.clone(),
+                    planner_context,
+                )?
+            }
             TableFactor::Table {
                 name,
                 alias,
                 args: None,
                 only,
                 sample,
+                version,
+                with_hints,
                 ..
             } => {
                 let table_ref = self.object_name_to_table_reference(name.clone())?;
@@ -444,28 +485,25 @@ impl SqlToRel<'_> {
                 // resolved in the catalog: the relation it shadows is not
                 // read, so it is no relation of the statement.
                 let mut plan = match cte {
-                    Some(cte_plan) => Ok(cte_plan.clone()),
+                    Some(cte_plan) => {
+                        refuse_state_of_rows(
+                            table_ref.table(),
+                            version.as_deref(),
+                            with_hints,
+                        )?;
+                        Ok(cte_plan.clone())
+                    }
                     None => match self
                         .relation_table_source(resolved_table_ref.clone(), sample.is_some())
                     {
-                        Ok(provider) => {
-                            let plan = LogicalPlanBuilder::scan(
-                                resolved_table_ref.clone(),
-                                provider,
-                                None,
-                            )?
-                            .build()?;
-                            if *only {
-                                if let LogicalPlan::TableScan(mut scan) = plan {
-                                    scan.only = true;
-                                    Ok(LogicalPlan::TableScan(scan))
-                                } else {
-                                    Ok(plan)
-                                }
-                            } else {
-                                Ok(plan)
-                            }
-                        }
+                        Ok(provider) => self.scan_as_written(
+                            &resolved_table_ref,
+                            provider,
+                            *only,
+                            version.as_deref(),
+                            with_hints,
+                            planner_context,
+                        ),
                         Err(error) => Err(error.with_diagnostic(Diagnostic::new_error(
                             format!("table '{table_ref}' not found"),
                             crate::utils::convert_parser_span(relation_span),
@@ -773,6 +811,81 @@ impl SqlToRel<'_> {
         }
     }
 
+    /// The scan of `source`, the relation a FROM item names as `name`: with its
+    /// descendants or `only` itself, and in the state of its rows the item's
+    /// clauses ask for.
+    fn scan_as_written(
+        &self,
+        name: &TableReference,
+        source: Arc<dyn TableSource>,
+        only: bool,
+        version: Option<&TableVersion>,
+        with_hints: &[SQLExpr],
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let version = version
+            .map(|version| {
+                self.plan_table_version(name, source.as_ref(), version, planner_context)
+            })
+            .transpose()?;
+        let staleness = if with_hints.is_empty() {
+            None
+        } else {
+            self.context_provider
+                .plan_table_staleness(name, source.as_ref(), with_hints)?
+        };
+        let plan = LogicalPlanBuilder::scan(name.clone(), source, None)?.build()?;
+        match plan {
+            LogicalPlan::TableScan(mut scan) => {
+                scan.only = only;
+                scan.version = version;
+                scan.staleness = staleness;
+                Ok(LogicalPlan::TableScan(scan))
+            }
+            // The rows of a source that is a query of its own have one state.
+            _ if version.is_some() || staleness.is_some() => {
+                internal_err!("{name} was admitted to another state of rows it computes")
+            }
+            plan => Ok(plan),
+        }
+    }
+
+    /// The past state of the relation `name` that `version` names: the
+    /// position of `AS OF SYSTEM TIME`, an expression that reads no row.
+    fn plan_table_version(
+        &self,
+        name: &TableReference,
+        source: &dyn TableSource,
+        version: &TableVersion,
+        planner_context: &mut PlannerContext,
+    ) -> Result<TableScanVersion> {
+        let TableVersion::ForSystemTimeAsOf(written) = version else {
+            return Err(refused_version(name.table(), version));
+        };
+        self.context_provider.check_historical_read(name, source)?;
+        let position =
+            self.sql_to_expr_ref(written, &DFSchema::empty(), planner_context)?;
+        let reads_rows = position.exists(|expr| {
+            Ok(expr.is_volatile_node()
+                || expr.subquery().is_some()
+                || matches!(
+                    expr,
+                    Expr::Column(_)
+                        | Expr::OuterReferenceColumn(..)
+                        | Expr::AggregateFunction(_)
+                        | Expr::WindowFunction(_)
+                        | Expr::Unnest(_)
+                ))
+        })?;
+        if reads_rows {
+            return refusal_err!(
+                "42P10",
+                "the position of AS OF SYSTEM TIME must be a constant expression, got {written}"
+            );
+        }
+        Ok(TableScanVersion::AsOf(Box::new(position)))
+    }
+
     fn create_extension_relation(
         &self,
         relation: TableFactor,
@@ -818,6 +931,8 @@ impl SqlToRel<'_> {
                 alias,
                 only,
                 sample,
+                version,
+                with_hints,
                 ..
             } => {
                 // Normalize name and alias
@@ -839,31 +954,25 @@ impl SqlToRel<'_> {
                 // resolved in the catalog: the relation it shadows is not
                 // read, so it is no relation of the statement.
                 let mut plan = match cte {
-                    Some(cte_plan) => Ok(cte_plan.clone()),
+                    Some(cte_plan) => {
+                        refuse_state_of_rows(
+                            table_ref.table(),
+                            version.as_deref(),
+                            &with_hints,
+                        )?;
+                        Ok(cte_plan.clone())
+                    }
                     None => match self
                         .relation_table_source(resolved_table_ref.clone(), sample.is_some())
                     {
-                        Ok(provider) => {
-                            let plan = LogicalPlanBuilder::scan(
-                                resolved_table_ref.clone(),
-                                provider,
-                                None,
-                            )?
-                            .build()?;
-                            // Preserve the PostgreSQL `FROM ONLY t` modifier on
-                            // the scan so the engine can exclude inheriting
-                            // descendant tables.
-                            if only {
-                                if let LogicalPlan::TableScan(mut scan) = plan {
-                                    scan.only = true;
-                                    Ok(LogicalPlan::TableScan(scan))
-                                } else {
-                                    Ok(plan)
-                                }
-                            } else {
-                                Ok(plan)
-                            }
-                        }
+                        Ok(provider) => self.scan_as_written(
+                            &resolved_table_ref,
+                            provider,
+                            only,
+                            version.as_deref(),
+                            &with_hints,
+                            planner_context,
+                        ),
                         Err(error) => Err(error.with_diagnostic(Diagnostic::new_error(
                             format!("table '{table_ref}' not found"),
                             crate::utils::convert_parser_span(relation_span),

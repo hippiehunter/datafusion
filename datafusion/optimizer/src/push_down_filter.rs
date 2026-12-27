@@ -3181,6 +3181,8 @@ mod tests {
             row_lock: None,
             only: false,
             result_relation: false,
+            version: None,
+            staleness: None,
         });
 
         Ok(LogicalPlanBuilder::from(table_scan))
