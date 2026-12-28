@@ -918,12 +918,11 @@ enum LockScope {
 /// The plan nodes of an aliased parenthesized join (`join_aliases`) stay at
 /// the level, since its members are FROM items of the level themselves. No
 /// lock reaches into a CTE reference `ctes` names. `table_alias` tells
-/// whether `plan` is the input of a table alias (`FROM t AS x`, a
-/// `SubqueryAlias` directly over a table scan); each lock records whether its
-/// scan is read without one ([`TableScanRowLock::unaliased`]). A view or
-/// derived table is a `SubqueryAlias` over a query, and a column alias list
-/// renames the scan's columns through a projection, so neither is a table
-/// alias.
+/// whether `plan` is under a table alias. Decide this before installing the
+/// lock: filters and name-preserving projections over one relation let an
+/// outer clause lock the filtered row at its own level. A lock already taken
+/// inside a derived table, a limit or a rename keeps that level separate
+/// ([`SubqueryAlias::is_table_alias`]).
 fn apply_locks_to_plan(
     plan: LogicalPlan,
     scope: &LockScope,
@@ -951,8 +950,7 @@ fn apply_locks_to_plan(
                     (scope.clone(), ctes.and_then(|ctes| ctes.of_derived(name)))
                 }
             };
-            let inner_table_alias =
-                matches!(alias.input.as_ref(), LogicalPlan::TableScan(_));
+            let inner_table_alias = alias.is_table_alias();
             let input = apply_locks_to_plan(
                 Arc::unwrap_or_clone(alias.input),
                 &inner_scope,
@@ -1002,7 +1000,7 @@ fn apply_locks_to_plan(
                 apply_locks_to_plan(
                     child,
                     scope,
-                    false,
+                    table_alias,
                     join_aliases,
                     ctes,
                     locks,

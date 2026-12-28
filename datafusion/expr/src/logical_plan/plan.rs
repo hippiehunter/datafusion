@@ -140,12 +140,10 @@ pub struct TableScanRowLock {
     pub mode: TableScanRowLockMode,
     /// Conflict handling policy.
     pub wait_policy: TableScanRowLockWaitPolicy,
-    /// The scan is a FROM item its query level reads without a table alias
-    /// of its own, so a `SubqueryAlias` above it is a derived table, view or
-    /// common table expression: a query level that locks its rows itself,
-    /// as PostgreSQL never pulls up a subquery with a locking clause. False
-    /// for a scan read through its table alias (`FROM t AS x`), whose
-    /// `SubqueryAlias` is that alias, part of the scan's own query level.
+    /// No alias belongs to this scan's locking level. False for a table
+    /// alias (`FROM t AS x`) or a simple derived table that the caller can
+    /// lock through ([`SubqueryAlias::is_table_alias`]). A lock written
+    /// inside the derived table keeps its own level.
     pub unaliased: bool,
 }
 
@@ -3594,17 +3592,15 @@ impl SubqueryAlias {
         })
     }
 
-    /// Whether this alias is a table alias over one relation (`FROM t AS x`)
-    /// rather than a query level of its own (a derived table, view or common
-    /// table expression): its input is a table scan, under only filters,
+    /// Whether this alias acts as a table alias over one relation rather
+    /// than a locking level of its own: its input is a table scan, under only filters,
     /// projections that pass the scan's columns on by name and extension
     /// nodes that pass a table alias
     /// ([`UserDefinedLogicalNode::passes_table_alias`]), and the scan's
     /// lock, if it has one, reached it through this alias
     /// ([`TableScanRowLock::unaliased`] is false). A locking clause locks the
-    /// rows of a table alias in the alias's own query level; a query level
-    /// that a lock reaches locks its rows itself, as PostgreSQL never pulls
-    /// up a subquery with a locking clause. A column alias list
+    /// rows of a table alias in the caller's query level. An inner query
+    /// with a locking clause locks its rows itself. A column alias list
     /// (`FROM t AS x(a, b)`) renames the scan's columns, and its alias is
     /// planned as a level of its own.
     pub fn is_table_alias(&self) -> bool {

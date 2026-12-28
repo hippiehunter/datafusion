@@ -6147,8 +6147,7 @@ fn a_lock_records_whether_its_scan_is_read_through_a_table_alias() {
         scan_lock_unaliased("SELECT order_id FROM orders FOR UPDATE"),
         vec![("orders".to_string(), true)]
     );
-    // The derived table's own clause, and a clause of the level around it
-    // that reaches into it, lock a scan its body reads without an alias.
+    // An inner clause keeps the derived table's own locking level.
     assert_eq!(
         scan_lock_unaliased(
             "SELECT s.order_id FROM \
@@ -6156,12 +6155,20 @@ fn a_lock_records_whether_its_scan_is_read_through_a_table_alias() {
         ),
         vec![("orders".to_string(), true)]
     );
-    assert_eq!(
-        scan_lock_unaliased(
-            "SELECT s.order_id FROM (SELECT order_id FROM orders) s FOR UPDATE OF s"
-        ),
-        vec![("orders".to_string(), true)]
-    );
+    // A caller can lock through a name-preserving projection and filter,
+    // but must not move its lock across a limit or a column rename.
+    for (body, separate_level) in [
+        ("SELECT order_id FROM orders", false),
+        ("SELECT order_id FROM orders WHERE order_id > 1", false),
+        ("SELECT order_id FROM orders LIMIT 1", true),
+        ("SELECT order_id AS id FROM orders", true),
+    ] {
+        assert_eq!(
+            scan_lock_unaliased(&format!("SELECT * FROM ({body}) s FOR UPDATE OF s")),
+            vec![("orders".to_string(), separate_level)],
+            "{body}"
+        );
+    }
     // A table alias inside a derived table the clause reaches into stays
     // that table's alias.
     assert_eq!(
