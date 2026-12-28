@@ -957,6 +957,18 @@ pub trait ContextProvider {
         not_impl_err!("TABLE() over the expression {collection} is not supported")
     }
 
+    /// Give a recursive UNION term its SQL output types. The non-recursive
+    /// term (`seed` is `None`) defines the work table before the recursive
+    /// term is planned. The recursive term can resolve unknown constants
+    /// against that schema, but cannot change the work table's column types.
+    fn plan_recursive_term(
+        &self,
+        term: LogicalPlan,
+        _seed: Option<&DFSchema>,
+    ) -> Result<LogicalPlan> {
+        Ok(term)
+    }
+
     /// Provides an intermediate table that is used to store the results of a CTE during execution
     ///
     /// CTE stands for "Common Table Expression"
@@ -1130,13 +1142,26 @@ pub trait ContextProvider {
     }
 
     /// The key inference compares `expr`, planned over `schema`, the row of
-    /// the target of an `INSERT ... ON CONFLICT`, by: a clause's element or
-    /// predicate and a unique index's key or predicate infer that index when
-    /// their keys are equal, so two expressions that compute the same thing,
+    /// the target of an `INSERT ... ON CONFLICT`, by: a clause's element
+    /// matches a unique index's key when their inference keys are equal,
+    /// so two expressions that compute the same thing,
     /// however each was written and bound, must have one key. The default is
     /// the planned expression's whole structure.
     fn conflict_inference_key(&self, expr: &Expr, _schema: &DFSchema) -> Result<String> {
         Ok(format!("{expr:?}"))
+    }
+
+    /// Whether the inference clause admits only rows of a partial unique
+    /// index. Providers with an implication proof can admit a stronger
+    /// clause; by default only the same predicate is known to suffice.
+    fn conflict_predicate_implies(
+        &self,
+        clause: &Expr,
+        index: &Expr,
+        schema: &DFSchema,
+    ) -> Result<bool> {
+        Ok(self.conflict_inference_key(clause, schema)?
+            == self.conflict_inference_key(index, schema)?)
     }
 
     /// Provider-owned assignment coercion for semantic SQL types whose Arrow
@@ -1598,6 +1623,19 @@ pub trait ContextProvider {
     /// Return the scalar function with a given name, if any
     fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>>;
 
+    /// Plan Oracle's conversion with a lazy DEFAULT. Only CAST has a written
+    /// target; the other conversions take their types from the named routine.
+    fn plan_conversion_default(
+        &self,
+        _name: &str,
+        _target: Option<FieldRef>,
+        _args: Vec<Expr>,
+        _default: Expr,
+        _schema: &DFSchema,
+    ) -> Result<Expr> {
+        not_impl_err!("DEFAULT ON CONVERSION ERROR requires an Oracle conversion planner")
+    }
+
     /// Bind embedding-owned member call syntax before ordinary overload,
     /// named-argument and default resolution. An explicit receiver is supplied
     /// for a method step in a compound expression, otherwise it is absent.
@@ -1863,14 +1901,10 @@ pub trait ExprPlanner: Debug + Send + Sync {
     /// domain) as that type, and refuse a type that declares no such
     /// operator (PostgreSQL 42883 "operator does not exist: <op> <type>").
     ///
-    /// For `-`, `~`, `|/`, `||/`, `@` and `@@` a planned result is the
-    /// operand the operator applies to (negated, or passed to `bit_not`,
-    /// `sqrt`, `cbrt`, `abs` or `center`). For `+` a planned result is the
-    /// whole expression. `#`, `@-@`, `?-`, `?|` and `!!` have no default
-    /// planning: a planned result is the whole expression, and an original
-    /// operand leaves the operator unsupported. The default keeps the
-    /// original operand: `+` accepts numbers, intervals and timestamps, and
-    /// the others take their default planning.
+    /// `Planned` supplies the whole expression, including when a declared
+    /// operator shares its symbol with a built-in one. `Original` passes
+    /// the operand to the remaining planners and the default operator.
+    /// `#`, `@-@`, `?-`, `?|` and `!!` have no default implementation.
     fn plan_prefix_operand(
         &self,
         _op: &UnaryOperator,

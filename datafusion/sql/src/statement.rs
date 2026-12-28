@@ -33,7 +33,7 @@ use crate::ast_walk::Walk;
 use crate::cte::StatementWith;
 use crate::dml_carry::{
     ReturningList, ReturningReads, ReturningScope, ReturningStatement, carry_dml_input,
-    compute_shared_sublinks, returning_output,
+    compute_shared_sublinks, expose_projected_row, returning_output,
 };
 use crate::dml_front::{InsertConflict, InsertSource};
 use crate::dml_front::{check_updated_column, is_default_identifier_expr};
@@ -598,7 +598,12 @@ pub(crate) fn view_expression_scope_under(
             .skip(target_width)
             .map(|(qualifier, field)| Expr::Column(Column::from((qualifier, field)))),
     );
-    project(plan.clone(), expressions)
+    let mut shown = project(plan.clone(), expressions)?;
+    let width = target.read_expressions.len();
+    if let LogicalPlan::Projection(projection) = &mut shown {
+        expose_projected_row(&mut projection.schema, width)?;
+    }
+    Ok(shown)
 }
 
 /// The columns the view `target` shows of a row of `base`, named under
@@ -835,17 +840,6 @@ fn rewritten_returning<'a>(
         items,
         row_aliases: written.map_or(&[], |written| written.row_aliases),
     })
-}
-
-/// Internal columns Gantry injects into a DML target's source schema (`_rowid`
-/// surrogate key for PK-less tables, `ctid` physical row id). They are not
-/// user-visible and must be excluded from `RETURNING *` expansion, otherwise a
-/// `RETURNING *` on such a target would leak them to the client and desync the
-/// output schema from the user-visible column-index resolution.
-const GANTRY_HIDDEN_DML_COLUMNS: [&str; 2] = ["_rowid", "ctid"];
-
-pub(crate) fn is_gantry_hidden_dml_column(name: &str) -> bool {
-    GANTRY_HIDDEN_DML_COLUMNS.contains(&name)
 }
 
 /// The row a statement reads under one name, under another.
@@ -1269,9 +1263,22 @@ impl SqlToRel<'_> {
         let Some(partition_by) = partition_by else {
             return Ok(None);
         };
-        if partition_by.interval.is_some() {
-            return not_impl_err!("Oracle interval partitioning is not supported");
-        }
+        let interval = if let Some(width) = partition_by.interval {
+            if partition_by.strategy != ast::PartitionStrategy::Range
+                || partition_by.columns.len() != 1
+                || partition_by.partitions.is_empty()
+            {
+                return Err(sqlstate_datafusion_err(
+                    "42P17",
+                    "INTERVAL requires a single range key and a transition partition",
+                ));
+            }
+            let mut context = PlannerContext::without_parameters()
+                .with_forbidden_subquery_position(Some("partition interval"));
+            Some(self.plan_create_table_partition_bound_expr(width, &mut context)?)
+        } else {
+            None
+        };
         let strategy = match partition_by.strategy {
             ast::PartitionStrategy::Range => CreateTablePartitioningStrategy::Range,
             ast::PartitionStrategy::List => CreateTablePartitioningStrategy::List,
@@ -1344,10 +1351,27 @@ impl SqlToRel<'_> {
                     .transpose()?,
             });
         }
-        let partitions =
-            self.plan_inline_partitions(keys.len(), partition_by.partitions)?;
+        // Bind the inner key and template only once. Each definition may
+        // override the default count or supply its own child list.
+        let (template, sub_count) = if let Some(mut sub) = partition_by.subpartition_by {
+            let count = sub.hash_partitions.take();
+            (
+                self.plan_create_table_partitioning(Some(SQLBox::into_owned(sub)), schema)?,
+                count,
+            )
+        } else {
+            (None, None)
+        };
+        let partitions = self.plan_inline_partitions(
+            keys.len(),
+            partition_by.partitions,
+            partition_by.hash_partitions,
+            template.as_ref(),
+            sub_count,
+        )?;
         Ok(Some(CreateTablePartitioning {
             strategy,
+            interval,
             keys,
             partitions,
         }))
@@ -1366,12 +1390,142 @@ impl SqlToRel<'_> {
         &self,
         key_count: usize,
         definitions: Vec<ast::OraclePartitionDefinition>,
+        hash_count: Option<u64>,
+        template: Option<&CreateTablePartitioning>,
+        sub_count: Option<u64>,
     ) -> Result<Vec<CreateTableInlinePartition>> {
+        const MAX_PARTITIONS: u64 = 1_048_575;
+        let check_count = |count: u64| {
+            if !(1..=MAX_PARTITIONS).contains(&count) {
+                return Err(sqlstate_datafusion_err(
+                    "22023",
+                    format!("partition count must be between 1 and {MAX_PARTITIONS}"),
+                ));
+            }
+            Ok(())
+        };
+        let modulus = hash_count.unwrap_or(definitions.len() as u64);
+        if hash_count.is_some() {
+            check_count(modulus)?;
+        }
+        if let Some(count) = sub_count {
+            check_count(count)?;
+        }
+        let child_count = |explicit: usize, count: Option<u64>| {
+            if explicit > 0 {
+                explicit as u64
+            } else {
+                count.or(sub_count).unwrap_or_else(|| {
+                    template.map_or(1, |t| t.partitions.len().max(1) as u64)
+                })
+            }
+        };
+        if template.is_some() {
+            // Validate the whole fan-out before expanding compact counts.
+            let total = if hash_count.is_some() {
+                modulus.saturating_mul(child_count(0, None))
+            } else {
+                definitions.iter().fold(0_u64, |total, partition| {
+                    total.saturating_add(child_count(
+                        partition.subpartitions.len(),
+                        partition.hash_subpartitions,
+                    ))
+                })
+            };
+            check_count(total)?;
+        }
         let mut planner_context = PlannerContext::without_parameters()
             .with_forbidden_subquery_position(Some("partition bound"));
-        let modulus = definitions.len() as u64;
         let mut lower = vec![CreateTablePartitionBoundValue::MinValue; key_count];
-        let mut partitions = Vec::with_capacity(definitions.len());
+        let mut partitions = Vec::with_capacity(modulus as usize);
+        let mut sub_number = 0_u64;
+        let mut attach = |mut partition: CreateTableInlinePartition,
+                          definitions: Vec<ast::OraclePartitionDefinition>,
+                          count: Option<u64>|
+         -> Result<()> {
+            if let Some(template) = template {
+                let use_template = definitions.is_empty()
+                    && count.is_none()
+                    && !template.partitions.is_empty();
+                let generated = definitions.is_empty() && !use_template;
+                let width = template.keys.len();
+                let count = child_count(definitions.len(), count);
+                check_count(count)?;
+                let mut children = if use_template {
+                    template.partitions.clone()
+                } else if generated {
+                    (0..count)
+                        .map(|remainder| {
+                            let bound = match template.strategy {
+                                CreateTablePartitioningStrategy::Range => {
+                                    CreateTablePartitionBound::Range {
+                                        lower: vec![
+                                            CreateTablePartitionBoundValue::MinValue;
+                                            width
+                                        ],
+                                        upper: vec![
+                                            CreateTablePartitionBoundValue::MaxValue;
+                                            width
+                                        ],
+                                    }
+                                }
+                                CreateTablePartitioningStrategy::List => {
+                                    CreateTablePartitionBound::Default
+                                }
+                                CreateTablePartitioningStrategy::Hash => {
+                                    CreateTablePartitionBound::Hash {
+                                        modulus: count,
+                                        remainder,
+                                    }
+                                }
+                            };
+                            CreateTableInlinePartition {
+                                name: format!("SYS_SUBP{}", sub_number + remainder + 1),
+                                bound,
+                                tablespace: None,
+                                compress: None,
+                                subpartitioning: None,
+                            }
+                        })
+                        .collect()
+                } else {
+                    self.plan_inline_partitions(width, definitions, None, None, None)?
+                };
+                sub_number += count;
+                for child in &mut children {
+                    if use_template {
+                        child.name = format!("{}_{}", partition.name, child.name);
+                    }
+                    if child.tablespace.is_none() {
+                        child.tablespace.clone_from(&partition.tablespace);
+                    }
+                    child.compress = child.compress.or(partition.compress);
+                }
+                partition.subpartitioning = Some(Box::new(CreateTablePartitioning {
+                    strategy: template.strategy,
+                    interval: None,
+                    keys: template.keys.clone(),
+                    partitions: children,
+                }));
+            }
+            partitions.push(partition);
+            Ok(())
+        };
+        if hash_count.is_some() {
+            for remainder in 0..modulus {
+                attach(
+                    CreateTableInlinePartition {
+                        name: format!("SYS_P{}", remainder + 1),
+                        bound: CreateTablePartitionBound::Hash { modulus, remainder },
+                        tablespace: None,
+                        compress: None,
+                        subpartitioning: None,
+                    },
+                    Vec::new(),
+                    None,
+                )?;
+            }
+        }
         for (position, definition) in definitions.into_iter().enumerate() {
             let [ast::ObjectNamePart::Identifier(name)] = definition.name.0.as_slice()
             else {
@@ -1401,26 +1555,7 @@ impl SqlToRel<'_> {
                     }
                 }
                 ast::OraclePartitionBound::In(values) => {
-                    CreateTablePartitionBound::List {
-                        values: values
-                            .into_iter()
-                            .map(|value| {
-                                let values = match value {
-                                    ast::Expr::Tuple(values, _) => values,
-                                    value => vec![value],
-                                };
-                                values
-                                    .into_iter()
-                                    .map(|value| {
-                                        self.plan_create_table_partition_bound_expr(
-                                            value,
-                                            &mut planner_context,
-                                        )
-                                    })
-                                    .collect::<Result<Vec<_>>>()
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    }
+                    self.plan_partition_bound(ast::PartitionBoundSpec::List { values })?
                 }
                 ast::OraclePartitionBound::Default => CreateTablePartitionBound::Default,
                 ast::OraclePartitionBound::Hash => CreateTablePartitionBound::Hash {
@@ -1428,7 +1563,32 @@ impl SqlToRel<'_> {
                     remainder: position as u64,
                 },
             };
-            partitions.push(CreateTableInlinePartition { name, bound });
+            attach(
+                CreateTableInlinePartition {
+                    name,
+                    bound,
+                    tablespace: definition
+                        .tablespace
+                        .map(|name| self.ident_normalizer.normalize(name)),
+                    compress: definition.compress,
+                    subpartitioning: None,
+                },
+                definition.subpartitions,
+                definition.hash_subpartitions,
+            )?;
+        }
+        if template.is_some() {
+            let mut names = HashSet::new();
+            for sub in partitions.iter().filter_map(|p| p.subpartitioning.as_ref()) {
+                for child in &sub.partitions {
+                    if !names.insert(child.name.as_str()) {
+                        return Err(sqlstate_datafusion_err(
+                            "42710",
+                            format!("duplicate subpartition name {}", child.name),
+                        ));
+                    }
+                }
+            }
         }
         Ok(partitions)
     }
@@ -2072,10 +2232,26 @@ impl SqlToRel<'_> {
                                 Arc::clone(&schema),
                             )?)
                         } else {
+                            // Oracle's element list names the entire row, unlike
+                            // PostgreSQL's optional prefix of column aliases.
+                            let names = if partition_columns.is_empty() {
+                                column_aliases
+                            } else {
+                                if partition_columns.len() != input_schema.fields().len() {
+                                    return refusal_err!(
+                                        "42601",
+                                        "ORA-01730: invalid number of column names specified"
+                                    );
+                                }
+                                partition_columns
+                                    .into_iter()
+                                    .map(|column| column.name)
+                                    .collect()
+                            };
                             self.name_created_relation_columns(
                                 plan,
                                 Self::naming_select_items(&query),
-                                &column_aliases,
+                                &names,
                             )?
                         };
 
@@ -6758,12 +6934,12 @@ impl SqlToRel<'_> {
                 (None, None) => table_name.clone(),
             };
             let binding = match view_target {
-                Some(target) => view_expression_scope_under(
-                    &source,
-                    target_width,
-                    target,
-                    &row_relation,
-                )?,
+                // The input of an INSERT has no system attributes, but
+                // RETURNING reads the row after insertion.
+                Some(target) => LogicalPlan::EmptyRelation(EmptyRelation {
+                    produce_one_row: false,
+                    schema: view_row_schema(target, &table_schema, &row_relation)?,
+                }),
                 None => LogicalPlan::EmptyRelation(EmptyRelation {
                     produce_one_row: false,
                     schema: Arc::new(DFSchema::try_from_qualified_schema(
@@ -7187,8 +7363,8 @@ impl SqlToRel<'_> {
             Some(ast::ConflictTarget::Columns(idents)) => Some(self.infer_arbiters(
                 idents.iter().cloned().map(SQLExpr::Identifier).collect(),
                 None,
-                table_source.as_ref(),
-                view_target.map(|target| (target, &table_ref)),
+                (table_source.as_ref(), table_schema),
+                (view_target, &table_ref),
                 planner_context,
                 target_read_columns,
             )?),
@@ -7202,8 +7378,8 @@ impl SqlToRel<'_> {
                         .map(|element| element.expr.clone())
                         .collect(),
                     inference.predicate.as_ref(),
-                    table_source.as_ref(),
-                    view_target.map(|target| (target, &table_ref)),
+                    (table_source.as_ref(), table_schema),
+                    (view_target, &table_ref),
                     planner_context,
                     target_read_columns,
                 )?,
@@ -7219,28 +7395,34 @@ impl SqlToRel<'_> {
     /// The elements and the predicate are planned over the table's own
     /// columns, the way the table source planned the keys of its unique
     /// indexes, and an index matches when its keys are the same set. A
-    /// partial index matches only when the clause names its predicate. Both
-    /// sides are compared by the provider's inference key, which is one for
-    /// expressions that compute the same thing however each was written and
-    /// bound. Through a `view`, given with the name its row is read under, the
-    /// clause names the view's columns.
+    /// partial index also requires the clause to imply its predicate. The
+    /// clause identifies indexes, not a filter on the proposed row. Through
+    /// a `view` the clause names the view's columns.
     fn infer_arbiters(
         &self,
         elements: Vec<SQLExpr>,
         predicate: Option<&SQLExpr>,
-        table_source: &dyn TableSource,
-        view: Option<(&ViewDmlTarget, &TableReference)>,
+        (table_source, schema): (&dyn TableSource, &DFSchema),
+        (view, qualifier): (Option<&ViewDmlTarget>, &TableReference),
         planner_context: &mut PlannerContext,
         target_read_columns: &mut Vec<String>,
     ) -> Result<ConflictTarget> {
-        let schema = DFSchema::try_from(table_source.schema())?;
         let inference_key =
-            |expr: &Expr| self.context_provider.conflict_inference_key(expr, &schema);
-        let view_schema = view
-            .map(|(target, qualifier)| view_row_schema(target, &schema, qualifier))
-            .transpose()?;
-        let clause_schema = view_schema.as_deref().unwrap_or(&schema);
-        let mut written_key = |written: &SQLExpr| -> Result<String> {
+            |expr: &Expr| self.context_provider.conflict_inference_key(expr, schema);
+        // A list of bare column names already binds over the index row.
+        let named_row = match view {
+            Some(target) => Some(view_row_schema(target, schema, qualifier)?),
+            None if predicate.is_none()
+                && elements.iter().all(|e| matches!(e, SQLExpr::Identifier(_))) =>
+            {
+                None
+            }
+            None => Some(Arc::new(schema.with_field_specific_qualified_schema(
+                vec![Some(qualifier.clone()); schema.fields().len()],
+            )?)),
+        };
+        let clause_schema = named_row.as_deref().unwrap_or(schema);
+        let mut bind = |written: &SQLExpr| -> Result<Expr> {
             let planned =
                 self.sql_to_expr_ref(written, clause_schema, planner_context)?;
             // The clause reads the columns it names.
@@ -7250,23 +7432,27 @@ impl SqlToRel<'_> {
                     .into_iter()
                     .map(|column| column.name.clone()),
             );
-            let planned = match view {
-                Some((target, qualifier)) => substitute_bound_view_reads(
+            // Only after binding against the visible row name can the
+            // expression be compared over the index's unqualified row.
+            match view {
+                Some(target) => substitute_bound_view_reads(
                     planned,
                     target,
                     qualifier,
-                    &schema,
+                    schema,
                     schema.fields().len(),
-                )?,
-                None => planned,
-            };
-            inference_key(&planned)
+                ),
+                None if named_row.is_some() => unnormalize_col(planned),
+                None => Ok(planned),
+            }
         };
         let elements = elements
             .iter()
-            .map(&mut written_key)
+            .map(|written| inference_key(&bind(written)?))
             .collect::<Result<HashSet<_>>>()?;
-        let predicate = predicate.map(&mut written_key).transpose()?;
+        let predicate = predicate
+            .map(|written| self.plan_condition_expr(bind(written)?, "WHERE", schema))
+            .transpose()?;
 
         let mut arbiters = Vec::new();
         for candidate in table_source.unique_index_arbiters() {
@@ -7281,14 +7467,18 @@ impl SqlToRel<'_> {
             if keys != elements {
                 continue;
             }
-            let index_predicate = candidate
-                .predicate
-                .as_ref()
-                .map(inference_key)
-                .transpose()?;
-            if index_predicate.is_none() || index_predicate == predicate {
-                arbiters.push(candidate.id);
+            if let Some(index) = &candidate.predicate {
+                let Some(clause) = &predicate else {
+                    continue;
+                };
+                if !self
+                    .context_provider
+                    .conflict_predicate_implies(clause, index, schema)?
+                {
+                    continue;
+                }
             }
+            arbiters.push(candidate.id);
         }
         if arbiters.is_empty() {
             return refusal_err!(

@@ -26,8 +26,8 @@ use datafusion_expr::{
 use sqlparser::ast::{Expr as SQLExpr, UnaryOperator, Value, ValueWithSpan};
 
 impl SqlToRel<'_> {
-    /// The operand a prefix operator applies to, as the first expression
-    /// planner that resolves the operator types it.
+    /// The first planner to resolve a prefix operator supplies its whole
+    /// expression. Otherwise the default operator takes the typed operand.
     fn plan_prefix_operand(
         &self,
         op: &UnaryOperator,
@@ -58,7 +58,8 @@ impl SqlToRel<'_> {
     ) -> Result<Expr> {
         let operand = self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
         let operand = match self.plan_prefix_operand(op, operand, schema)? {
-            PlannerResult::Planned(operand) | PlannerResult::Original(operand) => operand,
+            PlannerResult::Planned(planned) => return Ok(planned),
+            PlannerResult::Original(operand) => operand,
         };
         match self.context_provider.get_function_meta(function) {
             Some(func) => Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
@@ -78,13 +79,21 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        match op {
+        // Keep the written qualification for the host's operator lookup.
+        // Only the default implementation is shared with the bare symbol.
+        let core = match op {
+            UnaryOperator::PGCustomUnaryOperator(names) => {
+                qualified_core_prefix_operator(names)
+            }
+            _ => None,
+        };
+        match core.as_ref().unwrap_or(op) {
             UnaryOperator::Not => {
                 let operand =
                     self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
                 let operand = match self.plan_prefix_operand(op, operand, schema)? {
-                    PlannerResult::Planned(resolved)
-                    | PlannerResult::Original(resolved) => resolved,
+                    PlannerResult::Planned(resolved) => return Ok(resolved),
+                    PlannerResult::Original(resolved) => resolved,
                 };
                 Ok(Expr::Not(Box::new(operand)))
             }
@@ -124,18 +133,21 @@ impl SqlToRel<'_> {
                     SQLExpr::Value(ValueWithSpan {
                         value: Value::Number(n, _),
                         span: _,
-                    }) => self.parse_sql_number(n, true),
-                    SQLExpr::Interval(interval) => {
+                    }) if matches!(op, UnaryOperator::Minus) => self.parse_sql_number(n, true),
+                    // Without a host operator lookup an interval literal
+                    // can be negated by its parser.
+                    SQLExpr::Interval(interval)
+                        if self.context_provider.get_expr_planners().is_empty() =>
+                    {
                         self.sql_interval_to_expr(true, interval, schema, planner_context)
                     }
-                    // Not a literal, apply negative operator on expression
                     _ => {
                         let operand =
                             self.sql_expr_to_logical_expr(expr, schema, planner_context)?;
                         let operand =
                             match self.plan_prefix_operand(op, operand, schema)? {
-                                PlannerResult::Planned(resolved)
-                                | PlannerResult::Original(resolved) => resolved,
+                                PlannerResult::Planned(resolved) => return Ok(resolved),
+                                PlannerResult::Original(resolved) => resolved,
                             };
                         Ok(Expr::Negative(Box::new(operand)))
                     }
@@ -197,22 +209,7 @@ impl SqlToRel<'_> {
                     }
                 }
             }
-            // `OPERATOR(-) x` and `OPERATOR(pg_catalog.-) x` name a prefix
-            // operator that has a spelling of its own.
-            UnaryOperator::PGCustomUnaryOperator(names) => {
-                match qualified_core_prefix_operator(names) {
-                    Some(core) => {
-                        self.parse_sql_unary_op(&core, expr, schema, planner_context)
-                    }
-                    None => self.plan_declared_prefix_operator(
-                        op,
-                        expr,
-                        schema,
-                        planner_context,
-                    ),
-                }
-            }
-            UnaryOperator::Custom(_) => {
+            UnaryOperator::PGCustomUnaryOperator(_) | UnaryOperator::Custom(_) => {
                 self.plan_declared_prefix_operator(op, expr, schema, planner_context)
             }
             _ => not_impl_err!("Unsupported SQL unary operator {op:?}"),
@@ -247,7 +244,11 @@ impl SqlToRel<'_> {
 fn qualified_core_prefix_operator(names: &[String]) -> Option<UnaryOperator> {
     let symbol = match names {
         [symbol] => symbol,
-        [schema, symbol] if schema.trim_matches('"') == "pg_catalog" => symbol,
+        [schema, symbol]
+            if schema.eq_ignore_ascii_case("pg_catalog") || schema == "\"pg_catalog\"" =>
+        {
+            symbol
+        }
         _ => return None,
     };
     Some(match symbol.as_str() {

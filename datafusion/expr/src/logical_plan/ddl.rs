@@ -459,11 +459,20 @@ impl CreateMemoryTableSpec {
                 .iter()
                 .map(|(_, expression)| expression.expression()),
         );
-        if let Some(partitioning) = &self.partitioning {
+        fn collect_partitions<'a>(
+            partitioning: &'a CreateTablePartitioning,
+            expressions: &mut Vec<&'a Expr>,
+        ) {
             expressions.extend(partitioning.keys.iter().map(|key| &key.expr));
             for partition in &partitioning.partitions {
-                collect_bound(&partition.bound, &mut expressions);
+                collect_bound(&partition.bound, expressions);
+                if let Some(sub) = &partition.subpartitioning {
+                    collect_partitions(sub, expressions);
+                }
             }
+        }
+        if let Some(partitioning) = &self.partitioning {
+            collect_partitions(partitioning, &mut expressions);
         }
         if let Some(partition_of) = &self.partition_of {
             collect_bound(&partition_of.bound, &mut expressions);
@@ -514,13 +523,23 @@ impl CreateMemoryTableSpec {
             *expression =
                 BoundSqlExpression::new(expressions.next().ok_or_else(missing)?);
         }
-        if let Some(partitioning) = &mut rewritten.partitioning {
+        fn rewrite_partitions(
+            partitioning: &mut CreateTablePartitioning,
+            expressions: &mut impl Iterator<Item = Expr>,
+        ) -> Result<()> {
             for key in &mut partitioning.keys {
                 key.expr = expressions.next().ok_or_else(missing)?;
             }
             for partition in &mut partitioning.partitions {
-                rewrite_bound(&mut partition.bound, &mut expressions)?;
+                rewrite_bound(&mut partition.bound, expressions)?;
+                if let Some(sub) = &mut partition.subpartitioning {
+                    rewrite_partitions(sub, expressions)?;
+                }
             }
+            Ok(())
+        }
+        if let Some(partitioning) = &mut rewritten.partitioning {
+            rewrite_partitions(partitioning, &mut expressions)?;
         }
         if let Some(partition_of) = &mut rewritten.partition_of {
             rewrite_bound(&mut partition_of.bound, &mut expressions)?;
@@ -607,6 +626,9 @@ pub enum CreateTablePartitionBoundValue {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct CreateTablePartitioning {
     pub strategy: CreateTablePartitioningStrategy,
+    /// The constant width of ranges created on demand beyond the last
+    /// explicitly declared upper bound (Oracle INTERVAL).
+    pub interval: Option<Expr>,
     pub keys: Vec<CreateTablePartitionKey>,
     /// The partitions the statement defines with the table, in the order
     /// written (Oracle's inline partition definitions). Each is a table of
@@ -621,6 +643,10 @@ pub struct CreateTablePartitioning {
 pub struct CreateTableInlinePartition {
     pub name: String,
     pub bound: CreateTablePartitionBound,
+    pub tablespace: Option<String>,
+    pub compress: Option<bool>,
+    /// A composite partition is itself a partitioned table.
+    pub subpartitioning: Option<Box<CreateTablePartitioning>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

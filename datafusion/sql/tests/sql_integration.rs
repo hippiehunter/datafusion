@@ -6512,9 +6512,13 @@ impl ExprPlanner for PrefixOperandPlanner {
             Expr::Literal(
                 datafusion_common::ScalarValue::Utf8(_),
                 _,
-            ) => Ok(PlannerResult::Planned(
-                operand.cast_to(&DataType::Float64, schema)?,
-            )),
+            ) => {
+                let typed = operand.cast_to(&DataType::Float64, schema)?;
+                Ok(match op {
+                    sqlparser::ast::UnaryOperator::Minus => PlannerResult::Original(typed),
+                    _ => PlannerResult::Planned(typed),
+                })
+            }
             _ if operand.get_type(schema)? == DataType::Utf8 => {
                 datafusion_common::plan_err!("operator does not exist: {op} text")
             }
@@ -7567,6 +7571,9 @@ fn oracle_inline_partitions_plan_as_partition_of_bounds() {
     let partition = |name: &str, bound| CreateTableInlinePartition {
         name: name.to_string(),
         bound,
+        tablespace: None,
+        compress: None,
+        subpartitioning: None,
     };
     let range = |lower, upper| CreateTablePartitionBound::Range {
         lower: vec![lower],
@@ -7617,6 +7624,31 @@ fn oracle_inline_partitions_plan_as_partition_of_bounds() {
             partition("h1", hash(0)),
             partition("h2", hash(1)),
             partition("h3", hash(2)),
+        ]
+    );
+    let counted =
+        partitions("CREATE TABLE hashed (id INT) PARTITION BY HASH (id) PARTITIONS 3");
+    assert_eq!(
+        counted.into_iter().map(|p| p.bound).collect::<Vec<_>>(),
+        vec![hash(0), hash(1), hash(2)]
+    );
+    let composite = partitions(
+        "CREATE TABLE composite_t (id INT, region INT) PARTITION BY RANGE (id) \
+         SUBPARTITION BY LIST (region) SUBPARTITION TEMPLATE \
+         (SUBPARTITION east VALUES (1, 2), SUBPARTITION rest VALUES (DEFAULT)) \
+         (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE))",
+    );
+    let children = &composite[1].subpartitioning.as_ref().unwrap().partitions;
+    assert_eq!(
+        children.as_slice(),
+        &[
+            partition(
+                "p2_east",
+                CreateTablePartitionBound::List {
+                    values: vec![vec![lit(1_i32)], vec![lit(2_i32)]],
+                },
+            ),
+            partition("p2_rest", CreateTablePartitionBound::Default),
         ]
     );
 }

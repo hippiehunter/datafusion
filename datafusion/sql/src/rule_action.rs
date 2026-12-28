@@ -44,7 +44,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::dml_carry::{
-    ReturningList, ReturningScope, ReturningStatement, returning_output,
+    ReturningList, ReturningReads, ReturningScope, ReturningStatement, returning_output,
 };
 use crate::planner::{
     ContextProvider, DmlViewEvent, PlannerContext, SqlToRel, WholeRowSource,
@@ -58,7 +58,6 @@ use datafusion_common::{
     not_impl_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::builder::subquery_alias;
-use datafusion_expr::dml::written_row_schema;
 use datafusion_expr::logical_plan::builder::project;
 use datafusion_expr::utils::is_system_column;
 use datafusion_expr::{
@@ -978,13 +977,7 @@ impl SqlToRel<'_> {
                 "RETURNING list has too few entries",
             ));
         }
-        let eval_schema = match &dml.returning_context {
-            Some(context) => Arc::clone(context.eval_schema()),
-            None => Arc::new(written_row_schema(
-                dml.input.schema(),
-                dml.target.schema().as_ref(),
-            )?),
-        };
+        let mut eval_schema = dml.returning_eval_schema()?;
         let mut values = Vec::with_capacity(columns.len());
         for (position, (entry, column)) in entries.iter().zip(&columns).enumerate() {
             let entry = entry.clone().unalias();
@@ -1030,46 +1023,74 @@ impl SqlToRel<'_> {
             statement: answered.statement,
         };
         let bound = self.bind_returning(&scope, answered.list, planner_context)?;
-        if bound.dual_image {
-            return not_impl_err!(
-                "RETURNING the before or after row of a statement a rule's action answers"
-            );
-        }
-        let entry_of: HashMap<&str, &Expr> = values
-            .iter()
-            .map(|(name, value)| (name.as_str(), value))
-            .collect();
-        let exprs = bound
-            .exprs
-            .into_iter()
-            .map(|expr| {
-                let expr = match &through {
-                    Some(target) => substitute_bound_view_reads(
-                        expr,
-                        target,
-                        &relation,
-                        rule_row.schema(),
-                        values.len(),
-                    )?,
-                    None => expr,
-                };
-                expr.transform_up(|expr| match expr {
-                    Expr::Column(column)
-                        if column
-                            .relation
-                            .as_ref()
-                            .is_none_or(|qualifier| qualifier.resolved_eq(&relation)) =>
-                    {
-                        match entry_of.get(column.name.as_str()) {
-                            Some(entry) => Ok(Transformed::yes((*entry).clone())),
-                            None => Ok(Transformed::no(Expr::Column(column))),
-                        }
+        let entries = values.into_iter().collect::<HashMap<_, _>>();
+        let answer = |expr| {
+            let expr = match &through {
+                Some(target) => substitute_bound_view_reads(
+                    expr,
+                    target,
+                    &relation,
+                    rule_row.schema(),
+                    entries.len(),
+                )?,
+                None => expr,
+            };
+            expr.transform_up(|expr| match expr {
+                Expr::Column(column)
+                    if column
+                        .relation
+                        .as_ref()
+                        .is_none_or(|qualifier| qualifier.resolved_eq(&relation)) =>
+                {
+                    match entries.get(&column.name) {
+                        Some(entry) => Ok(Transformed::yes(entry.clone())),
+                        None => Ok(Transformed::no(Expr::Column(column))),
                     }
-                    other => Ok(Transformed::no(other)),
-                })
-                .map(|transformed| transformed.data)
+                }
+                other => Ok(Transformed::no(other)),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|transformed| transformed.data)
+        };
+        let exprs = if bound.dual_image {
+            // Each column the firing relation shows is a read of the
+            // action's row. Move those reads onto the two images exactly
+            // as for an automatically updatable view.
+            let shown = match &through {
+                Some(target) => target
+                    .read_expressions
+                    .iter()
+                    .map(|(name, _)| {
+                        let column = Column::new(Some(relation.clone()), name);
+                        Ok((name.clone(), answer(Expr::Column(column))?))
+                    })
+                    .collect::<Result<_>>()?,
+                None => entries,
+            };
+            let target = dml.target.schema();
+            let mut reads = ReturningReads::new(
+                &scope,
+                &bound.rows,
+                true,
+                &DFSchema::try_from(Arc::clone(&target))?,
+                Some(shown),
+                None,
+            )?;
+            reads.inherit_action_sources(dml.input.schema(), target.fields().len());
+            let exprs = bound
+                .exprs
+                .into_iter()
+                .map(|expr| reads.read_item(expr))
+                .collect::<Result<Vec<_>>>()?;
+            (eval_schema, dml.returning_context) =
+                reads.dml_row(dml.input.schema(), &target)?;
+            exprs
+        } else {
+            bound
+                .exprs
+                .into_iter()
+                .map(answer)
+                .collect::<Result<Vec<_>>>()?
+        };
         let (exprs, output_schema) = returning_output(
             exprs,
             &bound.labels,

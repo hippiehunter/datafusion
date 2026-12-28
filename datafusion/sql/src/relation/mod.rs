@@ -46,7 +46,7 @@ use datafusion_common::{
     UnnestOptions, internal_err, not_impl_err, plan_err, sqlstate_datafusion_err,
 };
 use datafusion_expr::builder::subquery_alias;
-use datafusion_expr::logical_plan::TableScanVersion;
+use datafusion_expr::logical_plan::{TableScanVersion, ambiguous_column_names};
 use datafusion_expr::{
     EdgeDirection, EdgePattern, GraphColumn, GraphPattern, GraphPatternElement,
     GraphPatternExpr, GraphTable, JsonTable, JsonTableColumnDef, JsonTableErrorHandling,
@@ -128,8 +128,7 @@ fn normalized_json_table_ident(ident: &Ident) -> String {
 }
 
 /// PostgreSQL puts JSON path names and output column names in one namespace.
-/// Validate it before discarding the optional `AS path_name` labels during
-/// relational lowering.
+/// Check it before lowering the column definitions.
 fn validate_sql_json_table_names(
     root_path_name: Option<&Ident>,
     columns: &[SqlJsonTableColumn],
@@ -225,6 +224,7 @@ impl SqlToRel<'_> {
         &self,
         name_parts: &[String],
         args: impl IntoIterator<Item = FunctionArg>,
+        variadic: bool,
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<Expr>> {
@@ -237,6 +237,7 @@ impl SqlToRel<'_> {
         for arg in args {
             let name = match &arg {
                 FunctionArg::Named { name, .. }
+                | FunctionArg::NamedVariadic { name, .. }
                 | FunctionArg::ExprNamed {
                     name: SQLExpr::Identifier(name),
                     ..
@@ -248,6 +249,7 @@ impl SqlToRel<'_> {
             let expr = match arg {
                 FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
                 | FunctionArg::Variadic(FunctionArgExpr::Expr(expr))
+                | FunctionArg::NamedVariadic { arg: expr, .. }
                 | FunctionArg::Named {
                     arg: FunctionArgExpr::Expr(expr),
                     ..
@@ -309,7 +311,7 @@ impl SqlToRel<'_> {
             arg_spans,
             within_group: 0,
             star: false,
-            variadic: false,
+            variadic,
             distinct: false,
             order_by: false,
             filter: false,
@@ -364,7 +366,11 @@ impl SqlToRel<'_> {
         if anonymous_source {
             register_anonymous_source(&plan, function_source, planner_context);
         }
-        register_ambiguous_columns(&plan, planner_context);
+        register_ambiguous_columns(
+            &plan,
+            planner_context,
+            anonymous_source && self.context_provider.oracle_select_list_positions(),
+        )?;
         self.with_row_presence(plan, planner_context)
     }
 
@@ -424,7 +430,11 @@ impl SqlToRel<'_> {
         if anonymous_source {
             register_anonymous_source(&plan, function_source, planner_context);
         }
-        register_ambiguous_columns(&plan, planner_context);
+        register_ambiguous_columns(
+            &plan,
+            planner_context,
+            anonymous_source && self.context_provider.oracle_select_list_positions(),
+        )?;
         self.with_row_presence(plan, planner_context)
     }
 
@@ -1441,6 +1451,7 @@ impl SqlToRel<'_> {
 
                 Ok(JsonTableColumnDef::Nested {
                     path,
+                    path_name: None,
                     columns: nested_columns,
                 })
             }
@@ -1519,6 +1530,7 @@ impl SqlToRel<'_> {
             df_json_expr,
             passing,
             json_path,
+            path_name.as_ref().map(normalized_json_table_ident),
             df_columns,
             on_error,
         )?))
@@ -1675,14 +1687,11 @@ impl SqlToRel<'_> {
                 path,
                 path_name,
                 columns,
-            }) => {
-                let _ = path_name;
-                Ok(JsonTableColumnDef::Nested {
-                    path: Self::json_table_path_string(path)?,
-                    columns: self
-                        .convert_sql_json_table_columns(columns, planner_context)?,
-                })
-            }
+            }) => Ok(JsonTableColumnDef::Nested {
+                path: Self::json_table_path_string(path)?,
+                path_name: path_name.as_ref().map(normalized_json_table_ident),
+                columns: self.convert_sql_json_table_columns(columns, planner_context)?,
+            }),
         }
     }
 
@@ -2117,9 +2126,13 @@ impl SqlToRel<'_> {
 /// any other item, which hides what an enclosing query recorded for its
 /// name. A join's items recorded their own when they were planned. The
 /// columns an item without a name gives no relation are recorded by theirs.
-fn register_ambiguous_columns(plan: &LogicalPlan, planner_context: &mut PlannerContext) {
+fn register_ambiguous_columns(
+    plan: &LogicalPlan,
+    planner_context: &mut PlannerContext,
+    oracle_anonymous: bool,
+) -> Result<()> {
     if matches!(plan, LogicalPlan::Join(_)) {
-        return;
+        return Ok(());
     }
     let mut relations: Vec<&TableReference> = Vec::new();
     for (qualifier, field) in plan.schema().iter() {
@@ -2131,15 +2144,32 @@ fn register_ambiguous_columns(plan: &LogicalPlan, planner_context: &mut PlannerC
             Some(_) => {}
         }
     }
+    // An inline view without an alias can retain distinct qualifiers from
+    // its query. They distinguish fields in the plan, not names in the row
+    // an Oracle wildcard reads. A join's separate items never share this set.
+    let repeated = if oracle_anonymous && relations.len() > 1 {
+        ambiguous_column_names(plan)?
+    } else {
+        Vec::new()
+    };
     for relation in relations {
         let names = match plan {
             LogicalPlan::SubqueryAlias(alias) if alias.alias == *relation => {
                 alias.ambiguous_columns.clone()
             }
+            _ if !repeated.is_empty() => plan
+                .schema()
+                .iter()
+                .filter(|(r, field)| {
+                    *r == Some(relation) && repeated.contains(field.name())
+                })
+                .map(|(_, field)| field.name().clone())
+                .collect(),
             _ => Vec::new(),
         };
         planner_context.set_ambiguous_columns(relation.clone(), names);
     }
+    Ok(())
 }
 
 /// Record the range variables of `plan`, a FROM item with no base relation

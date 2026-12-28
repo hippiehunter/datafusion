@@ -23,7 +23,7 @@ use datafusion_common::{Column, DFSchema, Result, internal_datafusion_err};
 use datafusion_expr::bound_row::{RowReads, bound_row_column, rewrite_row_reads};
 use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::logical_plan::{Projection, SubqueryAlias, TableScan};
-use datafusion_expr::utils::conjunction;
+use datafusion_expr::utils::{conjunction, is_system_column};
 use datafusion_expr::{
     BoundSqlExpression, CreateViewColumn, CreateViewNotUpdatable, CreateViewUpdatability,
     Expr, LogicalPlan,
@@ -268,7 +268,11 @@ fn postgresql_view_updatability(
         .map(|(field, expression)| {
             let expression = expression.unalias_nested().data;
             let write_source = match &expression {
-                Expr::Column(column) => Some(base_row.name(column)?),
+                Expr::Column(column) => {
+                    let index = base_row.read_as.index_of_column(column)?;
+                    (!is_system_column(base_row.read_as.field(index)))
+                        .then(|| base_names[index].clone())
+                }
                 _ => None,
             };
             Ok(CreateViewColumn {

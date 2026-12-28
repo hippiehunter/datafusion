@@ -90,7 +90,8 @@ use datafusion_expr::expr::{
 use datafusion_expr::logical_plan::row_counter::RowCounter;
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    conjunction, is_system_column, split_conjunction, split_conjunction_owned,
+    SYSTEM_COLUMN_METADATA_KEY, conjunction, is_system_column, split_conjunction,
+    split_conjunction_owned,
 };
 use datafusion_expr::{
     BinaryExpr, CarriedJunkColumns, Expr, ExprSchemable, Filter, Join, LogicalPlan,
@@ -1369,11 +1370,6 @@ const OLD_ROW: &str = "old";
 /// The name PostgreSQL gives a RETURNING list's after row.
 const NEW_ROW: &str = "new";
 
-/// The target's system column holding the OID of the relation a row is
-/// stored in. RETURNING reads it from the record the executor applied,
-/// which no row image holds.
-const RELATION_OID_COLUMN: &str = "tableoid";
-
 /// The prefix of the columns an UPDATE's or DELETE's input carries for
 /// RETURNING beside the target's row: the joined relations' columns it
 /// reads, each once.
@@ -1385,16 +1381,10 @@ fn returning_passthrough_name(ordinal: usize) -> String {
     format!("{RETURNING_PASSTHROUGH_PREFIX}{ordinal}")
 }
 
-/// Whether `field` of a target's row is its relation OID column.
-fn is_relation_oid_field(field: &Field) -> bool {
-    is_system_column(field) && field.name() == RELATION_OID_COLUMN
-}
-
-/// Whether `field` of a target's row is a column of the row images the
-/// executor applies: every column but the hidden ones and the relation OID.
+/// Each image exposes the row's stored columns and its own system columns.
+/// The internal storage key is not a SQL column, even under OLD or NEW.
 fn is_image_field(field: &Field) -> bool {
-    !crate::statement::is_gantry_hidden_dml_column(field.name())
-        && !is_relation_oid_field(field)
+    field.name() != "_rowid" || !is_system_column(field)
 }
 
 /// A RETURNING clause as the statement writes it: its list, and the names
@@ -1671,6 +1661,14 @@ impl RowReads for BaseRowImage<'_> {
     }
 
     fn read(&self, column: &Column) -> Result<Expr> {
+        // A rule action can carry a joined value beside its two images.
+        // That column retains its own name, independent of the image.
+        if self.qualifier.is_some()
+            && column.relation.is_none()
+            && self.fields.contains_key(column)
+        {
+            return Ok(Expr::Column(column.clone()));
+        }
         Ok(Expr::Column(Column::new(
             self.qualifier.cloned(),
             column.name.as_str(),
@@ -1965,8 +1963,6 @@ pub(crate) struct ReturningReads<'a> {
     /// The names of the target's (or the view's) columns in the binding
     /// scope.
     target_columns: HashSet<String>,
-    /// The name of the target's relation OID column in the binding scope.
-    target_relation_oid: Option<String>,
     /// Through an automatically updatable view, each view column's read over
     /// the base row, as the view keeps it
     /// ([`datafusion_expr::BoundSqlExpression`]).
@@ -1975,10 +1971,6 @@ pub(crate) struct ReturningReads<'a> {
     fields: HashMap<Column, FieldRef>,
     /// The base row's image columns.
     image_fields: Vec<FieldRef>,
-    /// The base row's relation OID column, which the evaluation row carries
-    /// after everything else when the list reads it.
-    relation_oid: Option<(TableReference, FieldRef)>,
-    reads_relation_oid: bool,
     /// MERGE: the column holding the action applied to the row.
     action: Option<Column>,
     /// MERGE: the function `merge_action()` resolves to.
@@ -2007,13 +1999,8 @@ impl<'a> ReturningReads<'a> {
         let binding = scope.binding.schema();
         let target_fields = binding.fields().iter().take(scope.target_width);
         let target_columns = target_fields
-            .clone()
             .map(|field| field.name().clone())
             .collect::<HashSet<_>>();
-        let target_relation_oid = target_fields
-            .clone()
-            .find(|field| is_relation_oid_field(field))
-            .map(|field| field.name().clone());
         let image_fields = base_row
             .fields()
             .iter()
@@ -2084,17 +2071,6 @@ impl<'a> ReturningReads<'a> {
                 }
             }
         }
-        let relation_oid = base_row
-            .fields()
-            .iter()
-            .find(|field| is_relation_oid_field(field))
-            .map(|field| (scope.target.clone(), Arc::clone(field)));
-        if let Some((qualifier, field)) = &relation_oid {
-            fields.insert(
-                Column::new(Some(qualifier.clone()), field.name()),
-                Arc::clone(field),
-            );
-        }
         let action = if scope.statement == ReturningStatement::Merge {
             // The action column is unqualified beside the source's columns,
             // so its name avoids theirs.
@@ -2124,12 +2100,9 @@ impl<'a> ReturningReads<'a> {
             rows,
             layout,
             target_columns,
-            target_relation_oid,
             view_reads,
             fields,
             image_fields,
-            relation_oid,
-            reads_relation_oid: false,
             action,
             merge_action: merge_action
                 .filter(|_| scope.statement == ReturningStatement::Merge),
@@ -2155,6 +2128,19 @@ impl<'a> ReturningReads<'a> {
             other => Ok(Transformed::no(other)),
         })
         .data()
+    }
+
+    /// An INSTEAD rule's action already projects the joined values its
+    /// list reads. Keep those projections when the firing list requires
+    /// both row images instead of the written row alone.
+    pub(crate) fn inherit_action_sources(&mut self, input: &DFSchema, width: usize) {
+        for (qualifier, field) in input.iter().skip(width) {
+            if field.name().starts_with(RETURNING_PASSTHROUGH_PREFIX) {
+                let column = Column::from((qualifier, field));
+                self.fields.insert(column.clone(), Arc::clone(field));
+                self.passthrough_sources.push(column);
+            }
+        }
     }
 
     /// The projections that carry the joined columns an UPDATE's or
@@ -2207,8 +2193,7 @@ impl<'a> ReturningReads<'a> {
 
     /// The row a MERGE list evaluates over: the applied image (or the
     /// before and after images), the action, then, when the list reads the
-    /// source, a presence flag and the source row, and the relation OID
-    /// when the list reads it.
+    /// source, a presence flag and the source row.
     pub(crate) fn merge_context(&self) -> Result<ReturningContext> {
         let Some(action) = &self.action else {
             return internal_err!("a MERGE RETURNING list has no action column");
@@ -2245,11 +2230,6 @@ impl<'a> ReturningReads<'a> {
                     )
                 },
             ));
-        }
-        if self.reads_relation_oid
-            && let Some((qualifier, field)) = &self.relation_oid
-        {
-            fields.push((Some(qualifier.clone()), Arc::clone(field)));
         }
         Ok(ReturningContext::MergeApplied {
             eval_schema: Arc::new(DFSchema::new_with_metadata(fields, HashMap::new())?),
@@ -2293,9 +2273,6 @@ impl<'a> ReturningReads<'a> {
             }
         };
         if reads_target {
-            if self.target_relation_oid.as_ref() == Some(&column.name) {
-                return self.read_relation_oid().map(Some);
-            }
             return self.target_column(&column.name).map(Some);
         }
         let Ok((qualifier, field)) = binding.qualified_field_from_column(column) else {
@@ -2371,30 +2348,6 @@ impl<'a> ReturningReads<'a> {
                 )],
                 Some(Box::new(self.image_column(Some(new), name)?)),
             ))),
-        }
-    }
-
-    fn read_relation_oid(&mut self) -> Result<Expr> {
-        match (&self.layout, &self.relation_oid) {
-            (ReturningLayout::Written, _) => {
-                Ok(Expr::Column(Column::new_unqualified(RELATION_OID_COLUMN)))
-            }
-            (
-                ReturningLayout::Images {
-                    default: Some(_), ..
-                },
-                _,
-            ) => not_impl_err!(
-                "RETURNING tableoid in a list that reads the OLD or NEW row is not supported"
-            ),
-            (_, Some((qualifier, field))) => {
-                self.reads_relation_oid = true;
-                Ok(Expr::Column(Column::new(
-                    Some(qualifier.clone()),
-                    field.name(),
-                )))
-            }
-            (_, None) => internal_err!("MERGE target exposes no tableoid column"),
         }
     }
 
@@ -2584,6 +2537,49 @@ impl<'a> ReturningReads<'a> {
     }
 }
 
+/// An explicitly projected system attribute is a user column of the
+/// resulting row (including SELECT * FROM a writable CTE or view).
+fn projected_row_field(mut field: FieldRef) -> FieldRef {
+    if is_system_column(&field) {
+        Arc::make_mut(&mut field)
+            .metadata_mut()
+            .remove(SYSTEM_COLUMN_METADATA_KEY);
+    }
+    field
+}
+
+/// An explicit SELECT item, like an explicit RETURNING item, is a public
+/// attribute of its result row. A binding-only projection may carry extra
+/// relations after that row; their system columns stay hidden.
+pub(crate) fn expose_projected_row(
+    schema: &mut DFSchemaRef,
+    width: usize,
+) -> Result<()> {
+    if !schema.fields()[..width]
+        .iter()
+        .any(|field| is_system_column(field))
+    {
+        return Ok(());
+    }
+    let fields = schema
+        .iter()
+        .enumerate()
+        .map(|(index, (qualifier, field))| {
+            let field = if index < width {
+                projected_row_field(Arc::clone(field))
+            } else {
+                Arc::clone(field)
+            };
+            (qualifier.cloned(), field)
+        })
+        .collect();
+    *schema = Arc::new(
+        DFSchema::new_with_metadata(fields, schema.metadata().clone())?
+            .with_functional_dependencies(schema.functional_dependencies().clone())?,
+    );
+    Ok(())
+}
+
 /// A RETURNING list's result: each expression named for its result column,
 /// a label an earlier column already has given the field name `label:N`
 /// (which a result label reads back as `label`), since PostgreSQL labels
@@ -2620,7 +2616,7 @@ pub(crate) fn returning_output(
             other => other.alias(name),
         };
         let (_, field) = expr.to_field(eval_schema)?;
-        fields.push((None, field));
+        fields.push((None, projected_row_field(field)));
         named.push(expr);
     }
     Ok((

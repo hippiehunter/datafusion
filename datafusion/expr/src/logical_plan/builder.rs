@@ -147,20 +147,47 @@ pub struct LogicalPlanBuilder {
     options: LogicalPlanBuilderOptions,
 }
 
-/// Whether a recursive term column of `recursive_type` takes the non-recursive
-/// term's `static_type`, the type of the whole recursive query's column. The
-/// column types come from the non-recursive term, so a recursive term whose
-/// own type is wider has no type the query could settle on: coercing it would
-/// silently narrow the recursive values. The exact-numeric payload holds
-/// every exact value at its own scale, so it is the type of an integer or a
-/// decimal beside it, as an IEEE type is of an exact value beside it.
-pub fn recursive_term_type_settles(
-    static_type: &DataType,
-    recursive_type: &DataType,
-) -> bool {
-    static_type == recursive_type
-        || comparison_coercion(static_type, recursive_type).as_ref() == Some(static_type)
-        || exact_numeric_union(static_type, recursive_type).as_ref() == Some(static_type)
+/// A declared numeric modifier is part of the work table's type, even if
+/// the declaration is too wide for an Arrow decimal and uses the payload.
+fn numeric_modifier(field: &Field) -> Option<&str> {
+    let metadata = field.metadata();
+    if metadata.get("pg_type")?.as_str() != "numeric" {
+        return None;
+    }
+    metadata
+        .get("pg_type_modifier")
+        .map(String::as_str)
+        .filter(|modifier| *modifier != "-1")
+}
+
+/// Honor numeric precedence before comparison coercion: a decimal may
+/// cover the decimal precision Arrow estimates for a float comparison,
+/// but that does not make the float an exact value.
+fn recursive_common_type(target: &DataType, source: &DataType) -> Option<DataType> {
+    if *source == DataType::Null {
+        return Some(target.clone());
+    }
+    exact_numeric_union(target, source).or_else(|| {
+        if *target == DataType::LargeBinary || *source == DataType::LargeBinary {
+            None
+        } else {
+            comparison_coercion(target, source)
+        }
+    })
+}
+
+/// Whether the recursive term can return this column without changing the
+/// work table's SQL type. UNION keeps a numeric modifier only when both
+/// inputs declare it. Without one, the payload holds every exact value at
+/// its own scale; Arrow's binary/string coercions do not apply to it.
+pub fn recursive_term_type_settles(seed: &Field, step: &Field) -> bool {
+    if let Some(modifier) = numeric_modifier(seed)
+        && numeric_modifier(step) != Some(modifier)
+    {
+        return false;
+    }
+    let (target, source) = (seed.data_type(), step.data_type());
+    target == source || recursive_common_type(target, source).as_ref() == Some(target)
 }
 
 /// Whether a value of `data_type` is accepted by a column of `field_type`
@@ -320,16 +347,22 @@ impl LogicalPlanBuilder {
         {
             let static_type = static_field.data_type();
             let recursive_type = recursive_field.data_type();
-            if !recursive_term_type_settles(static_type, recursive_type) {
-                let overall = comparison_coercion(static_type, recursive_type)
-                    .unwrap_or_else(|| recursive_type.clone());
+            if !recursive_term_type_settles(static_field, recursive_field) {
+                let mismatch = if numeric_modifier(static_field).is_some()
+                    && numeric_modifier(static_field) != numeric_modifier(recursive_field)
+                {
+                    "has a numeric type modifier in non-recursive term but none overall"
+                        .to_string()
+                } else {
+                    let overall = recursive_common_type(static_type, recursive_type)
+                        .unwrap_or_else(|| recursive_type.clone());
+                    format!(
+                        "has type {static_type} in non-recursive term but type {overall} overall"
+                    )
+                };
                 return Err(sqlstate_datafusion_err_with_hint(
                     "42804",
-                    format!(
-                        "recursive query \"{name}\" column {} has type {static_type} \
-                         in non-recursive term but type {overall} overall",
-                        index + 1
-                    ),
+                    format!("recursive query \"{name}\" column {} {mismatch}", index + 1),
                     "Cast the output of the non-recursive term to the correct type.",
                 ));
             }
@@ -2245,7 +2278,7 @@ pub fn projection_output_name(field: &Field) -> &str {
 }
 
 /// Give a duplicate result position a unique schema name without changing its SQL label.
-pub(super) fn disambiguated_alias(
+pub fn disambiguated_alias(
     expr: Expr,
     qualifier: Option<TableReference>,
     name: String,
@@ -2688,28 +2721,28 @@ mod tests {
     /// type, and the payload does not take an IEEE value.
     #[test]
     fn a_recursive_term_number_takes_a_type_that_holds_it() {
-        let payload = DataType::LargeBinary;
-        for exact in [
+        let field = |ty| Field::new("x", ty, true);
+        let payload = field(DataType::LargeBinary);
+        let float = field(DataType::Float64);
+        for ty in [
             DataType::Int32,
             DataType::Int64,
             DataType::Decimal128(20, 4),
+            DataType::Decimal256(76, 35),
         ] {
-            assert!(recursive_term_type_settles(&payload, &exact), "{exact}");
-            assert!(!recursive_term_type_settles(&exact, &payload), "{exact}");
-            assert!(
-                recursive_term_type_settles(&DataType::Float64, &exact),
-                "{exact}"
-            );
-            assert!(
-                !recursive_term_type_settles(&exact, &DataType::Float64),
-                "{exact}"
-            );
+            let exact = field(ty);
+            assert!(recursive_term_type_settles(&payload, &exact));
+            assert!(!recursive_term_type_settles(&exact, &payload));
+            assert!(recursive_term_type_settles(&float, &exact));
+            assert!(!recursive_term_type_settles(&exact, &float));
         }
-        assert!(recursive_term_type_settles(&DataType::Float64, &payload));
-        assert!(!recursive_term_type_settles(&payload, &DataType::Float64));
+        assert!(recursive_term_type_settles(&float, &payload));
+        for ty in [DataType::Float64, DataType::Utf8, DataType::Binary] {
+            assert!(!recursive_term_type_settles(&payload, &field(ty)));
+        }
         assert!(!recursive_term_type_settles(
-            &DataType::Int32,
-            &DataType::Int64
+            &field(DataType::Int32),
+            &field(DataType::Int64)
         ));
     }
 

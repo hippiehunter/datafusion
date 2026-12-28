@@ -76,9 +76,7 @@ pub fn convert_parser_location(
 /// Whether the last of a call's arguments is written `VARIADIC`, the one place
 /// PostgreSQL's grammar has the label.
 pub(crate) fn writes_variadic(args: &[FunctionArg]) -> Result<bool> {
-    let labelled = args
-        .iter()
-        .position(|arg| matches!(arg, FunctionArg::Variadic(_)));
+    let labelled = args.iter().position(FunctionArg::is_variadic);
     match labelled {
         Some(position) if position + 1 < args.len() => Err(sqlstate_datafusion_err(
             "42601",

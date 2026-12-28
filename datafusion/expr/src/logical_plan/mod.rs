@@ -70,7 +70,7 @@ pub use plan::{
     SubqueryAlias, TableScan,
     TableScanRowLock, TableScanRowLockMode, TableScanRowLockWaitPolicy, TableScanStaleness,
     TableScanVersion,
-    ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,
+    ToStringifiedPlan, Union, Unnest, Values, Window, ambiguous_column_names, projection_schema,
     values_rows_are_payload,
 };
 

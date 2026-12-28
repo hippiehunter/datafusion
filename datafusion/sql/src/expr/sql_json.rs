@@ -433,6 +433,19 @@ impl SqlToRel<'_> {
         self.finish_cast_expr(expr, &target, CastKind::Cast, None, schema)
     }
 
+    /// Both object forms must select the key rules before the outer document
+    /// cast. A declared RETURNING type overrides the inferred document type.
+    fn builds_jsonb_object(&self, clauses: &SqlJsonClauses, inferred: bool) -> Result<bool> {
+        match &clauses.returning {
+            Some(target) if self.is_written_type(target, &SQLDataType::JSONB)? => Ok(true),
+            Some(target) => {
+                let field = self.convert_data_type_to_field(target)?;
+                self.is_jsonb_field(&field)
+            }
+            None => Ok(inferred),
+        }
+    }
+
     /// Whether a written type is `named`, as the type planner spells it.
     fn is_written_type(&self, written: &SQLDataType, named: &SQLDataType) -> Result<bool> {
         if written == named {
@@ -967,12 +980,15 @@ impl SqlToRel<'_> {
                 let mut args = vec![lit(absent_on_null), lit(clauses.unique_keys)];
                 let mut jsonb = false;
                 for (key, value) in &arguments.pairs {
-                    let key =
-                        self.sql_expr_to_logical_expr(key, schema, planner_context)?;
+                    let key = self.sql_expr_to_logical_expr(key, schema, planner_context)?;
                     let value = self.plan_json_member(value, schema, planner_context)?;
-                    jsonb |= self.is_jsonb_expr(&key, schema)?
-                        || self.is_jsonb_expr(&value, schema)?;
+                    jsonb |=
+                        self.is_jsonb_expr(&key, schema)? || self.is_jsonb_expr(&value, schema)?;
                     args.extend([key, value]);
+                }
+                // The optional trailing flag follows complete key/value pairs.
+                if self.builds_jsonb_object(clauses, jsonb)? {
+                    args.push(lit(true));
                 }
                 self.sql_json_form_call(SqlJsonFunction::Object, args)
                     .map(|expr| (expr, jsonb))
@@ -1074,13 +1090,8 @@ impl SqlToRel<'_> {
             };
             let key = self.sql_expr_to_logical_expr(key, schema, planner_context)?;
             let value = self.plan_json_member(value, schema, planner_context)?;
-            let jsonb = self.is_jsonb_expr(&key, schema)?
-                || self.is_jsonb_expr(&value, schema)?;
-            let builds_jsonb = match &clauses.returning {
-                Some(returning) => self.is_written_type(returning, &SQLDataType::JSONB)?,
-                None => jsonb,
-            };
-            let key_form = if builds_jsonb {
+            let jsonb = self.is_jsonb_expr(&key, schema)? || self.is_jsonb_expr(&value, schema)?;
+            let key_form = if self.builds_jsonb_object(clauses, jsonb)? {
                 SqlJsonFunction::JsonbMemberKey
             } else {
                 SqlJsonFunction::MemberKey

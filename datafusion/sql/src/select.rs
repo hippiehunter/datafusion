@@ -20,8 +20,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use crate::definition_plan::{EmptyGrouping, WindowClause, WindowDefinition};
+use crate::dml_carry::expose_projected_row;
 use crate::expr::PositionClause;
 use crate::expr::grouping_set::is_empty_grouping_element;
+use crate::expr::oracle_keep::{has_output_window, rank_keep_inputs};
 use crate::outer_aggregates::{
     columns_read_by_subqueries, has_column_as_named, hoist_outer_level_aggregates,
     outer_reads,
@@ -866,7 +868,7 @@ impl SqlToRel<'_> {
                     base_plan.schema().as_ref(),
                     planner_context,
                 )?;
-                if !find_window_exprs([&having_expr]).is_empty() {
+                if has_output_window(&having_expr)? {
                     return Err(sqlstate_datafusion_err(
                         "42P20",
                         "window functions are not allowed in HAVING",
@@ -1326,9 +1328,44 @@ impl SqlToRel<'_> {
             plan
         };
 
-        let select_exprs_post_aggr =
+        let mut select_exprs_post_aggr =
             self.target_list(select_exprs_post_aggr, plan.schema(), resolve_unknowns)?;
         let rows = Arc::clone(plan.schema());
+        let visible_width = select_exprs_post_aggr.len();
+        // An ORDER BY expression containing an SRF is a target-list item,
+        // even when not requested as output. Expand all such items together
+        // so their rows zip with the visible SRFs, then sort before hiding them.
+        // DISTINCT ON carries its keys through its own expansion below.
+        if !matches!(select.distinct, Some(Distinct::On(_))) {
+            for sort in &order_by_rex {
+                if !has_unnest_expr_recursively(&sort.expr) {
+                    continue;
+                }
+                let key = sort.expr.clone().unalias();
+                if select_exprs_post_aggr.iter().any(|item| match item {
+                    Expr::Alias(alias) => *alias.expr == key,
+                    item => *item == key,
+                }) {
+                    continue;
+                }
+                if select.distinct.is_some() {
+                    return refusal_err!(
+                        "42P10",
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+                    );
+                }
+                let mut name = format!("__order_by_srf_{}", select_exprs_post_aggr.len());
+                while rows.has_column_with_unqualified_name(&name)
+                    || select_exprs_post_aggr
+                        .iter()
+                        .any(|item| item.qualified_name().1 == name)
+                {
+                    name.push('_');
+                }
+                select_exprs_post_aggr.push(key.alias(name));
+            }
+        }
+        let hidden_sort_items = select_exprs_post_aggr.len() > visible_width;
 
         let (plan, order_by_rex) = match &select.distinct {
             Some(Distinct::On(_)) => {
@@ -1398,9 +1435,14 @@ impl SqlToRel<'_> {
                         &order_by_rex,
                     )?
                 } else {
-                    let plan = LogicalPlanBuilder::from(plan)
+                    let mut plan = LogicalPlanBuilder::from(plan)
                         .distinct_on(on_expr, select_exprs_post_aggr, None)?
                         .build()?;
+                    if let LogicalPlan::Distinct(datafusion_expr::Distinct::On(on)) =
+                        &mut plan
+                    {
+                        expose_projected_row(&mut on.schema, visible_width)?;
+                    }
                     (plan, order_by_rex)
                 }
             }
@@ -1438,6 +1480,14 @@ impl SqlToRel<'_> {
         };
 
         let plan = self.order_by(plan, order_by_rex, Some(&rows))?;
+        let plan = if hidden_sort_items {
+            let output = (0..visible_width)
+                .map(|index| unnest_output_column(&plan, index))
+                .collect::<Vec<_>>();
+            LogicalPlanBuilder::from(plan).project(output)?.build()?
+        } else {
+            plan
+        };
         if planner_context.kept_row_sublink() {
             self.plan_row_sublinks(plan)
         } else {
@@ -1606,12 +1656,50 @@ impl SqlToRel<'_> {
         selection: Option<&SQLExpr>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        self.plan_supplied_rows(input, carried, items, selection, false, planner_context)
+    }
+
+    /// Plan a procedural `SELECT expression` independently for each frame.
+    /// The caller supplies one unique ordinal per frame. An aggregate sees
+    /// the single implicit row of its own SELECT, never another invocation.
+    pub fn plan_frame_expression(
+        &self,
+        input: LogicalPlan,
+        ordinal: Expr,
+        item: &SelectItem,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        self.plan_supplied_rows(
+            input,
+            vec![ordinal],
+            std::slice::from_ref(item),
+            None,
+            true,
+            planner_context,
+        )
+    }
+
+    fn plan_supplied_rows(
+        &self,
+        input: LogicalPlan,
+        carried: Vec<Expr>,
+        items: &[SelectItem],
+        selection: Option<&SQLExpr>,
+        per_frame: bool,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
         let enclosing_relations = planner_context.enter_select_scope();
         let enclosing_marks = planner_context.replace_outer_join_marks(None);
         let enclosing_hierarchy = planner_context.hierarchy.take();
         let keeps_row_sublinks = planner_context.set_keeps_row_sublinks(false);
-        let plan =
-            self.select_items_over(input, carried, items, selection, planner_context);
+        let plan = self.select_items_over(
+            input,
+            carried,
+            items,
+            selection,
+            per_frame,
+            planner_context,
+        );
         planner_context.set_keeps_row_sublinks(keeps_row_sublinks);
         planner_context.hierarchy = enclosing_hierarchy;
         planner_context.replace_outer_join_marks(enclosing_marks);
@@ -1626,6 +1714,7 @@ impl SqlToRel<'_> {
         carried: Vec<Expr>,
         items: &[SelectItem],
         selection: Option<&SQLExpr>,
+        per_frame: bool,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         let resolve_unknowns = planner_context.take_resolve_unknowns();
@@ -1650,12 +1739,28 @@ impl SqlToRel<'_> {
             }))
             .collect::<Result<Vec<_>>>()?;
         let select_exprs = self.project(plan.clone(), select_exprs)?.expressions();
-        if !find_aggregate_exprs(select_exprs.iter()).is_empty() {
+        let aggregates = find_aggregate_exprs(select_exprs.iter());
+        let (plan, select_exprs) = if aggregates.is_empty() {
+            (plan, select_exprs)
+        } else if per_frame {
+            let grouped = self.aggregate(
+                &plan,
+                &select_exprs,
+                None,
+                None,
+                &[],
+                &[],
+                &[],
+                &select_exprs[..1],
+                &aggregates,
+            )?;
+            (grouped.plan, grouped.select_exprs)
+        } else {
             return Err(sqlstate_datafusion_err(
                 "42803",
                 "aggregate functions are not allowed in a select list over supplied rows",
             ));
-        }
+        };
         if !find_window_exprs(select_exprs.iter()).is_empty() {
             return Err(sqlstate_datafusion_err(
                 "42P20",
@@ -1678,7 +1783,12 @@ impl SqlToRel<'_> {
         input: LogicalPlan,
         select_exprs: Vec<Expr>,
     ) -> Result<LogicalPlan> {
-        self.try_process_unnest_with_options(input, select_exprs, None)
+        let mut plan = self.try_process_unnest_with_options(input, select_exprs, None)?;
+        if let LogicalPlan::Projection(projection) = &mut plan {
+            let width = projection.schema.fields().len();
+            expose_projected_row(&mut projection.schema, width)?;
+        }
+        Ok(plan)
     }
 
     /// Try converting Expr(Unnest(Expr)) to Projection/Unnest/Projection with custom options
@@ -2311,6 +2421,32 @@ impl SqlToRel<'_> {
             }
             match self.sql_select_to_rex_ref(expr, plan, empty_from, planner_context) {
                 Ok(prepared) => {
+                    if !matches!(&prepared, SelectExpr::Expression(_))
+                        && self.context_provider.oracle_select_list_positions()
+                    {
+                        // A wildcard reads each name of the item it expands.
+                        // A repeated label may have a unique internal field
+                        // name already, even without a subquery alias.
+                        let ambiguous = plan.schema().iter().any(|(relation, field)| {
+                            if let SelectExpr::QualifiedWildcard(written, _) = &prepared
+                                && !relation.is_some_and(|r| r.resolved_eq(written))
+                            {
+                                return false;
+                            }
+                            projection_output_name(field) != field.name()
+                                || relation.is_some_and(|r| {
+                                    planner_context
+                                        .range_variables()
+                                        .names_ambiguous_column(r, field.name())
+                                })
+                        });
+                        if ambiguous {
+                            return refusal_err!(
+                                "42702",
+                                "ORA-00918: column ambiguously defined"
+                            );
+                        }
+                    }
                     items.push(expr);
                     prepared_select_exprs.push(prepared);
                 }
@@ -2816,9 +2952,12 @@ impl SqlToRel<'_> {
                     .collect::<Vec<_>>(),
             );
         let keys = distinctly_named_keys(group_by_exprs);
-        let computed_aggr_exprs =
-            distinctly_named_calls(&grouping_calls_over_keys(aggr_exprs, &keys));
-        let plan = LogicalPlanBuilder::from(input.clone())
+        let (ranked, computed_aggr_exprs) = {
+            let mut calls = grouping_calls_over_keys(aggr_exprs, &keys);
+            let ranked = rank_keep_inputs(input.clone(), &keys, &mut calls)?;
+            (ranked, distinctly_named_calls(&calls))
+        };
+        let plan = LogicalPlanBuilder::from(ranked)
             .with_options(options)
             .aggregate(keys, computed_aggr_exprs.clone())?
             .build()?;
@@ -2866,7 +3005,7 @@ impl SqlToRel<'_> {
         computed_exprs.extend(computed_aggr_exprs);
         let computed_exprs = computed_exprs
             .iter()
-            .map(|expr| resolve_columns(expr, input))
+            .map(|expr| resolve_columns(expr, &aggregate.input))
             .collect::<Result<Vec<Expr>>>()?;
 
         // next we replace any expressions that are not a column with a column referencing

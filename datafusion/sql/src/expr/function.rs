@@ -657,6 +657,22 @@ impl SqlToRel<'_> {
             return Ok(self.written_sublink(array, expr::ARRAY_SUBLINK));
         }
 
+        if let Some((args, default)) = function.oracle_conversion_default() {
+            if function.filter.is_some()
+                || function.over.is_some()
+                || !function.within_group.is_empty()
+                || function.null_treatment.is_some()
+                || !matches!(function.parameters, FunctionArguments::None)
+            {
+                return plan_err!("invalid modifier on Oracle conversion");
+            }
+            let args = self.function_args_to_expr(args, schema, planner_context)?;
+            let default = self.sql_expr_to_logical_expr(default, schema, planner_context)?;
+            return self.context_provider.plan_conversion_default(
+                &name, None, args, default, schema,
+            );
+        }
+
         // The SQL/JSON forms carry their behaviour in clauses rather than in
         // ordinary arguments, so they are resolved before the generic binder
         // sees the call.
@@ -1621,7 +1637,8 @@ impl SqlToRel<'_> {
                 name,
                 arg: FunctionArgExpr::Expr(arg),
                 operator: _,
-            } => {
+            }
+            | FunctionArg::NamedVariadic { name, arg, .. } => {
                 let expr = self.sql_expr_to_logical_expr(arg, schema, planner_context)?;
                 let arg_name = self.ident_normalizer.normalize(name.clone());
                 Ok((expr, Some(arg_name)))

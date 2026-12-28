@@ -315,6 +315,8 @@ pub enum JsonTableColumnDef {
     /// Maps to: `NESTED PATH 'path' COLUMNS(...)`
     Nested {
         path: String,
+        /// Explicit SQL/JSON path name, for stored definitions.
+        path_name: Option<String>,
         columns: Vec<JsonTableColumnDef>,
     },
 }
@@ -350,6 +352,8 @@ pub struct JsonTable {
     pub passing: Expr,
     /// The JSON path expression (e.g., '$', '$.items[*]')
     pub json_path: String,
+    /// Explicit SQL/JSON path name, for stored definitions.
+    pub path_name: Option<String>,
     /// Column definitions specifying what to extract
     pub columns: Vec<JsonTableColumnDef>,
     /// Table-level row-path error handling. `Null` means the default empty
@@ -370,6 +374,7 @@ impl JsonTable {
             json_expr,
             Expr::Literal(ScalarValue::Utf8(None), None),
             json_path,
+            None,
             columns,
             JsonTableErrorHandling::Null,
         )
@@ -381,6 +386,7 @@ impl JsonTable {
         json_expr: Expr,
         passing: Expr,
         json_path: String,
+        path_name: Option<String>,
         columns: Vec<JsonTableColumnDef>,
         on_error: JsonTableErrorHandling,
     ) -> Result<Self> {
@@ -395,6 +401,7 @@ impl JsonTable {
             json_expr,
             passing,
             json_path,
+            path_name,
             columns,
             on_error,
             schema,
@@ -1371,13 +1378,14 @@ impl LogicalPlan {
                 json_expr,
                 passing,
                 json_path,
+                path_name,
                 columns,
                 on_error,
                 schema: _,
             }) => {
                 // Rebuild JsonTable to recompute schema
                 JsonTable::try_new_with_options(
-                    json_expr, passing, json_path, columns, on_error,
+                    json_expr, passing, json_path, path_name, columns, on_error,
                 )
                 .map(LogicalPlan::JsonTable)
             }
@@ -1974,6 +1982,7 @@ impl LogicalPlan {
             }
             LogicalPlan::JsonTable(JsonTable {
                 json_path,
+                path_name,
                 columns,
                 on_error,
                 ..
@@ -1992,6 +2001,7 @@ impl LogicalPlan {
                     json_expr,
                     passing,
                     json_path.clone(),
+                    path_name.clone(),
                     columns.clone(),
                     on_error.clone(),
                 )
@@ -3476,7 +3486,7 @@ pub fn projection_schema(input: &LogicalPlan, exprs: &[Expr]) -> Result<Arc<DFSc
 /// reads a system column, and the copies of a USING join's column are one
 /// column: the merged one where the plan carries it, which hides the copies,
 /// else the copies themselves.
-fn ambiguous_column_names(plan: &LogicalPlan) -> Result<Vec<String>> {
+pub fn ambiguous_column_names(plan: &LogicalPlan) -> Result<Vec<String>> {
     let readable = || {
         plan.schema()
             .iter()

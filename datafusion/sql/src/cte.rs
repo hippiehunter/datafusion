@@ -262,28 +262,27 @@ impl SqlToRel<'_> {
                 &self.ident_normalizer,
             )?
         } else {
-            (0..with.cte_tables.len()).collect()
+            (0..with.cte_tables.len()).map(|idx| (idx, false)).collect()
         };
         let as_written = self.context_provider.plans_definitions_as_written();
         let statement_list =
             statement_with.is_some_and(|carried| carried.address == with_address(with));
         let mut items = Vec::new();
-        for idx in order {
+        for (idx, recursive) in order {
             let cte = &with.cte_tables[idx];
             let cte_name = cte_names[idx].clone();
-            let reads_itself = recursion_by_reference
-                && self_referencing_item(
-                    cte,
-                    idx,
-                    &cte_name,
-                    &cte_names,
-                    &self.ident_normalizer,
-                )?;
+            let reads_itself = recursive
+                || (recursion_by_reference
+                    && self_referencing_item(
+                        cte,
+                        idx,
+                        &cte_name,
+                        &cte_names,
+                        &self.ident_normalizer,
+                    )?);
 
             if let Some(statement) = written_statement(&cte.query) {
-                if is_recursive
-                    && references_item(cte, idx, &cte_names, &self.ident_normalizer)
-                {
+                if recursive {
                     return Err(sqlstate_datafusion_err(
                         "42P19",
                         format!(
@@ -320,7 +319,7 @@ impl SqlToRel<'_> {
                 continue;
             }
 
-            let planned = if is_recursive || reads_itself {
+            let planned = if reads_itself {
                 self.recursive_cte_ref(&cte_name, cte, planner_context)?
             } else {
                 let plan =
@@ -599,6 +598,12 @@ impl SqlToRel<'_> {
                 .inject_column_aliases_into_set_expr(left_expr.clone(), &column_aliases)?;
             self.set_expr_to_plan_ref(&aliased, planner_context)?
         };
+        // A decimal carrier sized for the seed expression need not hold a
+        // column of the expression's SQL type. Settle the latter before
+        // planning any reference to the work table, including SEARCH/CYCLE.
+        let static_plan = self
+            .context_provider
+            .plan_recursive_term(static_plan, None)?;
 
         // Since the recursive CTEs include a component that references a
         // table with its name, like the example below:
@@ -739,6 +744,9 @@ impl SqlToRel<'_> {
                     plan,
                 )));
             }
+            let recursive_plan = self
+                .context_provider
+                .plan_recursive_term(recursive_plan, Some(static_plan.schema()))?;
             let recursive_plan = match &search_cycle {
                 Some(search_cycle) => {
                     let reference = union_operand_select(right_expr)
@@ -1510,10 +1518,13 @@ fn aligned_to(expr: Expr, schema: &DFSchema, target: &FieldRef) -> Result<Expr> 
     let (_, field) = expr.to_field(schema)?;
     let same =
         field.data_type() == target.data_type() && field.metadata() == target.metadata();
-    if same || !recursive_term_type_settles(target.data_type(), field.data_type()) {
+    if same || !recursive_term_type_settles(target, &field) {
         return Ok(expr);
     }
-    Ok(Expr::Cast(Cast::new_from_field(Box::new(expr), Arc::clone(target))))
+    Ok(Expr::Cast(Cast::new_from_field(
+        Box::new(expr),
+        Arc::clone(target),
+    )))
 }
 
 /// The depth element of a breadth-first search sequence record.
@@ -1609,57 +1620,38 @@ fn next_depth(sequence: &Ident) -> SQLExpr {
 /// The order in which to plan the items of a recursive WITH list: each item
 /// after every other item it references, as PostgreSQL's `TopologicalSort`
 /// orders the list it keeps and prints. An item's reference to itself is its
-/// recursion and imposes no order; a reference cycle between distinct items is
-/// mutual recursion, which PostgreSQL does not implement either.
+/// recursion and imposes no order. Keep that fact with its index: an ordinary
+/// UNION in the same list has no work table and resolves both inputs together.
+/// A cycle between distinct items is unsupported mutual recursion.
 fn with_list_dependency_order(
     ctes: &[Cte],
     cte_names: &[String],
     normalizer: &IdentNormalizer,
-) -> Result<Vec<usize>> {
-    let mut dependencies: Vec<HashSet<usize>> = ctes
-        .iter()
-        .enumerate()
-        .map(|(idx, cte)| {
-            let mut referenced = WithListReferences {
-                names: cte_names,
-                normalizer,
-                shadowed: Vec::new(),
-                referenced: HashSet::new(),
-            };
-            let _ = cte.query.walk(&mut referenced);
-            referenced.referenced.remove(&idx);
-            referenced.referenced
-        })
-        .collect();
+) -> Result<Vec<(usize, bool)>> {
+    let mut dependencies = Vec::with_capacity(ctes.len());
+    let mut order = Vec::with_capacity(ctes.len());
+    for (idx, cte) in ctes.iter().enumerate() {
+        let mut referenced = referenced_items(cte, cte_names, normalizer);
+        order.push((idx, referenced.remove(&idx)));
+        dependencies.push(referenced);
+    }
     // Each position takes the first item from there on whose dependencies are
     // all placed, swapping it with the item that held the position.
-    let mut order: Vec<usize> = (0..ctes.len()).collect();
     for position in 0..order.len() {
         let Some(found) = (position..order.len())
-            .find(|&candidate| dependencies[order[candidate]].is_empty())
+            .find(|&candidate| dependencies[order[candidate].0].is_empty())
         else {
             return not_impl_err!(
                 "mutual recursion between WITH items is not implemented"
             );
         };
         order.swap(position, found);
-        let placed = order[position];
-        for &later in &order[position + 1..] {
+        let placed = order[position].0;
+        for &(later, _) in &order[position + 1..] {
             dependencies[later].remove(&placed);
         }
     }
     Ok(order)
-}
-
-/// Whether the query of the WITH item at `idx` names the item itself, as
-/// PostgreSQL's `makeDependencyGraph` finds a recursive reference.
-fn references_item(
-    cte: &Cte,
-    idx: usize,
-    cte_names: &[String],
-    normalizer: &IdentNormalizer,
-) -> bool {
-    referenced_items(cte, cte_names, normalizer).contains(&idx)
 }
 
 /// The positions in its WITH list of the items `cte`'s query names by bare

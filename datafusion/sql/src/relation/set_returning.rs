@@ -289,6 +289,7 @@ impl SqlToRel<'_> {
             let args = self.plan_table_function_args(
                 &name_parts,
                 call.args,
+                variadic,
                 &local_argument_schema,
                 planner_context,
             )?;

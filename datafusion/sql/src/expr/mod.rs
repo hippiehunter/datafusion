@@ -62,6 +62,7 @@ pub use function::scalar_subquery_ordering;
 pub(crate) mod grouping_set;
 mod identifier;
 pub use identifier::missing_from_entry_refusal;
+pub(crate) mod oracle_keep;
 mod order_by;
 pub(crate) use order_by::PositionClause;
 mod sql_json;
@@ -1655,6 +1656,7 @@ impl SqlToRel<'_> {
             SQLExpr::Function(function) => {
                 self.sql_function_to_expr(function, schema, planner_context)
             }
+            SQLExpr::OracleKeep { .. } => self.oracle_keep(sql, schema, planner_context),
 
             SQLExpr::Rollup(exprs, _) => {
                 self.sql_rollup_to_expr(exprs, schema, planner_context)
@@ -2608,6 +2610,18 @@ impl SqlToRel<'_> {
             }
             _ => self.sql_expr_to_logical_expr(expr, schema, planner_context)?,
         };
+        if let Some(CastFormat::DefaultOnConversionError(default)) = format {
+            let target = self.written_cast_target(data_type)?;
+            let default =
+                self.sql_expr_to_logical_expr(default.as_ref(), schema, planner_context)?;
+            return self.context_provider.plan_conversion_default(
+                "cast",
+                Some(target),
+                vec![expr],
+                default,
+                schema,
+            );
+        }
         self.finish_cast_expr(expr, data_type, cast_kind.clone(), format.cloned(), schema)
     }
 
