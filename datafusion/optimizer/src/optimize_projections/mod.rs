@@ -25,14 +25,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::{
-    Column, DFSchema, HashMap, JoinType, Result, assert_eq_or_internal_err,
+    Column, DFSchema, FUNCTION_CALL_ROW_METADATA_KEY, HashMap, JoinType, Result,
+    assert_eq_or_internal_err,
     get_required_group_by_exprs_indices, internal_datafusion_err, internal_err,
     is_junk_column_metadata,
 };
 use datafusion_expr::expr::Alias;
 use datafusion_expr::{
-    Aggregate, Distinct, EmptyRelation, Expr, Projection, Unnest, Window,
-    logical_plan::LogicalPlan,
+    Aggregate, BinaryExpr, Distinct, EmptyRelation, Expr, Operator, Projection, Unnest,
+    Window, logical_plan::LogicalPlan,
 };
 
 use crate::optimize_projections::required_indices::RequiredIndices;
@@ -57,6 +58,11 @@ use datafusion_common::tree_node::{
 /// The rule analyzes the input logical plan, determines the necessary column
 /// indices, and then removes any unnecessary columns. It also removes any
 /// unnecessary projections from the plan tree.
+///
+/// A column that a volatile function computes is never unnecessary: as in
+/// PostgreSQL, `SELECT count(*) FROM (SELECT f(x) FROM t)` calls a volatile
+/// `f` for each row of `t`, and a function called in FROM runs whatever its
+/// volatility.
 ///
 /// ## Schema, Field Properties, and Metadata Handling
 ///
@@ -143,6 +149,8 @@ fn optimize_projections(
             // query level, which reads it whether or not a parent names it.
             let indices = indices.append(&junk_positions(&proj.schema));
             return merge_consecutive_projections(proj)?.transform_data(|proj| {
+                let unread_calls = unread_call_positions(&proj, &indices);
+                let indices = indices.append(&unread_calls);
                 rewrite_projection_given_requirements(proj, config, &indices)
             });
         }
@@ -180,8 +188,26 @@ fn optimize_projections(
 
             // Only use the absolutely necessary aggregate expressions required
             // by the parent:
-            let new_aggr_expr = aggregate_reqs.get_at_indices(&aggregate.aggr_expr);
+            let volatile_aggregates = aggregate
+                .aggr_expr
+                .iter()
+                .enumerate()
+                .filter(|(_, expr)| expr.is_volatile())
+                .map(|(position, _)| position)
+                .collect::<Vec<_>>();
+            let mut new_aggr_expr = aggregate_reqs
+                .append(&volatile_aggregates)
+                .get_at_indices(&aggregate.aggr_expr);
             let new_dependents = dependent_reqs.get_at_indices(&aggregate.dependents);
+
+            // The one row of an aggregation nothing reads needs no input,
+            // unless computing the input is what the query is for.
+            if new_group_bys.is_empty()
+                && new_aggr_expr.is_empty()
+                && runs_unread_calls(&aggregate.input)?
+            {
+                new_aggr_expr.extend(aggregate.aggr_expr.first().cloned());
+            }
 
             if new_group_bys.is_empty() && new_aggr_expr.is_empty() {
                 // Global aggregation with no aggregate functions always produces 1 row and no columns.
@@ -557,6 +583,10 @@ fn merge_consecutive_projections(proj: Projection) -> Result<Transformed<Project
         return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
     }
 
+    if merging_loses_a_call(&expr, prev_projection) {
+        return Projection::try_new_with_schema(expr, input, schema).map(Transformed::no);
+    }
+
     // A fast path: if the previous projection is same as the current projection
     // we can directly remove the current projection and return child projection.
     if prev_projection.expr == expr {
@@ -863,6 +893,94 @@ fn junk_positions(schema: &DFSchema) -> Vec<usize> {
         .collect()
 }
 
+/// Whether `input` is the one row a function's call in FROM is computed over.
+fn is_function_call_row(input: &LogicalPlan) -> bool {
+    matches!(input, LogicalPlan::EmptyRelation(row)
+        if row.schema.metadata().contains_key(FUNCTION_CALL_ROW_METADATA_KEY))
+}
+
+/// Whether `expr`, computed over `input`, holds a call that runs whether or not
+/// anything reads its value: a volatile one, or any call made in FROM.
+fn runs_unread(expr: &Expr, input: &LogicalPlan) -> bool {
+    expr.is_volatile()
+        || (is_function_call_row(input)
+            && expr
+                .exists(|expr| Ok(matches!(expr, Expr::ScalarFunction(_))))
+                .expect("exists closure is infallible"))
+}
+
+/// Positions of the expressions of `proj` that are not among `read` and
+/// [run unread](runs_unread).
+fn unread_call_positions(proj: &Projection, read: &RequiredIndices) -> Vec<usize> {
+    let read = read.indices();
+    proj.expr
+        .iter()
+        .enumerate()
+        .filter(|(position, expr)| {
+            !read.contains(position) && runs_unread(expr, &proj.input)
+        })
+        .map(|(position, _)| position)
+        .collect()
+}
+
+/// Whether computing `plan` runs a call that no reader of its rows asks for.
+fn runs_unread_calls(plan: &LogicalPlan) -> Result<bool> {
+    let mut runs = false;
+    plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            runs |= match node {
+                LogicalPlan::Projection(proj) => runs_unread(expr, &proj.input),
+                _ => expr.is_volatile(),
+            };
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(if runs {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(runs)
+}
+
+/// Whether merging the projection `exprs` into `lower`, the one below it, loses
+/// a call `lower` [runs unread](runs_unread): nothing in `exprs` reads its
+/// column, or only an operand that is not evaluated for every row does.
+fn merging_loses_a_call(exprs: &[Expr], lower: &Projection) -> bool {
+    lower.expr.iter().enumerate().any(|(position, call)| {
+        runs_unread(call, &lower.input)
+            && !exprs
+                .iter()
+                .any(|expr| always_reads(expr, &lower.schema, position))
+    })
+}
+
+/// Whether evaluating `expr` always reads the column at `position` of `schema`.
+fn always_reads(expr: &Expr, schema: &DFSchema, position: usize) -> bool {
+    let mut reads = false;
+    expr.apply(|node| {
+        Ok(match node {
+            Expr::Case(_)
+            | Expr::BinaryExpr(BinaryExpr {
+                op: Operator::And | Operator::Or,
+                ..
+            }) => TreeNodeRecursion::Jump,
+            Expr::ScalarFunction(call) if call.func.short_circuits() => {
+                TreeNodeRecursion::Jump
+            }
+            Expr::Column(column)
+                if schema.maybe_index_of_column(column) == Some(position) =>
+            {
+                reads = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })
+    .expect("apply closure is infallible");
+    reads
+}
+
 /// Adds a projection on top of a logical plan if doing so reduces the number
 /// of columns for the parent operator.
 ///
@@ -1082,14 +1200,14 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::metadata::FieldMetadata;
     use datafusion_common::{
-        Column, DFSchema, DFSchemaRef, JUNK_COLUMN_METADATA_KEY, JoinType, Result,
-        TableReference,
+        Column, DFSchema, DFSchemaRef, FUNCTION_CALL_ROW_METADATA_KEY,
+        JUNK_COLUMN_METADATA_KEY, JoinType, Result, ScalarValue, TableReference,
     };
     use datafusion_expr::ExprFunctionExt;
     use datafusion_expr::{
-        BinaryExpr, Expr, Extension, Like, LogicalPlan, Operator, Projection,
-        UserDefinedLogicalNodeCore, WindowFunctionDefinition, binary_expr,
-        build_join_schema,
+        BinaryExpr, ColumnarValue, EmptyRelation, Expr, Extension, Like, LogicalPlan,
+        Operator, Projection, UserDefinedLogicalNodeCore, Volatility,
+        WindowFunctionDefinition, binary_expr, build_join_schema, create_udf,
         builder::table_scan_with_filters,
         col,
         expr::{self, Cast},
@@ -1216,6 +1334,99 @@ mod tests {
         };
         assert!(!has_junk(&output.schema));
         assert!(has_junk(output.input.schema()));
+        Ok(())
+    }
+
+    /// A call of a function of `volatility` that takes no argument.
+    fn call(volatility: Volatility) -> Expr {
+        create_udf(
+            "f",
+            vec![],
+            DataType::Int32,
+            volatility,
+            Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(1))))),
+        )
+        .call(vec![])
+    }
+
+    /// `SELECT count(*) FROM (SELECT <select> FROM test) q`
+    fn counted(select: Vec<Expr>) -> Result<LogicalPlan> {
+        LogicalPlanBuilder::from(test_table_scan()?)
+            .project(select)?
+            .alias("q")?
+            .aggregate(Vec::<Expr>::new(), vec![count(lit(1))])?
+            .build()
+    }
+
+    #[test]
+    fn a_volatile_call_that_nothing_reads_is_computed() -> Result<()> {
+        let plan = counted(vec![col("test.a"), call(Volatility::Volatile).alias("v")])?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Aggregate: groupBy=[[]], aggr=[[count(Int32(1))]]
+          SubqueryAlias: q
+            Projection:
+              Projection: f() AS v
+                TableScan: test projection=[]
+        "
+        )
+    }
+
+    #[test]
+    fn a_stable_call_that_nothing_reads_is_not_computed() -> Result<()> {
+        let plan = counted(vec![call(Volatility::Stable).alias("v")])?;
+        let optimized = optimize(plan)?;
+        assert!(!optimized.display_indent().to_string().contains("f()"));
+        Ok(())
+    }
+
+    #[test]
+    fn every_call_in_from_is_computed() -> Result<()> {
+        let mark = HashMap::from([(
+            FUNCTION_CALL_ROW_METADATA_KEY.to_string(),
+            "true".to_string(),
+        )]);
+        let row = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: true,
+            schema: Arc::new(DFSchema::new_with_metadata(vec![], mark)?),
+        });
+        let plan = LogicalPlanBuilder::from(row)
+            .project(vec![call(Volatility::Stable).alias("v")])?
+            .alias("q")?
+            .project(vec![lit(5)])?
+            .build()?;
+        let optimized = optimize(plan)?.display_indent().to_string();
+        assert_eq!(optimized.matches("f()").count(), 1, "{optimized}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_volatile_call_read_only_by_a_case_stays_below_it() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("test.a"), call(Volatility::Volatile).alias("v")])?
+            .project(vec![
+                when(col("test.a").gt(lit(1)), col("v")).otherwise(lit(0))?,
+            ])?
+            .build()?;
+        let optimized = optimize(plan)?.display_indent().to_string();
+        assert!(optimized.contains("Projection: test.a, f() AS v"), "{optimized}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_input_of_an_aggregation_nothing_reads_is_computed_for_its_calls() -> Result<()>
+    {
+        for (volatility, computed) in [(Volatility::Volatile, 1), (Volatility::Stable, 0)]
+        {
+            let plan =
+                LogicalPlanBuilder::from(counted(vec![call(volatility).alias("v")])?)
+                    .alias("w")?
+                    .project(vec![lit(5)])?
+                    .build()?;
+            let optimized = optimize(plan)?.display_indent().to_string();
+            assert_eq!(optimized.matches("f()").count(), computed, "{optimized}");
+        }
         Ok(())
     }
 

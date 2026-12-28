@@ -105,6 +105,10 @@ pub fn is_junk_column_metadata(metadata: &HashMap<String, String>) -> bool {
         .is_some_and(|value| value == "true")
 }
 
+/// Schema metadata key marking the one row that a function's call in FROM is
+/// computed over. The call runs whether or not anything reads its value.
+pub const FUNCTION_CALL_ROW_METADATA_KEY: &str = "gantry.function_call_row";
+
 impl JoinType {
     pub fn is_outer(self) -> bool {
         self == JoinType::Left || self == JoinType::Right || self == JoinType::Full
