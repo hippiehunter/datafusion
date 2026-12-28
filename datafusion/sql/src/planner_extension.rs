@@ -1661,6 +1661,14 @@ pub trait ContextProvider {
         Ok(None)
     }
 
+    /// The name [`Self::get_function_meta`], [`Self::get_aggregate_meta`] and
+    /// [`Self::get_window_meta`] are asked for a call written with the name
+    /// `name_parts` (each part as the identifier folding read it). A part can
+    /// hold a dot, so a registry that joins them decides how.
+    fn function_key(&self, name_parts: &[String]) -> String {
+        name_parts.join(".")
+    }
+
     /// Whether a call written with the name `name_parts` (each part as the
     /// identifier folding read it, a quoted part as written) may resolve to
     /// a function at all. A dialect whose object names are not the engine's

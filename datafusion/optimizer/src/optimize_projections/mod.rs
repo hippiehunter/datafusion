@@ -25,7 +25,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::{
-    Column, DFSchema, FUNCTION_CALL_ROW_METADATA_KEY, HashMap, JoinType, Result,
+    COMPUTED_WHEN_READ_METADATA_KEY, Column, DFSchema, FUNCTION_CALL_ROW_METADATA_KEY,
+    HashMap, JoinType, Result,
     assert_eq_or_internal_err,
     get_required_group_by_exprs_indices, internal_datafusion_err, internal_err,
     is_junk_column_metadata,
@@ -899,9 +900,21 @@ fn is_function_call_row(input: &LogicalPlan) -> bool {
         if row.schema.metadata().contains_key(FUNCTION_CALL_ROW_METADATA_KEY))
 }
 
+/// Whether `expr` is computed when something reads its value and not otherwise,
+/// whatever it calls.
+fn is_computed_when_read(expr: &Expr) -> bool {
+    matches!(expr, Expr::Alias(alias)
+        if alias.metadata.as_ref().is_some_and(|metadata| {
+            metadata.inner().contains_key(COMPUTED_WHEN_READ_METADATA_KEY)
+        }))
+}
+
 /// Whether `expr`, computed over `input`, holds a call that runs whether or not
 /// anything reads its value: a volatile one, or any call made in FROM.
 fn runs_unread(expr: &Expr, input: &LogicalPlan) -> bool {
+    if is_computed_when_read(expr) {
+        return false;
+    }
     expr.is_volatile()
         || (is_function_call_row(input)
             && expr
@@ -1200,7 +1213,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::metadata::FieldMetadata;
     use datafusion_common::{
-        Column, DFSchema, DFSchemaRef, FUNCTION_CALL_ROW_METADATA_KEY,
+        COMPUTED_WHEN_READ_METADATA_KEY, Column, DFSchema, DFSchemaRef, FUNCTION_CALL_ROW_METADATA_KEY,
         JUNK_COLUMN_METADATA_KEY, JoinType, Result, ScalarValue, TableReference,
     };
     use datafusion_expr::ExprFunctionExt;
@@ -1371,6 +1384,30 @@ mod tests {
                 TableScan: test projection=[]
         "
         )
+    }
+
+    #[test]
+    fn a_volatile_virtual_column_is_computed_only_when_it_is_read() -> Result<()> {
+        let virtual_column = || {
+            call(Volatility::Volatile).alias_with_metadata(
+                "v",
+                Some(FieldMetadata::from(HashMap::from([(
+                    COMPUTED_WHEN_READ_METADATA_KEY.to_string(),
+                    "true".to_string(),
+                )]))),
+            )
+        };
+        let unread = counted(vec![col("test.a"), virtual_column()])?;
+        let optimized = optimize(unread)?.display_indent().to_string();
+        assert!(!optimized.contains("f()"), "{optimized}");
+
+        let read = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![col("test.a"), virtual_column()])?
+            .project(vec![col("v")])?
+            .build()?;
+        let optimized = optimize(read)?.display_indent().to_string();
+        assert!(optimized.contains("f()"), "{optimized}");
+        Ok(())
     }
 
     #[test]

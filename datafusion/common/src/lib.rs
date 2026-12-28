@@ -90,7 +90,7 @@ pub use functional_dependencies::{
 };
 use hashbrown::DefaultHashBuilder;
 pub use join_type::{
-    FUNCTION_CALL_ROW_METADATA_KEY,
+    COMPUTED_WHEN_READ_METADATA_KEY, FUNCTION_CALL_ROW_METADATA_KEY,
     JUNK_COLUMN_METADATA_KEY, JUNK_RELATION_METADATA_KEY, JUNK_SOURCE_COLUMN_METADATA_KEY,
     JoinConstraint, JoinSide, JoinType, is_junk_column_metadata,
 };

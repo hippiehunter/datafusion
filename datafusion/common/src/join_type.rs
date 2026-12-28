@@ -109,6 +109,10 @@ pub fn is_junk_column_metadata(metadata: &HashMap<String, String>) -> bool {
 /// computed over. The call runs whether or not anything reads its value.
 pub const FUNCTION_CALL_ROW_METADATA_KEY: &str = "gantry.function_call_row";
 
+/// Metadata key of an aliased expression that is computed when something reads
+/// its value and not otherwise, whatever it calls: a relation's virtual column.
+pub const COMPUTED_WHEN_READ_METADATA_KEY: &str = "gantry.computed_when_read";
+
 impl JoinType {
     pub fn is_outer(self) -> bool {
         self == JoinType::Left || self == JoinType::Right || self == JoinType::Full

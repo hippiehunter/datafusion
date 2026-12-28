@@ -471,7 +471,7 @@ impl SqlToRel<'_> {
     /// Apply the same configured folding to every component of a qualified name.
     fn normalized_function_name(&self, name: &ObjectName) -> Result<String> {
         self.normalized_function_name_parts(name)
-            .map(|parts| parts.join("."))
+            .map(|parts| self.context_provider.function_key(&parts))
     }
 
     /// Each part of a function's name as the configured folding reads it: a
@@ -713,7 +713,7 @@ impl SqlToRel<'_> {
         let is_function_window = over.is_some();
         let call_span = crate::utils::convert_parser_span(object_name.0[0].span());
         let name_parts = self.normalized_function_name_parts(object_name)?;
-        let name = name_parts.join(".");
+        let name = self.context_provider.function_key(&name_parts);
         let normal_form_args = unicode_normal_form_args(&name, args);
         let args = normal_form_args.as_deref().unwrap_or(args);
         let variadic = crate::utils::writes_variadic(args)?;
@@ -1909,7 +1909,7 @@ impl SqlToRel<'_> {
         if let Some(written) = written {
             return self.plan_written_named_call(Expr::ScalarFunction(inner), &written);
         }
-        let name = name_parts.join(".");
+        let name = self.context_provider.function_key(name_parts);
         if name.eq_ignore_ascii_case(inner.name()) {
             return Ok(Expr::ScalarFunction(inner));
         }
@@ -2580,7 +2580,7 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         mut definition: Option<&mut FunctionRelationCall>,
     ) -> Result<Expr> {
-        let name = name_parts.join(".");
+        let name = self.context_provider.function_key(name_parts);
         let name = name.as_str();
         let mut calls = Vec::new();
         let args = args
@@ -2913,7 +2913,7 @@ mod scalar_subquery_aggregate_tests {
             if !self.owns_missing_functions {
                 return Ok(None);
             }
-            let name = name_parts.join(".");
+            let name = self.context_provider.function_key(name_parts);
             let types = args()?
                 .iter()
                 .map(|argument| {
