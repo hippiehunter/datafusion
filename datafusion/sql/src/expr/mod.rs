@@ -3027,29 +3027,19 @@ impl SqlToRel<'_> {
             planner_context,
         )?;
         // Consecutive subscripts form one run, which PostgreSQL applies to
-        // the value at once; a parenthesized `(a[1:2])[1]` is two runs.
+        // the value at once; a parenthesized `(a[1:2])[1]` is two runs. A
+        // subscript in brackets is a subscript whatever is written in it, a
+        // quoted literal included: a field is written with a dot.
         let mut accesses = Vec::with_capacity(access_chain.len());
         for access in access_chain {
             let subscript = match access {
-                AccessExpr::Subscript(Subscript::Index { index, .. }) => match index {
-                    // A quoted name is a named field access.
-                    SQLExpr::Value(ValueWithSpan {
-                        value: Value::SingleQuotedString(s) | Value::DoubleQuotedString(s),
-                        span: _,
-                    }) => {
-                        accesses.push(ChainAccess::Field(
-                            GetFieldAccess::NamedStructField {
-                                name: ScalarValue::from(s.clone()),
-                            },
-                        ));
-                        continue;
-                    }
-                    _ => SubscriptStep::Index(self.sql_expr_to_logical_expr(
+                AccessExpr::Subscript(Subscript::Index { index, .. }) => {
+                    SubscriptStep::Index(self.sql_expr_to_logical_expr(
                         index,
                         schema,
                         planner_context,
-                    )?),
-                },
+                    )?)
+                }
                 AccessExpr::Subscript(Subscript::Slice {
                     lower_bound,
                     upper_bound,
