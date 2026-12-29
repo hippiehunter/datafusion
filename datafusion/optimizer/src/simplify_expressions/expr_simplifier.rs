@@ -1727,7 +1727,9 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                 left,
                 op: op @ (RegexMatch | RegexNotMatch | RegexIMatch | RegexNotIMatch),
                 right,
-            }) => Transformed::yes(simplify_regex_expr(left, op, right)?),
+            }) if info.equals_as_written(&left) => {
+                Transformed::yes(simplify_regex_expr(left, op, right)?)
+            }
 
             // Rules for Like
             Expr::Like(like) => {
@@ -1779,7 +1781,8 @@ impl<S: SimplifyInfo> TreeNodeRewriter for Simplifier<'_, S> {
                             Some(pattern_str)
                                 if !like.case_insensitive
                                     && !pattern_str
-                                        .contains(['%', '_', escape_char].as_ref()) =>
+                                        .contains(['%', '_', escape_char].as_ref())
+                                    && info.equals_as_written(&like.expr) =>
                             {
                                 // If the pattern does not contain any wildcards, we can simplify the like expression to an equality expression
                                 // TODO: handle escape characters

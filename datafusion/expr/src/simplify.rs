@@ -49,6 +49,15 @@ pub trait SimplifyInfo {
     fn unwraps_cast(&self, _operand: &Expr, _cast: &FieldRef) -> bool {
         true
     }
+
+    /// Whether `value` equals exactly the text it is written as, so that a
+    /// match of it with a pattern that has no wildcards may be rewritten as
+    /// that equality. A type system whose equality leaves out characters that
+    /// a pattern matches, as SQL's `character(n)` leaves out trailing blanks,
+    /// answers false for a value of that type.
+    fn equals_as_written(&self, _value: &Expr) -> bool {
+        true
+    }
 }
 
 /// Provides simplification information based on DFSchema and
