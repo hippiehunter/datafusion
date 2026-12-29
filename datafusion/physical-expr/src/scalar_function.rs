@@ -339,13 +339,16 @@ impl PhysicalExpr for ScalarFunctionExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(ScalarFunctionExpr::new(
-            &self.name,
-            Arc::clone(&self.fun),
-            children,
-            Arc::clone(&self.return_field),
-            Arc::clone(&self.config_options),
-        )))
+        Ok(Arc::new(
+            ScalarFunctionExpr::new(
+                &self.name,
+                Arc::clone(&self.fun),
+                children,
+                Arc::clone(&self.return_field),
+                Arc::clone(&self.config_options),
+            )
+            .with_session(self.session.clone()),
+        ))
     }
 
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
@@ -470,5 +473,43 @@ mod tests {
         assert!(!stable_expr.is_volatile_node());
         let stable_arc: Arc<dyn PhysicalExpr> = Arc::new(stable_expr);
         assert!(!is_volatile(&stable_arc));
+    }
+
+    #[derive(Debug)]
+    struct Session;
+
+    impl SessionProvider for Session {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    #[test]
+    fn a_call_rebuilt_over_new_children_keeps_its_session() {
+        let udf = Arc::new(ScalarUDF::from(MockScalarUDF {
+            signature: Signature::uniform(1, vec![DataType::Float32], Volatility::Stable),
+        }));
+        let schema = Schema::new(vec![Field::new("a", DataType::Float32, false)]);
+        let column = Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+        let call = ScalarFunctionExpr::try_new(
+            udf,
+            vec![Arc::clone(&column)],
+            &schema,
+            Arc::new(ConfigOptions::new()),
+        )
+        .unwrap()
+        .with_session(Some(Arc::new(Session)));
+
+        let rebuilt = Arc::new(call).with_new_children(vec![column]).unwrap();
+
+        let rebuilt = rebuilt
+            .as_any()
+            .downcast_ref::<ScalarFunctionExpr>()
+            .unwrap();
+        assert!(
+            rebuilt
+                .session()
+                .is_some_and(|s| s.as_any().is::<Session>())
+        );
     }
 }
