@@ -591,13 +591,25 @@ impl SqlToRel<'_> {
         // This ensures columns get unique names even if the SELECT has duplicate literals
         // (e.g., SELECT 1, 0, 1 with aliases (n, a, b) becomes SELECT 1 AS n, 0 AS a, 1 AS b).
         // Planned as written, the term keeps the names it wrote.
-        let static_plan = if column_aliases.is_empty() || as_written {
-            self.set_expr_to_plan_ref(left_expr, planner_context)?
+        let aliased;
+        let static_term = if column_aliases.is_empty() || as_written {
+            left_expr
         } else {
-            let aliased = self
+            aliased = self
                 .inject_column_aliases_into_set_expr(left_expr.clone(), &column_aliases)?;
-            self.set_expr_to_plan_ref(&aliased, planner_context)?
+            &aliased
         };
+        // The work table has an untyped constant of the static term as the
+        // text it is alone. The UNION of the two terms resolves it by the type
+        // of the other term's column, so that operand keeps it untyped.
+        let mut untyped_operand = None;
+        if selects_untyped_constant(static_term) {
+            let before_static_term = planner_context.clone();
+            let operand = self.set_operation_input(static_term, planner_context)?;
+            untyped_operand = Some(self.context_provider.plan_recursive_seed(operand)?);
+            *planner_context = before_static_term;
+        }
+        let static_plan = self.set_expr_to_plan_ref(static_term, planner_context)?;
         // A decimal carrier sized for the seed expression need not hold a
         // column of the expression's SQL type. Settle the latter before
         // planning any reference to the work table, including SEARCH/CYCLE.
@@ -747,7 +759,7 @@ impl SqlToRel<'_> {
             let selected = (search_or_cycle && !as_written).then(|| recursive_plan.clone());
             let settled = match self.context_provider.plan_recursive_union(
                 cte_name,
-                &seed,
+                untyped_operand.as_ref().unwrap_or(&seed),
                 recursive_plan,
             )? {
                 RecursiveUnion::Settled(term) => term,
@@ -760,6 +772,7 @@ impl SqlToRel<'_> {
                         );
                     }
                     seed = columns;
+                    untyped_operand = None;
                     *planner_context = before_extension.clone();
                     (static_plan, work_table_schema, read_as) =
                         extended(&seed, columns_of(&seed)?, planner_context)?;
@@ -1474,8 +1487,8 @@ fn check_clause_columns(
     Ok(())
 }
 
-/// Whether a CYCLE mark constant has PostgreSQL's `unknown` type: a string
-/// literal no type names, or NULL.
+/// Whether a constant has PostgreSQL's `unknown` type: a string literal no
+/// type names, or NULL.
 fn is_untyped_constant(constant: &SQLExpr) -> bool {
     match constant {
         SQLExpr::Value(value) => matches!(
@@ -1487,6 +1500,23 @@ fn is_untyped_constant(constant: &SQLExpr) -> bool {
                 | Value::NationalStringLiteral(_)
                 | Value::Null
         ),
+        _ => false,
+    }
+}
+
+/// Whether the select list of `operand`, a term of a recursive query, has an
+/// untyped constant that the UNION of the two terms gives its type. Within a
+/// set operation or VALUES the constant has got one already.
+fn selects_untyped_constant(operand: &SetExpr) -> bool {
+    match operand {
+        SetExpr::Select(select) => select.projection.iter().any(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }
+                    if is_untyped_constant(expr)
+            )
+        }),
+        SetExpr::Query(query) => selects_untyped_constant(query.body.as_ref()),
         _ => false,
     }
 }

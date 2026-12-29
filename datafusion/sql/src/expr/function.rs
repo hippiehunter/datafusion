@@ -2920,7 +2920,7 @@ mod scalar_subquery_aggregate_tests {
             if !self.owns_missing_functions {
                 return Ok(None);
             }
-            let name = self.context_provider.function_key(name_parts);
+            let name = self.function_key(name_parts);
             let types = args()?
                 .iter()
                 .map(|argument| {
