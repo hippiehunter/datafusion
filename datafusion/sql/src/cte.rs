@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::ast_walk::Walk;
 use crate::definition_plan::{CteCycle, CteItem, CteReference, CteSearch, WithQuery};
-use crate::planner::{IdentNormalizer, PlannerContext, SqlToRel};
+use crate::planner::{IdentNormalizer, PlannerContext, RecursiveUnion, SqlToRel};
 use crate::rule_action::WriteUnderWith;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -40,7 +40,7 @@ use datafusion_expr::type_coercion::other::get_coerce_type_for_case_expression;
 use datafusion_expr::utils::SYSTEM_COLUMN_METADATA_KEY;
 use datafusion_expr::{
     Distinct, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection,
-    UserDefinedLogicalNodeCore, recursive_term_type_settles,
+    UserDefinedLogicalNodeCore,
 };
 use sqlparser::ast::{
     AccessExpr, Array, AstBox as SQLBox, AttachedToken, BinaryOperator, CastKind, Cte,
@@ -601,9 +601,7 @@ impl SqlToRel<'_> {
         // A decimal carrier sized for the seed expression need not hold a
         // column of the expression's SQL type. Settle the latter before
         // planning any reference to the work table, including SEARCH/CYCLE.
-        let static_plan = self
-            .context_provider
-            .plan_recursive_term(static_plan, None)?;
+        let mut seed = self.context_provider.plan_recursive_seed(static_plan)?;
 
         // Since the recursive CTEs include a component that references a
         // table with its name, like the example below:
@@ -630,15 +628,14 @@ impl SqlToRel<'_> {
         // Step 2.1: Create the schema for the work table
         // If column aliases are provided, we need to apply them to the schema
         // so that the recursive term can reference columns by their alias names.
-        let static_columns: SchemaRef = if !column_aliases.is_empty() {
+        let columns_of = |seed: &LogicalPlan| -> Result<SchemaRef> {
+            if column_aliases.is_empty() {
+                return Ok(Arc::clone(seed.schema().inner()));
+            }
             // Create a new schema with aliased column names
-            self.apply_column_aliases_to_schema(
-                static_plan.schema().inner(),
-                &column_aliases,
-            )?
-        } else {
-            Arc::clone(static_plan.schema().inner())
+            self.apply_column_aliases_to_schema(seed.schema().inner(), &column_aliases)
         };
+        let static_columns = columns_of(&seed)?;
         // A SEARCH or CYCLE clause adds its columns to the static term, and so
         // to the work table the recursive term reads.
         let search_cycle = if search_or_cycle {
@@ -658,32 +655,32 @@ impl SqlToRel<'_> {
         };
         // Planned as written, the terms keep the columns they wrote and the
         // item's references read the extended non-recursive term's columns.
-        let (static_plan, work_table_schema, read_as) = match &search_cycle {
-            Some(search_cycle) if as_written => {
-                let extended = self.extend_static_term(
-                    static_plan.clone(),
-                    search_cycle,
-                    planner_context,
-                )?;
-                let work_table_schema = search_cycle.work_table_schema(extended.schema());
-                (static_plan, work_table_schema, Some(extended))
-            }
-            Some(search_cycle) => {
-                let static_plan =
-                    self.extend_static_term(static_plan, search_cycle, planner_context)?;
-                let work_table_schema =
-                    search_cycle.work_table_schema(static_plan.schema());
-                (static_plan, work_table_schema, None)
-            }
-            None => (static_plan, static_columns, None),
+        let extended = |seed: &LogicalPlan,
+                        columns: SchemaRef,
+                        planner_context: &mut PlannerContext|
+         -> Result<(LogicalPlan, SchemaRef, Option<LogicalPlan>)> {
+            let Some(search_cycle) = &search_cycle else {
+                return Ok((seed.clone(), columns, None));
+            };
+            let extended =
+                self.extend_static_term(seed.clone(), search_cycle, planner_context)?;
+            let work_table_schema = search_cycle.work_table_schema(extended.schema());
+            Ok(if as_written {
+                (seed.clone(), work_table_schema, Some(extended))
+            } else {
+                (extended, work_table_schema, None)
+            })
         };
+        let before_extension = planner_context.clone();
+        let (mut static_plan, mut work_table_schema, mut read_as) =
+            extended(&seed, static_columns, planner_context)?;
 
         let name = cte_name.to_string();
-        let mut work_table_schema = work_table_schema;
         // The recursive term may be planned more than once (below), each
         // time from the planning state the first time began with: planning
         // it numbers the placeholders it holds.
-        let before_recursive_term = planner_context.clone();
+        let mut before_recursive_term = planner_context.clone();
+        let mut widenings = 0;
         let recursive_plan = loop {
             // Step 2.2 and 2.3: Create a temporary relation logical plan that will
             // be used as the input to the recursive term: a scan of a table source
@@ -744,9 +741,32 @@ impl SqlToRel<'_> {
                     plan,
                 )));
             }
-            let recursive_plan = self
-                .context_provider
-                .plan_recursive_term(recursive_plan, Some(static_plan.schema()))?;
+            // The columns a SEARCH or CYCLE clause adds come from the work
+            // table row the recursive SELECT reads, so they join its select
+            // list before that is converted.
+            let selected = (search_or_cycle && !as_written).then(|| recursive_plan.clone());
+            let settled = match self.context_provider.plan_recursive_union(
+                cte_name,
+                &seed,
+                recursive_plan,
+            )? {
+                RecursiveUnion::Settled(term) => term,
+                RecursiveUnion::Widened(columns) => {
+                    // Each pass settles a column at least.
+                    widenings += 1;
+                    if widenings > 2 * columns.schema().fields().len() {
+                        return internal_err!(
+                            "the columns of recursive query \"{cte_name}\" do not settle"
+                        );
+                    }
+                    seed = columns;
+                    *planner_context = before_extension.clone();
+                    (static_plan, work_table_schema, read_as) =
+                        extended(&seed, columns_of(&seed)?, planner_context)?;
+                    before_recursive_term = planner_context.clone();
+                    continue;
+                }
+            };
             let recursive_plan = match &search_cycle {
                 Some(search_cycle) => {
                     let reference = union_operand_select(right_expr)
@@ -761,19 +781,34 @@ impl SqlToRel<'_> {
                                 ),
                             )
                         })?;
-                    if as_written {
-                        recursive_plan
-                    } else {
-                        self.extend_recursive_term(
-                            recursive_plan,
-                            &reference,
-                            static_plan.schema(),
-                            search_cycle,
-                            planner_context,
-                        )?
+                    match selected {
+                        None => settled,
+                        Some(selected) => {
+                            let carried = self.carry_work_table_columns(
+                                selected,
+                                &reference,
+                                search_cycle,
+                                planner_context,
+                            )?;
+                            let RecursiveUnion::Settled(carried) = self
+                                .context_provider
+                                .plan_recursive_union(cte_name, &static_plan, carried)?
+                            else {
+                                return internal_err!(
+                                    "the SEARCH or CYCLE columns of recursive query \
+                                     \"{cte_name}\" do not settle"
+                                );
+                            };
+                            self.extend_recursive_term(
+                                carried,
+                                static_plan.schema(),
+                                search_cycle,
+                                planner_context,
+                            )?
+                        }
                     }
                 }
-                None => recursive_plan,
+                None => settled,
             };
 
             // A later step reads the rows the recursive term returned: a column
@@ -935,24 +970,18 @@ impl SqlToRel<'_> {
 
     /// The recursive term as PostgreSQL's `rewriteSearchAndCycle` rewrites it:
     /// the SELECT also returns the added columns of the work table row each
-    /// result row derives from; rows derived from a row that closed a cycle are
+    /// result row derives from (`carried`,
+    /// [`Self::carry_work_table_columns`]); rows derived from a row that closed a cycle are
     /// dropped; the sequence and path grow by the row's search and cycle
     /// columns, and the mark records whether the row's cycle columns were
     /// already on the path.
     fn extend_recursive_term(
         &self,
-        recursive_plan: LogicalPlan,
-        reference: &Ident,
+        carried: LogicalPlan,
         static_schema: &DFSchema,
         search_cycle: &SearchCycle<'_>,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
-        let carried = self.carry_work_table_columns(
-            recursive_plan,
-            reference,
-            search_cycle,
-            planner_context,
-        )?;
         let carried = match &search_cycle.cycle {
             Some(cycle) => {
                 let not_cycle = Expr::Column(Column::from_name(&cycle.mark))
@@ -1511,14 +1540,12 @@ fn renamed(expr: Expr, name: &str) -> Expr {
 }
 
 /// `expr` yielding a value of `target`'s type and type metadata. A record or
-/// path built over it then has the type the non-recursive term built. A value
-/// whose type does not settle on the target is left for the recursive query's
-/// own column type check to report.
+/// path built over it then has the type the non-recursive term built.
 fn aligned_to(expr: Expr, schema: &DFSchema, target: &FieldRef) -> Result<Expr> {
     let (_, field) = expr.to_field(schema)?;
     let same =
         field.data_type() == target.data_type() && field.metadata() == target.metadata();
-    if same || !recursive_term_type_settles(target, &field) {
+    if same {
         return Ok(expr);
     }
     Ok(Expr::Cast(Cast::new_from_field(

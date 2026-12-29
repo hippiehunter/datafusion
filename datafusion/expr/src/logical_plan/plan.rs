@@ -3367,38 +3367,54 @@ fn using_join_key_columns(join: &Join) -> Result<Vec<(Column, Column)>> {
 /// projection carries the join's merged columns: one column of the join itself
 /// ([`TableReference::join`]) per join name, computed by the projection, which
 /// hides every other column of that name. `None` when the projection does not
-/// carry them all.
+/// carry the merged column of a join key. A pair of columns the join compares
+/// by its condition has no key, and its merged column is told by the
+/// projection alone.
 fn merged_using_columns(
     projection: &Projection,
     join: &Join,
 ) -> Result<Option<Vec<UsingColumns>>> {
-    let mut entries = Vec::new();
-    for (l, r) in using_join_key_columns(join)? {
-        let merged = projection.expr.iter().find_map(|expr| match expr {
+    let merged_columns = projection
+        .expr
+        .iter()
+        .filter_map(|expr| match expr {
             Expr::Alias(Alias {
                 relation: Some(relation),
                 name,
                 ..
-            }) if relation.is_join() && *name == l.name => {
+            }) if relation.is_join() => {
                 Some(Column::new(Some(relation.clone()), name))
             }
             _ => None,
-        });
-        let Some(merged) = merged else {
-            return Ok(None);
-        };
-        let hidden = projection
+        })
+        .collect::<Vec<_>>();
+    let copies_of = |merged: &Column| {
+        projection
             .schema
             .iter()
             .filter(|(_, field)| *field.name() == merged.name)
             .map(Column::from)
-            .filter(|column| *column != merged)
-            .collect();
+            .filter(|column| column != merged)
+            .collect::<HashSet<_>>()
+    };
+    let keys = using_join_key_columns(join)?;
+    let mut entries = Vec::with_capacity(merged_columns.len());
+    for (l, r) in &keys {
+        let Some(merged) = merged_columns.iter().find(|merged| merged.name == l.name)
+        else {
+            return Ok(None);
+        };
         entries.push(UsingColumns::with_merged(
-            HashSet::from([l, r]),
-            merged,
-            hidden,
+            HashSet::from([l.clone(), r.clone()]),
+            merged.clone(),
+            copies_of(merged),
         ));
+    }
+    for merged in merged_columns {
+        if keys.iter().all(|(l, _)| l.name != merged.name) {
+            let copies = copies_of(&merged);
+            entries.push(UsingColumns::with_merged(copies.clone(), merged, copies));
+        }
     }
     Ok(Some(entries))
 }
@@ -7715,6 +7731,52 @@ mod tests {
         );
 
         assert!(join(lit(1))?.using_columns().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_using_pair_the_condition_compares_hides_its_copies() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]);
+        let left = table_scan(Some("t1"), &schema, None)?.build()?;
+        let right = table_scan(Some("t2"), &schema, None)?.build()?;
+        let join = Join::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            vec![(col("t1.id"), col("t2.id"))],
+            Some(col("t1.k").lt(col("t2.k"))),
+            JoinType::Inner,
+            JoinConstraint::Using,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let merging = TableReference::join(0, 0);
+        let merged = |name: &str| Column::new(Some(merging.clone()), name);
+        let plan = LogicalPlanBuilder::from(LogicalPlan::Join(join))
+            .project(vec![
+                col("t1.id").alias_qualified(Some(merging.clone()), "id"),
+                col("t1.k").alias_qualified(Some(merging.clone()), "k"),
+                col("t1.id"),
+                col("t1.k"),
+                col("t2.id"),
+                col("t2.k"),
+            ])?
+            .build()?;
+
+        let using = plan.using_columns()?;
+        assert_eq!(using.len(), 2);
+        for (entry, name) in using.iter().zip(["id", "k"]) {
+            assert_eq!(entry.merged, Some(merged(name)));
+            assert_eq!(
+                entry.hidden,
+                HashSet::from([
+                    Column::new(Some("t1"), name),
+                    Column::new(Some("t2"), name),
+                ])
+            );
+        }
+        assert!(ambiguous_column_names(&plan)?.is_empty());
         Ok(())
     }
 

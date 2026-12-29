@@ -61,8 +61,8 @@ use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, DataFusionSqlStateError, NullEquality,
     Result, ScalarValue,
     TableReference, ToDFSchema, UnnestOptions, determined_indices,
-    get_target_functional_dependencies, internal_datafusion_err, is_junk_column_metadata,
-    plan_datafusion_err, plan_err, sqlstate_datafusion_err_with_hint,
+    get_target_functional_dependencies, internal_datafusion_err, internal_err,
+    is_junk_column_metadata, plan_datafusion_err, plan_err,
 };
 use datafusion_expr_common::type_coercion::binary::type_union_resolution;
 
@@ -145,49 +145,6 @@ impl LogicalPlanBuilderOptions {
 pub struct LogicalPlanBuilder {
     plan: Arc<LogicalPlan>,
     options: LogicalPlanBuilderOptions,
-}
-
-/// A declared numeric modifier is part of the work table's type, even if
-/// the declaration is too wide for an Arrow decimal and uses the payload.
-fn numeric_modifier(field: &Field) -> Option<&str> {
-    let metadata = field.metadata();
-    if metadata.get("pg_type")?.as_str() != "numeric" {
-        return None;
-    }
-    metadata
-        .get("pg_type_modifier")
-        .map(String::as_str)
-        .filter(|modifier| *modifier != "-1")
-}
-
-/// Honor numeric precedence before comparison coercion: a decimal may
-/// cover the decimal precision Arrow estimates for a float comparison,
-/// but that does not make the float an exact value.
-fn recursive_common_type(target: &DataType, source: &DataType) -> Option<DataType> {
-    if *source == DataType::Null {
-        return Some(target.clone());
-    }
-    exact_numeric_union(target, source).or_else(|| {
-        if *target == DataType::LargeBinary || *source == DataType::LargeBinary {
-            None
-        } else {
-            comparison_coercion(target, source)
-        }
-    })
-}
-
-/// Whether the recursive term can return this column without changing the
-/// work table's SQL type. UNION keeps a numeric modifier only when both
-/// inputs declare it. Without one, the payload holds every exact value at
-/// its own scale; Arrow's binary/string coercions do not apply to it.
-pub fn recursive_term_type_settles(seed: &Field, step: &Field) -> bool {
-    if let Some(modifier) = numeric_modifier(seed)
-        && numeric_modifier(step) != Some(modifier)
-    {
-        return false;
-    }
-    let (target, source) = (seed.data_type(), step.data_type());
-    target == source || recursive_common_type(target, source).as_ref() == Some(target)
 }
 
 /// Whether a value of `data_type` is accepted by a column of `field_type`
@@ -337,6 +294,8 @@ impl LogicalPlanBuilder {
                 "each UNION query must have the same number of columns"
             );
         }
+        // The planner resolved the columns of the two terms to one type; what
+        // is left to convert is how a value of it is carried.
         for (index, (static_field, recursive_field)) in self
             .plan
             .schema()
@@ -347,24 +306,23 @@ impl LogicalPlanBuilder {
         {
             let static_type = static_field.data_type();
             let recursive_type = recursive_field.data_type();
-            if !recursive_term_type_settles(static_field, recursive_field) {
-                let mismatch = if numeric_modifier(static_field).is_some()
-                    && numeric_modifier(static_field) != numeric_modifier(recursive_field)
-                {
-                    "has a numeric type modifier in non-recursive term but none overall"
-                        .to_string()
-                } else {
-                    let overall = recursive_common_type(static_type, recursive_type)
-                        .unwrap_or_else(|| recursive_type.clone());
-                    format!(
-                        "has type {static_type} in non-recursive term but type {overall} overall"
-                    )
-                };
-                return Err(sqlstate_datafusion_err_with_hint(
-                    "42804",
-                    format!("recursive query \"{name}\" column {} {mismatch}", index + 1),
-                    "Cast the output of the non-recursive term to the correct type.",
-                ));
+            let is_string = |data_type: &DataType| {
+                matches!(
+                    data_type,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                )
+            };
+            let settles = static_type == recursive_type
+                || *recursive_type == DataType::Null
+                || (is_string(static_type) && is_string(recursive_type))
+                || comparison_coercion(static_type, recursive_type).as_ref()
+                    == Some(static_type);
+            if !settles {
+                return internal_err!(
+                    "recursive query \"{name}\" column {} is planned as {static_type} in \
+                     its non-recursive term and as {recursive_type} in its recursive term",
+                    index + 1
+                );
             }
         }
 
@@ -2710,72 +2668,30 @@ mod tests {
     use crate::{col, expr, expr_fn::exists, in_subquery, lit, scalar_subquery};
 
     use crate::test::function_stub::sum;
-    use datafusion_common::{
-        Constraint, DataFusionError, DataFusionSqlStateError, RecursionUnnestOption,
-    };
+    use datafusion_common::{Constraint, DataFusionError, RecursionUnnestOption};
     use insta::assert_snapshot;
 
-    /// A recursive query's column has the type its non-recursive term gives
-    /// it. The exact-numeric payload takes any exact value a recursive term
-    /// returns and an IEEE type any number; neither is taken by a narrower
-    /// type, and the payload does not take an IEEE value.
+    /// The planner settles the columns of a recursive query. A term that still
+    /// returns a wider type is none of its plans, and is not cut to fit.
     #[test]
-    fn a_recursive_term_number_takes_a_type_that_holds_it() {
-        let field = |ty| Field::new("x", ty, true);
-        let payload = field(DataType::LargeBinary);
-        let float = field(DataType::Float64);
-        for ty in [
-            DataType::Int32,
-            DataType::Int64,
-            DataType::Decimal128(20, 4),
-            DataType::Decimal256(76, 35),
-        ] {
-            let exact = field(ty);
-            assert!(recursive_term_type_settles(&payload, &exact));
-            assert!(!recursive_term_type_settles(&exact, &payload));
-            assert!(recursive_term_type_settles(&float, &exact));
-            assert!(!recursive_term_type_settles(&exact, &float));
-        }
-        assert!(recursive_term_type_settles(&float, &payload));
-        for ty in [DataType::Float64, DataType::Utf8, DataType::Binary] {
-            assert!(!recursive_term_type_settles(&payload, &field(ty)));
-        }
-        assert!(!recursive_term_type_settles(
-            &field(DataType::Int32),
-            &field(DataType::Int64)
-        ));
-    }
-
-    /// A recursive term whose type the non-recursive term's does not hold is
-    /// refused as PostgreSQL refuses it: a datatype mismatch, with the cast
-    /// that settles it for a hint.
-    #[test]
-    fn a_recursive_term_of_a_wider_type_is_a_datatype_mismatch() -> Result<()> {
+    fn a_recursive_term_of_a_wider_type_is_not_converted() -> Result<()> {
         let term = |data_type| {
             let schema = Schema::new(vec![Field::new("d", data_type, true)]);
             table_scan(Some("t"), &schema, None)?.build()
         };
-        let Err(refused) = LogicalPlanBuilder::from(term(DataType::Int32)?)
-            .to_recursive_query("w".to_string(), term(DataType::Float64)?, false)
-        else {
-            panic!("an integer column took a double precision value");
+        let recursive = |seed, step| {
+            LogicalPlanBuilder::from(term(seed)?)
+                .to_recursive_query("w".to_string(), term(step)?, false)?
+                .build()
         };
-        let DataFusionError::External(external) = refused.find_root() else {
-            panic!("the refusal is no typed SQLSTATE error: {refused}");
-        };
-        let typed = external
-            .downcast_ref::<DataFusionSqlStateError>()
-            .expect("typed SQLSTATE error");
-        assert_eq!(typed.sqlstate, "42804");
-        assert_eq!(
-            typed.message,
-            "recursive query \"w\" column 1 has type Int32 in non-recursive term \
-             but type Float64 overall"
+        let refused = recursive(DataType::Int32, DataType::Float64);
+        assert!(
+            matches!(&refused, Err(error)
+                if matches!(error.find_root(), DataFusionError::Internal(_))),
+            "{refused:?}"
         );
-        assert_eq!(
-            typed.hint.as_deref(),
-            Some("Cast the output of the non-recursive term to the correct type.")
-        );
+        let carried = recursive(DataType::Utf8, DataType::Utf8View)?;
+        assert_eq!(carried.schema().field(0).data_type(), &DataType::Utf8);
         Ok(())
     }
 

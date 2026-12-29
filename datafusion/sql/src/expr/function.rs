@@ -1903,6 +1903,13 @@ impl SqlToRel<'_> {
             PlannerResult::Planned(expr) => return Ok(expr),
             PlannerResult::Original(args) => args,
         };
+        let args = match self
+            .context_provider
+            .plan_comparing_call(&function, args, schema)?
+        {
+            PlannerResult::Planned(expr) => return Ok(expr),
+            PlannerResult::Original(args) => args,
+        };
         let inner = ScalarFunction::new_udf(function, args);
         self.refuse_mismatched_call(name_parts, &inner, span, schema)?;
 

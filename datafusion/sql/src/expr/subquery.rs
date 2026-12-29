@@ -320,7 +320,7 @@ impl SqlToRel<'_> {
         let expr_obj = self.sql_to_expr_ref(expr, input_schema, planner_context)?;
         refuse_sets(std::slice::from_ref(&expr_obj))?;
 
-        Ok(Expr::InSubquery(InSubquery::new(
+        let membership = InSubquery::new(
             Box::new(expr_obj),
             Subquery {
                 subquery: Arc::new(sub_plan),
@@ -328,7 +328,16 @@ impl SqlToRel<'_> {
                 spans,
             },
             negated,
-        )))
+        );
+        Ok(
+            match self
+                .context_provider
+                .plan_in_subquery(membership, input_schema)?
+            {
+                PlannerResult::Planned(compared) => compared,
+                PlannerResult::Original(membership) => Expr::InSubquery(membership),
+            },
+        )
     }
 
     /// `query`, a sub-select read as one row of `width` columns, as a scalar

@@ -63,11 +63,20 @@ use datafusion_expr::{
     not,
 };
 
+/// What a coerced plan keeps as its query wrote it.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct AsWritten {
+    /// See [`TypeCoercion::keeping_queries_as_written`].
+    queries: bool,
+    /// See [`TypeCoercion::keeping_case_operands_as_written`].
+    case_operands: bool,
+}
+
 /// Performs type coercion by determining the schema
 /// and performing the expression rewrites.
 #[derive(Default, Debug)]
 pub struct TypeCoercion {
-    queries_as_written: bool,
+    as_written: AsWritten,
 }
 
 impl TypeCoercion {
@@ -83,8 +92,20 @@ impl TypeCoercion {
     /// its type: the operator of the comparison says what it reads them as.
     pub fn keeping_queries_as_written() -> Self {
         Self {
-            queries_as_written: true,
+            as_written: AsWritten {
+                queries: true,
+                case_operands: false,
+            },
         }
+    }
+
+    /// This coercion, which also leaves the operand of a `CASE` and the values
+    /// it is compared with as they are where `keep` is set. Each comparison
+    /// has an operator of its own, which says what it reads them as; only a
+    /// `CASE` that is evaluated needs them in one type.
+    pub fn keeping_case_operands_as_written(mut self, keep: bool) -> Self {
+        self.as_written.case_operands = keep;
+        self
     }
 }
 
@@ -117,11 +138,7 @@ impl AnalyzerRule for TypeCoercion {
         // recurse
         let transformed_plan = plan
             .transform_up_with_subqueries(|plan| {
-                analyze_internal(
-                    &empty_schema,
-                    plan,
-                    self.queries_as_written,
-                )
+                analyze_internal(&empty_schema, plan, self.as_written)
             })?
             .data;
 
@@ -136,7 +153,7 @@ impl AnalyzerRule for TypeCoercion {
 fn analyze_internal(
     external_schema: &DFSchema,
     plan: LogicalPlan,
-    queries_as_written: bool,
+    as_written: AsWritten,
 ) -> Result<Transformed<LogicalPlan>> {
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
@@ -162,7 +179,7 @@ fn analyze_internal(
             let right = coerced_over_current_outer_types(
                 Arc::unwrap_or_clone(join.right),
                 join.left.schema(),
-                queries_as_written,
+                as_written,
             )?;
             join.right = Arc::new(right);
             LogicalPlan::Join(join)
@@ -180,7 +197,7 @@ fn analyze_internal(
 
     let plan = match plan {
         LogicalPlan::Dml(dml) => {
-            coerce_conflict_update(dml, queries_as_written)?
+            coerce_conflict_update(dml, as_written)?
                 .update_data(LogicalPlan::Dml)
         }
         other => Transformed::no(other),
@@ -188,7 +205,7 @@ fn analyze_internal(
 
     let mut expr_rewrite = TypeCoercionRewriter {
         schema: &schema,
-        queries_as_written,
+        as_written,
     };
 
     let name_preserver = NamePreserver::new(&plan.data);
@@ -213,14 +230,14 @@ fn analyze_internal(
 /// is compared with the rows of one.
 fn coerce_conflict_update(
     dml: DmlStatement,
-    queries_as_written: bool,
+    as_written: AsWritten,
 ) -> Result<Transformed<DmlStatement>> {
     let Some(rows) = dml.conflict_update_scope()? else {
         return Ok(Transformed::no(dml));
     };
     let mut rewriter = TypeCoercionRewriter {
         schema: &rows,
-        queries_as_written,
+        as_written,
     };
     dml.map_conflict_update(|expr| rewriter.coerce_expr(expr))
 }
@@ -235,7 +252,7 @@ fn coerce_conflict_update(
 fn coerced_over_current_outer_types(
     subquery: LogicalPlan,
     outer: &DFSchema,
-    queries_as_written: bool,
+    as_written: AsWritten,
 ) -> Result<LogicalPlan> {
     let typed = with_current_outer_types(subquery, outer, &mut Vec::new())?;
     if !typed.transformed {
@@ -245,7 +262,7 @@ fn coerced_over_current_outer_types(
     typed
         .data
         .transform_up_with_subqueries(|plan| {
-            analyze_internal(&empty_schema, plan, queries_as_written)
+            analyze_internal(&empty_schema, plan, as_written)
         })
         .map(|coerced| coerced.data)
 }
@@ -338,8 +355,7 @@ fn with_current_outer_types(
 /// Rewrite expressions to apply type coercion.
 pub struct TypeCoercionRewriter<'a> {
     pub(crate) schema: &'a DFSchema,
-    /// See [`TypeCoercion::keeping_queries_as_written`].
-    queries_as_written: bool,
+    as_written: AsWritten,
 }
 
 impl<'a> TypeCoercionRewriter<'a> {
@@ -348,7 +364,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     pub fn new(schema: &'a DFSchema) -> Self {
         Self {
             schema,
-            queries_as_written: false,
+            as_written: AsWritten::default(),
         }
     }
 
@@ -360,7 +376,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     /// the subquery reads, its outer references are typed again and its
     /// operators coerced again over them.
     fn analyze_subquery(&self, subquery: Arc<LogicalPlan>) -> Result<LogicalPlan> {
-        let as_written = self.queries_as_written;
+        let as_written = self.as_written;
         let subquery = coerced_over_current_outer_types(
             Arc::unwrap_or_clone(subquery),
             self.schema,
@@ -376,7 +392,7 @@ impl<'a> TypeCoercionRewriter<'a> {
     pub fn coerce_plan(&mut self, plan: LogicalPlan) -> Result<LogicalPlan> {
         match plan {
             LogicalPlan::Join(join) => self.coerce_join(join),
-            LogicalPlan::Union(union) if self.queries_as_written => {
+            LogicalPlan::Union(union) if self.as_written.queries => {
                 Self::coerce_union_output(union)
             }
             LogicalPlan::Union(union) => Self::coerce_union(union),
@@ -551,7 +567,7 @@ impl TypeCoercionRewriter<'_> {
             outer_ref_columns: subquery.outer_ref_columns,
             spans: subquery.spans,
         };
-        if self.queries_as_written {
+        if self.as_written.queries {
             return Ok((operand, subquery));
         }
         let operand_type = operand.get_type(self.schema)?;
@@ -742,7 +758,11 @@ impl TypeCoercionRewriter<'_> {
                 }
             }
             Expr::Case(case) => {
-                let case = coerce_case_expression(case, self.schema)?;
+                let case = if self.as_written.case_operands && case.expr.is_some() {
+                    coerce_case_results(case, self.schema)?
+                } else {
+                    coerce_case_expression(case, self.schema)?
+                };
                 Ok(Transformed::yes(Expr::Case(case)))
             }
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
@@ -1437,44 +1457,91 @@ fn retype_constructed_empty_arrays(mut case: Case, schema: &DFSchema) -> Result<
     Ok(case)
 }
 
+/// The operands and the results of `case` in the types it evaluates them in.
+/// Given expressions like:
+///
+/// ```text
+/// CASE a1
+///   WHEN a2 THEN b1
+///   WHEN a3 THEN b2
+///   ELSE b3
+/// END
+///
+/// CASE
+///   WHEN x1 THEN b1
+///   WHEN x2 THEN b2
+///   ELSE b3
+/// END
+/// ```
+///
+/// all aN (a1, a2, a3) convert to a common type in the first and all xN (x1,
+/// x2) to boolean in the second ([`coerce_case_conditions`]), and all bN (b1,
+/// b2, b3) to a common type in both ([`coerce_case_results`]).
 fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
-    let case = retype_constructed_empty_arrays(case, schema)?;
-    // Given expressions like:
-    //
-    // CASE a1
-    //   WHEN a2 THEN b1
-    //   WHEN a3 THEN b2
-    //   ELSE b3
-    // END
-    //
-    // or:
-    //
-    // CASE
-    //   WHEN x1 THEN b1
-    //   WHEN x2 THEN b2
-    //   ELSE b3
-    // END
-    //
-    // Then all aN (a1, a2, a3) must be converted to a common data type in the first example
-    // (case-when expression coercion)
-    //
-    // All xN (x1, x2) must be converted to a boolean data type in the second example
-    // (when-boolean expression coercion)
-    //
-    // And all bN (b1, b2, b3) must be converted to a common data type in both examples
-    // (then-else expression coercion)
-    //
-    // If any fail to find and cast to a common/specific data type, will return error
-    //
-    // Note that case-when and when-boolean expression coercions are mutually exclusive
-    // Only one or the other can occur for a case expression, whilst then-else expression coercion will always occur
+    coerce_case_results(coerce_case_conditions(case, schema)?, schema)
+}
 
-    // prepare types
-    let case_type = case
-        .expr
+/// `case` with its operand and the values it is compared with in their common
+/// type, or, without an operand, with its conditions as booleans.
+///
+/// # Errors
+///
+/// When the operand and the values have no common type.
+fn coerce_case_conditions(case: Case, schema: &DFSchema) -> Result<Case> {
+    let Case {
+        expr,
+        when_then_expr,
+        else_expr,
+    } = case;
+    let common = expr
         .as_ref()
-        .map(|expr| expr.get_type(schema))
+        .map(|operand| {
+            let operand_type = operand.get_type(schema)?;
+            let when_types = when_then_expr
+                .iter()
+                .map(|(when, _then)| when.get_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            get_coerce_type_for_case_expression(&when_types, Some(&operand_type))
+                .ok_or_else(|| {
+                    refusal_datafusion_err!("42804",
+                        "Failed to coerce case ({operand_type}) and when ({}) \
+                         to common types in CASE WHEN expression",
+                        when_types.iter().join(", ")
+                    )
+                })
+        })
         .transpose()?;
+    let expr = expr
+        .zip(common.as_ref())
+        .map(|(operand, common)| operand.cast_to(common, schema))
+        .transpose()?
+        .map(Box::new);
+    let condition_type = common.as_ref().unwrap_or(&DataType::Boolean);
+    let when_then_expr = when_then_expr
+        .into_iter()
+        .map(|(when, then)| {
+            let when = when.cast_to(condition_type, schema).map_err(|e| {
+                DataFusionError::Context(
+                    format!(
+                        "WHEN expressions in CASE couldn't be \
+                         converted to common type ({condition_type})"
+                    ),
+                    Box::new(e),
+                )
+            })?;
+            Ok((Box::new(when), then))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Case::new(expr, when_then_expr, else_expr))
+}
+
+/// `case` with its results in their common type.
+///
+/// # Errors
+///
+/// When the results have no common type.
+fn coerce_case_results(case: Case, schema: &DFSchema) -> Result<Case> {
+    let case = retype_constructed_empty_arrays(case, schema)?;
     let then_types = case
         .when_then_expr
         .iter()
@@ -1485,78 +1552,36 @@ fn coerce_case_expression(case: Case, schema: &DFSchema) -> Result<Case> {
         .as_ref()
         .map(|expr| expr.get_type(schema))
         .transpose()?;
-
-    // find common coercible types
-    let case_when_coerce_type = case_type
-        .as_ref()
-        .map(|case_type| {
-            let when_types = case
-                .when_then_expr
-                .iter()
-                .map(|(when, _then)| when.get_type(schema))
-                .collect::<Result<Vec<_>>>()?;
-            let coerced_type =
-                get_coerce_type_for_case_expression(&when_types, Some(case_type));
-            coerced_type.ok_or_else(|| {
+    let common = get_coerce_type_for_case_expression(&then_types, else_type.as_ref())
+        .ok_or_else(|| {
+            if let Some(else_type) = else_type {
                 refusal_datafusion_err!("42804",
-                    "Failed to coerce case ({case_type}) and when ({}) \
+                    "Failed to coerce then ({}) and else ({else_type}) \
                      to common types in CASE WHEN expression",
-                    when_types.iter().join(", ")
+                    then_types.iter().join(", ")
                 )
-            })
-        })
-        .transpose()?;
-    let then_else_coerce_type =
-        get_coerce_type_for_case_expression(&then_types, else_type.as_ref()).ok_or_else(
-            || {
-                if let Some(else_type) = else_type {
-                    refusal_datafusion_err!("42804",
-                        "Failed to coerce then ({}) and else ({else_type}) \
-                         to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                } else {
-                    refusal_datafusion_err!("42804",
-                        "Failed to coerce then ({}) and else (None) \
-                         to common types in CASE WHEN expression",
-                        then_types.iter().join(", ")
-                    )
-                }
-            },
-        )?;
-
-    // do cast if found common coercible types
-    let case_expr = case
-        .expr
-        .zip(case_when_coerce_type.as_ref())
-        .map(|(case_expr, coercible_type)| case_expr.cast_to(coercible_type, schema))
-        .transpose()?
-        .map(Box::new);
-    let when_then = case
-        .when_then_expr
+            } else {
+                refusal_datafusion_err!("42804",
+                    "Failed to coerce then ({}) and else (None) \
+                     to common types in CASE WHEN expression",
+                    then_types.iter().join(", ")
+                )
+            }
+        })?;
+    let Case {
+        expr,
+        when_then_expr,
+        else_expr,
+    } = case;
+    let when_then_expr = when_then_expr
         .into_iter()
-        .map(|(when, then)| {
-            let when_type = case_when_coerce_type.as_ref().unwrap_or(&DataType::Boolean);
-            let when = when.cast_to(when_type, schema).map_err(|e| {
-                DataFusionError::Context(
-                    format!(
-                        "WHEN expressions in CASE couldn't be \
-                         converted to common type ({when_type})"
-                    ),
-                    Box::new(e),
-                )
-            })?;
-            let then = then.cast_to(&then_else_coerce_type, schema)?;
-            Ok((Box::new(when), Box::new(then)))
-        })
+        .map(|(when, then)| Ok((when, Box::new(then.cast_to(&common, schema)?))))
         .collect::<Result<Vec<_>>>()?;
-    let else_expr = case
-        .else_expr
-        .map(|expr| expr.cast_to(&then_else_coerce_type, schema))
+    let else_expr = else_expr
+        .map(|expr| expr.cast_to(&common, schema))
         .transpose()?
         .map(Box::new);
-
-    Ok(Case::new(case_expr, when_then, else_expr))
+    Ok(Case::new(expr, when_then_expr, else_expr))
 }
 
 /// Get a common schema that is compatible with all inputs of UNION.
@@ -3227,6 +3252,60 @@ mod test {
             @"External error: Failed to coerce case (Utf8) and when (Float32, Utf8, Utf8) to common types in CASE WHEN expression"
         );
 
+        Ok(())
+    }
+
+    /// A CASE to be printed keeps its operand and the values it compares it
+    /// with, which have an operator of their own each, and only its results
+    /// take their common type.
+    #[test]
+    fn a_case_kept_as_written_converts_its_results_alone() -> Result<()> {
+        let schema = DFSchema::from_unqualified_fields(
+            vec![
+                Field::new("day", DataType::Date32, true),
+                Field::new(
+                    "instant",
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                    true,
+                ),
+                Field::new("number", DataType::Int32, true),
+                Field::new("wide", DataType::Int64, true),
+            ]
+            .into(),
+            std::collections::HashMap::new(),
+        )?;
+        let case = |operand: Expr| {
+            Expr::Case(Case::new(
+                Some(Box::new(operand)),
+                vec![(Box::new(col("instant")), Box::new(col("number")))],
+                Some(Box::new(col("wide"))),
+            ))
+        };
+        let mut as_written = TypeCoercionRewriter {
+            schema: &schema,
+            as_written: TypeCoercion::keeping_queries_as_written()
+                .keeping_case_operands_as_written(true)
+                .as_written,
+        };
+        let written = as_written.coerce_expr(case(col("day")))?.data;
+        assert_eq!(
+            written,
+            Expr::Case(Case::new(
+                Some(Box::new(col("day"))),
+                vec![(
+                    Box::new(col("instant")),
+                    Box::new(cast(col("number"), DataType::Int64)),
+                )],
+                Some(Box::new(col("wide"))),
+            ))
+        );
+        let evaluated = TypeCoercionRewriter::new(&schema)
+            .coerce_expr(case(col("day")))?
+            .data;
+        let Expr::Case(evaluated) = evaluated else {
+            panic!("a CASE stays one")
+        };
+        assert_ne!(evaluated.expr.as_deref(), Some(&col("day")));
         Ok(())
     }
 

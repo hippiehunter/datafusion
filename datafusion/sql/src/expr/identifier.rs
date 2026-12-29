@@ -1454,6 +1454,19 @@ impl SqlToRel<'_> {
             when_then_expr,
             else_expr,
         };
+        if case.expr.is_some() {
+            case = match self.context_provider.plan_simple_case(case, schema)? {
+                PlannerResult::Planned(planned) => return Ok(planned),
+                PlannerResult::Original(original) => original,
+            };
+        }
+        self.plan_case(case, schema)
+    }
+
+    /// The CASE `case`, its parts planned, as the registered expression
+    /// planners plan it, or as the CASE it is. A host that expands a CASE
+    /// into another plans what it expands it to here.
+    pub fn plan_case(&self, mut case: RawCaseExpr, schema: &DFSchema) -> Result<Expr> {
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_case(case, schema)? {
                 PlannerResult::Planned(planned) => return Ok(planned),

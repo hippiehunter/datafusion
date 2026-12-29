@@ -256,7 +256,11 @@ impl SqlToRel<'_> {
     ///
     /// Each pair of join columns compares as `left.name = right.name` does in
     /// ON. The join's keys are the two operands of that comparison, so a key
-    /// is its column or a conversion of it.
+    /// is its column or a conversion of it. A comparison that equal keys do
+    /// not decide ([`ContextProvider::using_keys_decide`]) is the join's
+    /// condition.
+    ///
+    /// [`ContextProvider::using_keys_decide`]: crate::planner::ContextProvider::using_keys_decide
     ///
     /// The join itself keeps both inputs' columns. The projection placed over
     /// it is the join's column list: one merged column per join name first —
@@ -302,6 +306,7 @@ impl SqlToRel<'_> {
 
         let join_schema = left.schema().join(right.schema())?;
         let mut compared = Vec::with_capacity(keys.len());
+        let mut condition: Option<Expr> = None;
         let mut merged_exprs = Vec::with_capacity(keys.len());
         let mut alias_copies = Vec::new();
         for ((name, l), r) in keys.iter().zip(&left_keys).zip(&right_keys) {
@@ -317,7 +322,17 @@ impl SqlToRel<'_> {
             )?;
             let equality =
                 self.plan_condition_expr(equality, "JOIN/USING", &join_schema)?;
-            compared.push(compared_operands(equality, l, r));
+            if self
+                .context_provider
+                .using_keys_decide([&left_column, &right_column], &join_schema)?
+            {
+                compared.push(compared_operands(equality, l, r));
+            } else {
+                condition = Some(match condition.take() {
+                    Some(condition) => condition.and(equality),
+                    None => equality,
+                });
+            }
             let [left_value, right_value] = self.using_column_values(
                 [left_column.clone(), right_column.clone()],
                 &join_schema,
@@ -365,7 +380,7 @@ impl SqlToRel<'_> {
             Arc::new(left),
             Arc::new(right),
             compared,
-            None,
+            condition,
             join_type,
             LogicalJoinConstraint::Using,
             NullEquality::NullEqualsNothing,
@@ -452,8 +467,8 @@ impl SqlToRel<'_> {
 
 /// The join keys of the USING columns `left` and `right`: the operands their
 /// planned `equality` compares. A comparison planned as anything else than `=`
-/// over one operand of each, such as a call over both, keys the columns, and
-/// the rules that read USING keys give the pair its meaning.
+/// over one operand of each, such as `date` beside `timestamp`, keys the
+/// columns, and the rules that read USING keys give the pair its meaning.
 fn compared_operands(equality: Expr, left: &Column, right: &Column) -> (Expr, Expr) {
     if let Expr::BinaryExpr(BinaryExpr {
         left: left_operand,

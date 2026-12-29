@@ -34,7 +34,8 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::expr::{
-    NullTreatment, Placeholder, QuantifiedSource, SortComparison, WindowReference,
+    InList, InSubquery, NullTreatment, Placeholder, QuantifiedSource, SortComparison,
+    WindowReference,
 };
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::expr_schema::is_type_only_cast_target;
@@ -442,6 +443,16 @@ pub enum LockOfNames {
     /// Oracle's `[[schema.]item.]column`: the clause locks the FROM item
     /// of its level whose column the name is.
     Columns,
+}
+
+/// The recursive term of a recursive query, beside the work table it reads
+/// ([`ContextProvider::plan_recursive_union`]).
+pub enum RecursiveUnion {
+    /// The recursive term, which returns the work table's columns.
+    Settled(LogicalPlan),
+    /// The non-recursive term in the columns the query has. The work table
+    /// takes them, and the recursive term is planned again over it.
+    Widened(LogicalPlan),
 }
 
 /// Provides the `SQL` query planner meta-data about tables and
@@ -957,16 +968,24 @@ pub trait ContextProvider {
         not_impl_err!("TABLE() over the expression {collection} is not supported")
     }
 
-    /// Give a recursive UNION term its SQL output types. The non-recursive
-    /// term (`seed` is `None`) defines the work table before the recursive
-    /// term is planned. The recursive term can resolve unknown constants
-    /// against that schema, but cannot change the work table's column types.
-    fn plan_recursive_term(
+    /// Gantry: the non-recursive term of a recursive query with the SQL
+    /// output types it gives the work table, before a recursive term is
+    /// planned over that.
+    fn plan_recursive_seed(&self, seed: LogicalPlan) -> Result<LogicalPlan> {
+        Ok(seed)
+    }
+
+    /// Gantry: the columns of the recursive query `name` as the UNION of its
+    /// non-recursive term `seed` and its recursive term `term` resolves
+    /// them. The dialect says whether they have to be the seed's, and
+    /// refuses the query where they are not.
+    fn plan_recursive_union(
         &self,
+        _name: &str,
+        _seed: &LogicalPlan,
         term: LogicalPlan,
-        _seed: Option<&DFSchema>,
-    ) -> Result<LogicalPlan> {
-        Ok(term)
+    ) -> Result<RecursiveUnion> {
+        Ok(RecursiveUnion::Settled(term))
     }
 
     /// Provides an intermediate table that is used to store the results of a CTE during execution
@@ -1254,6 +1273,74 @@ pub trait ContextProvider {
         _schema: &DFSchema,
     ) -> Result<PlannerResult<(Expr, QuantifiedSource)>> {
         Ok(PlannerResult::Original((left, source)))
+    }
+
+    /// Gantry: `needle [NOT] IN (members)`, its values planned. It compares
+    /// the needle with each member by `=` (by `<>`) without writing the
+    /// operator, which an embedding looks up for it as PostgreSQL does. The
+    /// list as it comes back is one whose own node makes the comparisons.
+    fn plan_in_list(
+        &self,
+        list: InList,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<InList>> {
+        Ok(PlannerResult::Original(list))
+    }
+
+    /// Gantry: `needle [NOT] IN (subquery)`, which is `needle = ANY
+    /// (subquery)`, as [`Self::plan_in_list`] is asked of a list.
+    fn plan_in_subquery(
+        &self,
+        membership: InSubquery,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<InSubquery>> {
+        Ok(PlannerResult::Original(membership))
+    }
+
+    /// Gantry: `left IS [NOT] DISTINCT FROM right`, which compares by `=`,
+    /// before the expression planners plan it over the operands that come
+    /// back.
+    fn plan_distinct_comparison(
+        &self,
+        comparison: RawDistinctFromExpr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<RawDistinctFromExpr>> {
+        Ok(PlannerResult::Original(comparison))
+    }
+
+    /// Gantry: `CASE operand WHEN value THEN ...`, which compares the operand
+    /// with each value by `=`, before the expression planners plan it over
+    /// the operand and the values that come back. A searched CASE compares
+    /// nothing and is not asked about.
+    fn plan_simple_case(
+        &self,
+        case: RawCaseExpr,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<RawCaseExpr>> {
+        Ok(PlannerResult::Original(case))
+    }
+
+    /// Gantry: a call of `function`, its arguments planned, where the
+    /// function compares them by `=`, as `NULLIF` does.
+    fn plan_comparing_call(
+        &self,
+        _function: &Arc<ScalarUDF>,
+        args: Vec<Expr>,
+        _schema: &DFSchema,
+    ) -> Result<PlannerResult<Vec<Expr>>> {
+        Ok(PlannerResult::Original(args))
+    }
+
+    /// Gantry: whether two rows meet in a USING or NATURAL join exactly when
+    /// their values of `columns`, in the type of the column the join merges
+    /// them in, are equal. Where `=` between the two columns decides otherwise,
+    /// it is the join's condition instead of a pair of its keys.
+    fn using_keys_decide(
+        &self,
+        _columns: [&Expr; 2],
+        _schema: &DFSchema,
+    ) -> Result<bool> {
+        Ok(true)
     }
 
     /// Resolve provider-owned semantic types across the two inputs of a set

@@ -38,7 +38,7 @@ pub mod xml_table;
 
 pub use builder::{
     LogicalPlanBuilder, LogicalPlanBuilderOptions, LogicalTableSource, UNNAMED_TABLE,
-    build_join_schema, recursive_term_type_settles, requalify_sides_if_needed,
+    build_join_schema, requalify_sides_if_needed,
     table_scan, union, wrap_projection_for_join_if_necessary,
 };
 pub use datafusion_common::format::ExplainFormat;

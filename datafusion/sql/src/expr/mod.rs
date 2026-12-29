@@ -733,8 +733,9 @@ impl SqlToRel<'_> {
         })
     }
 
-    /// `left IS [NOT] DISTINCT FROM right`, through the registered expression
-    /// planners' `plan_distinct_from` before the null-safe comparison operator.
+    /// `left IS [NOT] DISTINCT FROM right`, through the context provider's
+    /// `plan_distinct_comparison` and the registered expression planners'
+    /// `plan_distinct_from` before the null-safe comparison operator.
     fn sql_distinct_from_to_expr(
         &self,
         left: &SQLExpr,
@@ -743,10 +744,17 @@ impl SqlToRel<'_> {
         schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        let mut distinct_from = RawDistinctFromExpr {
+        let distinct_from = RawDistinctFromExpr {
             left: self.sql_expr_to_logical_expr(left, schema, planner_context)?,
             right: self.sql_expr_to_logical_expr(right, schema, planner_context)?,
             negated,
+        };
+        let mut distinct_from = match self
+            .context_provider
+            .plan_distinct_comparison(distinct_from, schema)?
+        {
+            PlannerResult::Planned(expr) => return Ok(expr),
+            PlannerResult::Original(original) => original,
         };
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_distinct_from(distinct_from, schema)? {
@@ -2348,11 +2356,11 @@ impl SqlToRel<'_> {
             });
         }
 
-        Ok(Expr::InList(InList::new(
-            Box::new(expr),
-            list_expr,
-            negated,
-        )))
+        let list = InList::new(Box::new(expr), list_expr, negated);
+        Ok(match self.context_provider.plan_in_list(list, schema)? {
+            PlannerResult::Planned(compared) => compared,
+            PlannerResult::Original(list) => Expr::InList(list),
+        })
     }
 
     #[expect(clippy::too_many_arguments)]
