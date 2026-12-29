@@ -55,8 +55,9 @@ pub use dml::{
     TargetSelectRights, WriteOp, carried_junk_column_name, carried_presence_column_name,
 };
 pub use merge::{
-    Merge, MergeAction, MergeAssignment, MergeClause, MergeClauseKind,
-    MergeIdentityOverride, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr,
+    MERGE_SOURCE_PRESENT_COLUMN, MERGE_TARGET_PRESENT_COLUMN, Merge, MergeAction,
+    MergeAssignment, MergeClause, MergeClauseKind, MergeIdentityOverride,
+    MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, marked_present, marks_presence,
 };
 pub use plan::{
     Aggregate, Analyze, ColumnUnnestList, DescribeTable, Distinct, DistinctOn,

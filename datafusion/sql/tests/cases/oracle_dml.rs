@@ -282,7 +282,8 @@ fn a_merge_draws_each_sequence_once_per_source_row() {
     let LogicalPlan::Merge(merge) = &plan else {
         panic!("a MERGE: {plan}");
     };
-    assert_eq!(count_exprs(&merge.source, is_draw), 1, "{}", merge.source);
+    let (_, source) = merge.sides().expect("the target joined with the source");
+    assert_eq!(count_exprs(source, is_draw), 1, "{source}");
     for clause in &merge.clauses {
         let mut draws = 0;
         for expr in clause_exprs(clause) {

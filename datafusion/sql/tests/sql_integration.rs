@@ -36,8 +36,9 @@ use datafusion_common::{
 use datafusion_expr::{
     ColumnarValue, CreateIndex, CreateMemoryTable, CreateTableInlinePartition,
     CreateTablePartitionBound, CreateTablePartitionBoundValue, CreateViewNotUpdatable,
-    CreateViewUpdatability, DdlStatement, Expr, ExprSchemable,
-    MergeAction as LogicalMergeAction, ScalarFunctionArgs, ScalarUDF,
+    CreateViewUpdatability, DdlStatement, Expr, ExprSchemable, JoinType,
+    MERGE_SOURCE_PRESENT_COLUMN, MergeAction as LogicalMergeAction, ScalarFunctionArgs,
+    ScalarUDF,
     ScalarUDFImpl, Signature, TableScanRowLockMode, TableScanRowLockWaitPolicy,
     Volatility, col, lit, logical_plan::LogicalPlan, test::function_stub::sum_udaf,
 };
@@ -785,7 +786,49 @@ fn merge_source_join_reaches_the_plan() {
     let LogicalPlan::Merge(merge) = &plan else {
         panic!("expected MERGE plan");
     };
-    assert_contains!(format!("{}", merge.source.display_indent()), "Inner Join");
+    let (_, source) = merge.sides().expect("the target joined with the source");
+    assert_contains!(format!("{}", source.display_indent()), "Inner Join");
+}
+
+/// The arms act on the rows of one join, which keeps the rows of a side
+/// without a match where an arm is for them.
+#[test]
+fn a_merge_joins_its_target_with_its_source() {
+    let insert = "WHEN NOT MATCHED THEN INSERT (id) VALUES (o.order_id)";
+    let update = "WHEN MATCHED THEN UPDATE SET tag = 'a'";
+    let delete = "WHEN NOT MATCHED BY SOURCE THEN DELETE";
+    for (arms, join_type, marked) in [
+        (vec![update], JoinType::Inner, false),
+        (vec![insert], JoinType::Right, false),
+        (vec![update, insert], JoinType::Right, false),
+        (vec![update, delete], JoinType::Left, true),
+        (vec![update, insert, delete], JoinType::Full, true),
+    ] {
+        let sql = format!(
+            "MERGE INTO column_defaults c USING orders o ON c.id = o.order_id {}",
+            arms.join(" ")
+        );
+        let LogicalPlan::Merge(merge) = logical_plan(&sql).expect(&sql) else {
+            panic!("expected MERGE plan");
+        };
+        let LogicalPlan::Join(join) = merge.input.as_ref() else {
+            panic!("expected a join: {}", merge.input);
+        };
+        assert_eq!(join.join_type, join_type, "{sql}");
+        assert_eq!(join.filter.as_ref(), Some(&merge.on), "{sql}");
+        assert_eq!(join.left.schema().fields().len(), merge.target_width, "{sql}");
+        assert_eq!(
+            merge.presence_column(MERGE_SOURCE_PRESENT_COLUMN).is_some(),
+            marked,
+            "{sql}"
+        );
+        let (_, source) = merge.sides().expect("the target joined with the source");
+        assert_eq!(
+            merge.source_schema().expect(&sql).fields().len(),
+            source.schema().fields().len(),
+            "{sql}"
+        );
+    }
 }
 
 #[test]

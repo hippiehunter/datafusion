@@ -289,8 +289,8 @@ impl TreeNode for LogicalPlan {
             }),
             LogicalPlan::Merge(Merge {
                 target_table,
-                target,
-                source,
+                input,
+                target_width,
                 on,
                 clauses,
                 returning_columns,
@@ -300,24 +300,22 @@ impl TreeNode for LogicalPlan {
                 target_select_rights,
                 target_read_columns,
                 check_options,
-            }) => (target, source)
-                .map_elements(f)?
-                .update_data(|(target, source)| {
-                    LogicalPlan::Merge(Merge {
-                        target_table,
-                        target,
-                        source,
-                        on,
-                        clauses,
-                        returning_columns,
-                        returning_exprs,
-                        returning_context,
-                        output_schema,
-                        target_select_rights,
-                        target_read_columns,
-                        check_options,
-                    })
-                }),
+            }) => input.map_elements(f)?.update_data(|input| {
+                LogicalPlan::Merge(Merge {
+                    target_table,
+                    input,
+                    target_width,
+                    on,
+                    clauses,
+                    returning_columns,
+                    returning_exprs,
+                    returning_context,
+                    output_schema,
+                    target_select_rights,
+                    target_read_columns,
+                    check_options,
+                })
+            }),
             LogicalPlan::CopyFrom(CopyFrom {
                 table_name,
                 source_url,
@@ -843,10 +841,7 @@ impl LogicalPlan {
             LogicalPlan::Merge(merge) => {
                 let exprs = LogicalPlan::Merge(merge.clone()).expressions();
                 let exprs = exprs.map_elements(f)?;
-                let inputs = vec![
-                    Arc::unwrap_or_clone(Arc::clone(&merge.target)),
-                    Arc::unwrap_or_clone(Arc::clone(&merge.source)),
-                ];
+                let inputs = vec![merge.input.as_ref().clone()];
                 let plan =
                     LogicalPlan::Merge(merge).with_new_exprs(exprs.data, inputs)?;
                 Transformed::new(plan, exprs.transformed, exprs.tnr)
@@ -948,7 +943,10 @@ impl LogicalPlan {
                 }
             }
             LogicalPlan::Merge(merge) => match &merge.returning_exprs {
-                Some(exprs) => visit(&mut exprs.iter(), &merge_returning_scope(merge)),
+                Some(exprs) => {
+                    let scope = merge_returning_scope(merge)?;
+                    visit(&mut exprs.iter(), &scope)
+                }
                 None => Ok(TreeNodeRecursion::Continue),
             },
             _ => Ok(TreeNodeRecursion::Continue),
@@ -1004,7 +1002,7 @@ impl LogicalPlan {
                 Ok(Transformed::new(LogicalPlan::Dml(dml), transformed, tnr))
             }
             LogicalPlan::Merge(mut merge) => {
-                let scope = merge_returning_scope(&merge);
+                let scope = merge_returning_scope(&merge)?;
                 let (transformed, tnr) = map_returning(
                     &mut merge.returning_exprs,
                     &mut merge.output_schema,
@@ -1244,10 +1242,10 @@ impl LogicalPlan {
 
 /// The row a MERGE's `RETURNING` reads: its context's images, else the
 /// target row.
-fn merge_returning_scope(merge: &Merge) -> DFSchemaRef {
+fn merge_returning_scope(merge: &Merge) -> Result<DFSchemaRef> {
     match &merge.returning_context {
-        Some(context) => Arc::clone(context.eval_schema()),
-        None => Arc::clone(merge.target.schema()),
+        Some(context) => Ok(Arc::clone(context.eval_schema())),
+        None => merge.target_schema().map(Arc::new),
     }
 }
 

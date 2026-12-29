@@ -43,7 +43,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{DFSchemaRef, Result, internal_err};
 
 use crate::Expr;
@@ -63,6 +63,24 @@ pub fn reads_result_relation(plan: &LogicalPlan) -> Result<bool> {
         _ => Ok(TreeNodeRecursion::Continue),
     })?;
     Ok(reads)
+}
+
+/// `plan` as a second reading of what it reads, for a condition alone. The rows
+/// its statement writes are those that the first reading hands on with their
+/// identity, so the scan of the write's target is a scan like any other here.
+pub fn read_beside_the_write(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_down(|node| match node {
+        LogicalPlan::TableScan(mut scan) if scan.result_relation => {
+            scan.result_relation = false;
+            scan.row_lock = None;
+            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+        }
+        nested @ (LogicalPlan::Dml(_) | LogicalPlan::Merge(_)) => {
+            Ok(Transformed::new(nested, false, TreeNodeRecursion::Jump))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|read| read.data)
 }
 
 /// A subplan evaluated once for every [`SharedInputRead`] of its identity.
@@ -347,15 +365,25 @@ mod tests {
         };
         let target = LogicalPlan::TableScan(target.into_merge_target());
         assert!(reads_result_relation(&target).unwrap());
-        let merge = LogicalPlan::Merge(Merge::new(
+        let source = LogicalPlanBuilder::from(scan())
+            .alias("s")
+            .unwrap()
+            .build()
+            .unwrap();
+        let merge = Merge::try_new(
             TableReference::bare("t"),
             Arc::new(target),
-            Arc::new(scan()),
+            Arc::new(source),
             lit(true),
             vec![],
             TargetSelectRights::NotRequired,
-        ));
-        assert!(!reads_result_relation(&merge).unwrap());
+        )
+        .unwrap();
+        assert!(reads_result_relation(&merge.input).unwrap());
+        let beside = read_beside_the_write(merge.input.as_ref().clone()).unwrap();
+        assert!(!reads_result_relation(&beside).unwrap());
+        assert_eq!(beside.schema(), merge.input.schema());
+        assert!(!reads_result_relation(&LogicalPlan::Merge(merge)).unwrap());
     }
 
     #[test]

@@ -145,8 +145,7 @@ fn assert_subqueries_are_valid(plan: &LogicalPlan) -> Result<()> {
             })
         })?;
         if let LogicalPlan::Merge(merge) = plan {
-            assert_subqueries_are_valid(&merge.target)?;
-            assert_subqueries_are_valid(&merge.source)?;
+            assert_subqueries_are_valid(&merge.input)?;
             return Ok(TreeNodeRecursion::Jump);
         }
         Ok(TreeNodeRecursion::Continue)

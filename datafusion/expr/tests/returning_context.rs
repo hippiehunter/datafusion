@@ -70,15 +70,19 @@ fn rebuilding_dml_preserves_dual_image_returning_context() {
 fn rebuilding_merge_preserves_applied_image_returning_context() {
     let table_schema = schema();
     let target = Arc::new(empty(Arc::clone(&table_schema)));
-    let source = Arc::new(empty(Arc::clone(&table_schema)));
-    let mut merge = Merge::new(
+    let source_schema =
+        DFSchema::try_from_qualified_schema("s", table_schema.as_arrow())
+            .expect("source schema");
+    let source = Arc::new(empty(Arc::new(source_schema)));
+    let mut merge = Merge::try_new(
         TableReference::bare("t"),
-        Arc::clone(&target),
-        Arc::clone(&source),
+        target,
+        source,
         Expr::Literal(true.into(), None),
         vec![],
         TargetSelectRights::NotRequired,
-    );
+    )
+    .expect("join the two sides");
     let context = ReturningContext::MergeApplied {
         eval_schema: Arc::clone(&table_schema),
         action_column: 0,
@@ -86,11 +90,9 @@ fn rebuilding_merge_preserves_applied_image_returning_context() {
     };
     merge.returning_context = Some(context.clone());
 
+    let input = merge.input.as_ref().clone();
     let rebuilt = LogicalPlan::Merge(merge)
-        .with_new_exprs(
-            vec![Expr::Literal(true.into(), None)],
-            vec![Arc::unwrap_or_clone(target), Arc::unwrap_or_clone(source)],
-        )
+        .with_new_exprs(vec![Expr::Literal(true.into(), None)], vec![input])
         .expect("rebuild MERGE");
     let LogicalPlan::Merge(rebuilt) = rebuilt else {
         panic!("expected MERGE")

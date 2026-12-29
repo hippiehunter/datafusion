@@ -1085,7 +1085,7 @@ impl LogicalPlan {
             LogicalPlan::Explain(explain) => vec![&explain.plan],
             LogicalPlan::Analyze(analyze) => vec![&analyze.input],
             LogicalPlan::Dml(write) => vec![&write.input],
-            LogicalPlan::Merge(merge) => vec![&merge.target, &merge.source],
+            LogicalPlan::Merge(merge) => vec![&merge.input],
             LogicalPlan::Copy(copy) => vec![&copy.input],
             LogicalPlan::Ddl(ddl) => ddl.inputs(),
             LogicalPlan::Unnest(Unnest { input, .. }) => vec![input],
@@ -1482,7 +1482,7 @@ impl LogicalPlan {
                 Ok(LogicalPlan::Dml(new_dml))
             }
             LogicalPlan::Merge(merge) => {
-                let (target, source) = self.only_two_inputs(inputs)?;
+                let input = self.only_input(inputs)?;
                 let mut expr_iter = expr.into_iter();
                 let Some(on) = expr_iter.next() else {
                     return internal_err!("Merge expects join predicate expression");
@@ -1596,8 +1596,8 @@ impl LogicalPlan {
 
                 Ok(LogicalPlan::Merge(Merge {
                     target_table: merge.target_table.clone(),
-                    target: Arc::new(target),
-                    source: Arc::new(source),
+                    input: Arc::new(input),
+                    target_width: merge.target_width,
                     on,
                     clauses,
                     returning_columns: merge.returning_columns.clone(),

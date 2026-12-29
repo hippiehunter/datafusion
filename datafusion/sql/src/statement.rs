@@ -90,10 +90,10 @@ use datafusion_expr::{
     CreateTablePartitioning, CreateTablePartitioningStrategy, CreateView,
     CreateViewCheckOption, CreateViewSpec, DescribeTable, DmlStatement, EmptyRelation,
     Explain, ExplainFormat, Expr, ExprSchemable, Filter, JoinType, LogicalPlan,
-    LogicalPlanBuilder, Merge, MergeAction, MergeAssignment, MergeClause,
-    MergeClauseKind, MergeIdentityOverride, MergeInsertExpr, MergeInsertKind,
-    MergeUpdateExpr, PlanType, Projection, SortExpr, ToStringifiedPlan, WriteOp, cast,
-    col,
+    LogicalPlanBuilder, MERGE_TARGET_PRESENT_COLUMN, Merge, MergeAction,
+    MergeAssignment, MergeClause, MergeClauseKind, MergeIdentityOverride,
+    MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, PlanType, Projection, SortExpr,
+    ToStringifiedPlan, WriteOp, cast, col, marked_present,
 };
 use sqlparser::ast::{
     self, AstBox as SQLBox, IndexColumn, IndexType, OnConflict as SqlOnConflict,
@@ -4392,6 +4392,19 @@ impl SqlToRel<'_> {
             }
         }
 
+        // The rows of a view whose triggers take the writes are stored nowhere,
+        // so they have no identity that tells them from the NULLs beside a
+        // source row that matches none of them.
+        let target_rows_are_computed = match &table {
+            TableFactor::Table { name, .. } => {
+                self.context_provider.dml_view_uses_instead_of_trigger(
+                    name,
+                    DmlViewEvent::Merge(row_actions),
+                )
+            }
+            _ => false,
+        };
+
         // MERGE insert clauses face the same generated- and identity-column
         // contract as a standalone INSERT.
         let generated_columns = if let TableFactor::Table { name, .. } = &table {
@@ -4618,8 +4631,8 @@ impl SqlToRel<'_> {
                     .map(|transformed| transformed.data)
             };
             part.set("MERGE WHEN conditions");
-            // `WHEN ... AND` requires a boolean; a bare `ON` is planned as
-            // written, as PostgreSQL leaves it uncoerced.
+            // `WHEN ... AND` requires a boolean here; `ON` is the condition of
+            // a join, and its type is checked with that of any other join's.
             let predicate = match clause.predicate {
                 Some(predicate) => Some(self.plan_condition_expr(
                     normalize_expr(Written::Expr(&predicate))?,
@@ -5016,14 +5029,22 @@ impl SqlToRel<'_> {
             planned_returning = Some((bound.labels, exprs, context, output_schema));
         }
 
-        let mut merge = Merge::new(
+        if target_rows_are_computed
+            && matches!(
+                Merge::join_type(&merge_clauses),
+                JoinType::Right | JoinType::Full
+            )
+        {
+            target_plan = marked_present(target_plan, MERGE_TARGET_PRESENT_COLUMN)?;
+        }
+        let mut merge = Merge::try_new(
             table_ref,
             Arc::new(target_plan),
             Arc::new(source_plan),
             on_expr,
             merge_clauses,
             target_select_rights,
-        );
+        )?;
         merge.check_options = view_target
             .as_ref()
             .map_or_else(Vec::new, |target| target.check_options.clone());

@@ -1609,8 +1609,13 @@ impl Unparser<'_> {
     }
 
     fn merge_to_sql(&self, merge: &Merge) -> Result<ast::Statement> {
-        let table = self.plan_to_table_factor(&merge.target)?;
-        let source = self.plan_to_table_factor(&merge.source)?;
+        let Some((target, source)) = merge.sides() else {
+            return not_impl_err!(
+                "a MERGE whose target and source are no longer joined as written"
+            );
+        };
+        let table = self.plan_to_table_factor(target)?;
+        let source = self.plan_to_table_factor(source)?;
         let on = SQLBox::new(self.expr_to_sql(&merge.on)?);
         let mut clauses = Vec::with_capacity(merge.clauses.len());
 
