@@ -69,6 +69,7 @@ mod stack;
 mod statement;
 pub use expr::{missing_from_entry_refusal, scalar_subquery_ordering, sql_number_literal};
 pub use query::select_into_refusal;
+pub use row_presence::tests_row_presence;
 pub use statement::is_host_utility_statement;
 #[cfg(feature = "unparser")]
 pub mod unparser;

@@ -16,9 +16,11 @@
 // under the License.
 
 use crate::PhysicalExpr;
+use arrow::compute::cast;
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, assert_or_internal_err};
+use datafusion_common::cast::as_large_string_array;
+use datafusion_common::{Result, assert_or_internal_err, exec_err};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::apply_cmp;
 use std::hash::Hash;
@@ -120,6 +122,12 @@ impl PhysicalExpr for LikeExpr {
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let lhs = self.expr.evaluate(batch)?;
         let rhs = self.pattern.evaluate(batch)?;
+        // Arrow's kernels take an escape that ends the pattern as that
+        // character. PostgreSQL refuses the pattern, where the match reaches the
+        // escape, which the execution engine's matcher decides.
+        if ends_in_escape(&rhs)? {
+            return exec_err!("LIKE pattern must not end with escape character");
+        }
         match (self.negated, self.case_insensitive) {
             (false, false) => apply_cmp(Operator::LikeMatch, &lhs, &rhs),
             (false, true) => apply_cmp(Operator::ILikeMatch, &lhs, &rhs),
@@ -148,6 +156,23 @@ impl PhysicalExpr for LikeExpr {
         self.expr.fmt_sql(f)?;
         write!(f, " {} ", self.op_name())?;
         self.pattern.fmt_sql(f)
+    }
+}
+
+/// Whether a pattern of `patterns` ends in a backslash that escapes nothing.
+fn ends_in_escape(patterns: &ColumnarValue) -> Result<bool> {
+    let ends = |pattern: &str| {
+        let escapes = pattern.bytes().rev().take_while(|&byte| byte == b'\\');
+        escapes.count() % 2 == 1
+    };
+    match patterns {
+        ColumnarValue::Scalar(pattern) => {
+            Ok(pattern.try_as_str().flatten().is_some_and(ends))
+        }
+        ColumnarValue::Array(patterns) => {
+            let patterns = cast(patterns, &DataType::LargeUtf8)?;
+            Ok(as_large_string_array(&patterns)?.iter().flatten().any(ends))
+        }
     }
 }
 

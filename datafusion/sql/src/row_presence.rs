@@ -58,6 +58,22 @@ pub(crate) fn row_presence_field<'a>(
         .find(|(qualifier, field)| *qualifier == Some(relation) && field.name() == &name)
 }
 
+/// Whether `condition` is the test a whole-row value of `relation` is planned
+/// under where an outer join can null-extend it: that the hidden row-presence
+/// column of the relation is not NULL. A condition that a query states itself
+/// never is, whatever it tests.
+pub fn tests_row_presence(condition: &Expr, relation: &TableReference) -> bool {
+    let Expr::IsNotNull(tested) = condition else {
+        return false;
+    };
+    let (Expr::Column(column) | Expr::OuterReferenceColumn(_, column)) = tested.as_ref()
+    else {
+        return false;
+    };
+    column.relation.as_ref() == Some(relation)
+        && column.name == row_presence_column(relation)
+}
+
 /// The last name of `name`, the one a range variable takes.
 fn range_variable(name: &ObjectName) -> Option<&Ident> {
     let ObjectName(parts) = name;
@@ -227,5 +243,26 @@ impl SqlToRel<'_> {
                 ),
         );
         LogicalPlanBuilder::from(plan).project(columns)?.build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_hidden_column_of_the_relation_tests_its_presence() {
+        let relation = TableReference::bare("l");
+        let column = |relation: &str, name: &str| {
+            Expr::Column(Column::new(Some(relation), name)).is_not_null()
+        };
+        let hidden = row_presence_column(&relation);
+        assert!(tests_row_presence(&column("l", &hidden), &relation));
+        assert!(!tests_row_presence(&column("r", &hidden), &relation));
+        assert!(!tests_row_presence(&column("l", "a"), &relation));
+        let Expr::IsNotNull(tested) = column("l", &hidden) else {
+            unreachable!("the test is built as IS NOT NULL")
+        };
+        assert!(!tests_row_presence(&tested.is_null(), &relation));
     }
 }

@@ -567,7 +567,7 @@ impl ScalarUDF {
             let expected_type = return_field.data_type();
             datafusion_common::assert_or_internal_err!(
                 result_data_type == *expected_type
-                    || lists_of_one_element_type(&result_data_type, expected_type),
+                    || equal_but_for_array_shapes(&result_data_type, expected_type),
                 "Function '{}' returned value of type '{:?}' while the following type was promised at planning time and expected: '{:?}'",
                 self.name(),
                 result_data_type,
@@ -1354,27 +1354,38 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
     }
 }
 
-/// Whether two list types have one innermost element type. A PostgreSQL
-/// array type names its element type only: each value carries its own
-/// dimensions and bounds, which its list's nesting and item fields record, so
-/// a function computing an array promises the element type, not the shape of
-/// the value it computes.
+/// Whether two types are one but for the shapes of the arrays in them, at the
+/// top or inside a record. A PostgreSQL array type names its element type
+/// only: each value carries its own dimensions and bounds, which its list's
+/// nesting and item fields record, so a function computing an array promises
+/// the element type, not the shape of the value it computes.
 #[cfg(debug_assertions)]
-fn lists_of_one_element_type(actual: &DataType, promised: &DataType) -> bool {
-    fn element_type(data_type: &DataType) -> Option<&DataType> {
-        let DataType::List(field) = data_type else {
-            return None;
-        };
-        let mut field: &FieldRef = field;
+fn equal_but_for_array_shapes(actual: &DataType, promised: &DataType) -> bool {
+    fn element_type(field: &FieldRef) -> &DataType {
+        let mut field = field;
         while let DataType::List(inner) = field.data_type() {
             field = inner;
         }
-        Some(field.data_type())
+        field.data_type()
     }
-    matches!(
-        (element_type(actual), element_type(promised)),
-        (Some(actual), Some(promised)) if actual == promised
-    )
+    match (actual, promised) {
+        (DataType::List(actual), DataType::List(promised)) => {
+            equal_but_for_array_shapes(element_type(actual), element_type(promised))
+        }
+        (DataType::Struct(actual), DataType::Struct(promised)) => {
+            actual.len() == promised.len()
+                && actual.iter().zip(promised).all(|(actual, promised)| {
+                    actual.name() == promised.name()
+                        && actual.is_nullable() == promised.is_nullable()
+                        && actual.metadata() == promised.metadata()
+                        && equal_but_for_array_shapes(
+                            actual.data_type(),
+                            promised.data_type(),
+                        )
+                })
+        }
+        (actual, promised) => actual == promised,
+    }
 }
 
 #[cfg(test)]
