@@ -894,10 +894,18 @@ fn junk_positions(schema: &DFSchema) -> Vec<usize> {
         .collect()
 }
 
-/// Whether `input` is the one row a function's call in FROM is computed over.
+/// Whether `input` is the one row a function's call in FROM is computed over,
+/// also where a limit or a filter was pushed below the call: it decides whether
+/// there is a row, and the call runs for the row there is.
 fn is_function_call_row(input: &LogicalPlan) -> bool {
-    matches!(input, LogicalPlan::EmptyRelation(row)
-        if row.schema.metadata().contains_key(FUNCTION_CALL_ROW_METADATA_KEY))
+    match input {
+        LogicalPlan::EmptyRelation(row) => {
+            row.schema.metadata().contains_key(FUNCTION_CALL_ROW_METADATA_KEY)
+        }
+        LogicalPlan::Limit(limit) => is_function_call_row(&limit.input),
+        LogicalPlan::Filter(filter) => is_function_call_row(&filter.input),
+        _ => false,
+    }
 }
 
 /// Whether `expr` is computed when something reads its value and not otherwise,
@@ -1428,13 +1436,23 @@ mod tests {
             produce_one_row: true,
             schema: Arc::new(DFSchema::new_with_metadata(vec![], mark)?),
         });
-        let plan = LogicalPlanBuilder::from(row)
-            .project(vec![call(Volatility::Stable).alias("v")])?
-            .alias("q")?
-            .project(vec![lit(5)])?
+        // `EXISTS (SELECT 1 FROM f())` asks for one row, and its limit can
+        // stand below the call.
+        let limited = LogicalPlanBuilder::from(row.clone())
+            .limit(0, Some(1))?
             .build()?;
-        let optimized = optimize(plan)?.display_indent().to_string();
-        assert_eq!(optimized.matches("f()").count(), 1, "{optimized}");
+        let filtered = LogicalPlanBuilder::from(row.clone())
+            .filter(lit(1).eq(lit(1)))?
+            .build()?;
+        for input in [row, limited, filtered] {
+            let plan = LogicalPlanBuilder::from(input)
+                .project(vec![call(Volatility::Stable).alias("v")])?
+                .alias("q")?
+                .project(vec![lit(5)])?
+                .build()?;
+            let optimized = optimize(plan)?.display_indent().to_string();
+            assert_eq!(optimized.matches("f()").count(), 1, "{optimized}");
+        }
         Ok(())
     }
 
