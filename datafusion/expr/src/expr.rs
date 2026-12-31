@@ -598,6 +598,11 @@ impl Alias {
         self.metadata = metadata;
         self
     }
+
+    /// Whether the alias gives its expression a name and no metadata.
+    fn is_plain(&self) -> bool {
+        self.metadata.as_ref().is_none_or(|metadata| metadata.is_empty())
+    }
 }
 
 /// Binary expression
@@ -1960,38 +1965,84 @@ impl Expr {
     /// let expr = col("foo").alias("bar").alias("baz");
     /// assert_eq!(expr.unalias_nested().data, col("foo"));
     /// ```
+    ///
+    /// Aliases that carry metadata stay, and so do those within a subquery.
+    ///
+    /// Callers have no error to report, so this does not ask
+    /// [`check_descent`](datafusion_common::descent::check_descent). Looking
+    /// for an alias takes the little stack [`TreeNode::apply`] does, and the
+    /// walk that removes one keeps its levels on the heap.
     pub fn unalias_nested(self) -> Transformed<Expr> {
-        self.transform_down_up(
-            |expr| {
-                // f_down: skip subqueries.  Check in f_down to avoid recursing into them
-                let recursion = if expr.subquery().is_some() {
-                    // Subqueries could contain aliases so don't recurse into those
-                    TreeNodeRecursion::Jump
-                } else {
-                    TreeNodeRecursion::Continue
-                };
-                Ok(Transformed::new(expr, false, recursion))
-            },
-            |expr| {
-                // f_up: unalias on up so we can remove nested aliases like
-                // `(x as foo) as bar`
-                if let Expr::Alias(alias) = expr {
-                    match alias
-                        .metadata
-                        .as_ref()
-                        .map(|h| h.is_empty())
-                        .unwrap_or(true)
-                    {
-                        true => Ok(Transformed::yes(*alias.expr)),
-                        false => Ok(Transformed::no(Expr::Alias(alias))),
-                    }
-                } else {
-                    Ok(Transformed::no(expr))
+        if self.holds_plain_alias() {
+            Transformed::yes(self.without_plain_aliases())
+        } else {
+            Transformed::no(self)
+        }
+    }
+
+    /// Whether [`Self::unalias_nested`] has an alias to remove.
+    fn holds_plain_alias(&self) -> bool {
+        let mut found = false;
+        self.apply(|expr| {
+            Ok(match expr {
+                Expr::Alias(alias) if alias.is_plain() => {
+                    found = true;
+                    TreeNodeRecursion::Stop
                 }
-            },
-        )
-        // Unreachable code: internal closure doesn't return err
-        .unwrap()
+                expr if expr.subquery().is_some() => TreeNodeRecursion::Jump,
+                _ => TreeNodeRecursion::Continue,
+            })
+        })
+        .expect("traversal is infallible");
+        found
+    }
+
+    fn without_plain_aliases(self) -> Expr {
+        enum Step {
+            Enter(Expr),
+            /// Give a node, whose children were taken out of it, the last
+            /// `children` finished ones.
+            Leave { node: Expr, children: usize },
+        }
+
+        let mut steps = vec![Step::Enter(self)];
+        let mut finished = Vec::new();
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Enter(Expr::Alias(alias)) if alias.is_plain() => {
+                    steps.push(Step::Enter(*alias.expr));
+                }
+                Step::Enter(expr) if expr.subquery().is_some() => finished.push(expr),
+                Step::Enter(expr) => {
+                    let mut children = Vec::new();
+                    let node = expr.with_children(|child| {
+                        children.push(child);
+                        Expr::default()
+                    });
+                    steps.push(Step::Leave {
+                        node,
+                        children: children.len(),
+                    });
+                    steps.extend(children.into_iter().rev().map(Step::Enter));
+                }
+                Step::Leave { node, children } => {
+                    let mut children =
+                        finished.split_off(finished.len() - children).into_iter();
+                    finished.push(node.with_children(|taken_out| {
+                        children.next().unwrap_or(taken_out)
+                    }));
+                }
+            }
+        }
+        finished.pop().unwrap_or_default()
+    }
+
+    /// This node with `replace` of each of its children, in the order of
+    /// [`TreeNode::map_children`].
+    fn with_children(self, mut replace: impl FnMut(Expr) -> Expr) -> Expr {
+        self.map_children(|child| Ok(Transformed::yes(replace(child))))
+            .expect("rebuilding a node is infallible")
+            .data
     }
 
     /// Return `self IN <list>` if `negated` is false, otherwise

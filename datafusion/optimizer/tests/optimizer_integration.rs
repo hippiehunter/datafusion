@@ -22,6 +22,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::test_util::refuse_descent_after;
 use datafusion_common::{Result, TableReference, plan_err};
 use datafusion_expr::test::function_stub::sum_udaf;
 use datafusion_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
@@ -512,6 +513,34 @@ fn recursive_cte_projection_pushdown_baseline() -> Result<()> {
     "
     );
     Ok(())
+}
+
+/// A statement ends with the error of whichever question of its walks is
+/// refused. A walk whose error is taken for impossible panics here.
+#[test]
+fn a_statement_ends_at_a_question_that_is_refused() {
+    for sql in [
+        "SELECT a.x + 1 AS y FROM (SELECT col_int32 AS x, col_utf8 FROM test) a \
+         WHERE a.x > 5 AND a.col_utf8 = 'a' ORDER BY y LIMIT 3",
+        "SELECT col_utf8, sum(col_int32 + 1), count(*) FROM test \
+         WHERE col_uint32 IN (1, 2, 3) GROUP BY col_utf8 HAVING sum(col_int32) > 10",
+        "SELECT l.col_int32 FROM test l LEFT JOIN test r ON l.col_int32 = r.col_int32 \
+         WHERE r.col_utf8 IS NOT NULL OR (l.col_int32 = 1 AND r.col_int32 = 2)",
+        "SELECT col_int32 FROM test WHERE col_int32 IN (SELECT col_int32 FROM test t \
+         WHERE t.col_utf8 = test.col_utf8) UNION SELECT CASE WHEN true THEN 1 END",
+        "WITH RECURSIVE n(id) AS (SELECT col_int32 FROM test UNION ALL \
+         SELECT id + 1 FROM n WHERE id < 10) SELECT DISTINCT id FROM n",
+    ] {
+        let (planned, questions) = refuse_descent_after(usize::MAX, || test_sql(sql));
+        planned.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let (first, _) = refuse_descent_after(0, || test_sql(sql));
+        assert!(first.is_err(), "{sql}");
+        for granted in (1..questions).step_by(questions / 250 + 1) {
+            let (planned, _) = refuse_descent_after(granted, || test_sql(sql));
+            // The last walks may only have looked for something to improve.
+            drop(planned.map(|plan| plan.to_string()));
+        }
+    }
 }
 
 fn test_sql(sql: &str) -> Result<LogicalPlan> {

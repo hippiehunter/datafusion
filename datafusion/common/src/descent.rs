@@ -29,7 +29,8 @@
 //!
 //! Functions that cannot fail ([`apply`] with an infallible closure, `Clone`,
 //! `Drop`, `Display`) do not ask. They take far less stack per level than the
-//! rewrites that do.
+//! rewrites that do. A walk that asks can always fail, whatever its closure
+//! returns: a caller that has no error to report cannot use one.
 //!
 //! [`apply`]: crate::tree_node::TreeNode::apply
 

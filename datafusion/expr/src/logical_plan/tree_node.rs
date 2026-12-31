@@ -1038,6 +1038,26 @@ impl LogicalPlan {
             .visit_parent(|| visitor.f_up(self))
     }
 
+    /// [`Self::visit_with_subqueries`] for `Display`, which cannot say why a
+    /// statement ends: `to_string` panics on any error. The walk does not ask
+    /// [`check_descent`]. It borrows the plan and takes less stack per level
+    /// than the rewrites that made the plan and did ask.
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    pub(crate) fn visit_to_display<V: for<'n> TreeNodeVisitor<'n, Node = Self>>(
+        &self,
+        visitor: &mut V,
+    ) -> Result<TreeNodeRecursion> {
+        visitor
+            .f_down(self)?
+            .visit_children(|| {
+                self.apply_subqueries(|c| c.visit_to_display(visitor))?
+                    .visit_sibling(|| {
+                        self.apply_children(|c| c.visit_to_display(visitor))
+                    })
+            })?
+            .visit_parent(|| visitor.f_up(self))
+    }
+
     /// Similarly to [`Self::rewrite`], rewrites this node and its inputs using `f`,
     /// including subqueries that may appear in expressions such as `IN (SELECT
     /// ...)`.

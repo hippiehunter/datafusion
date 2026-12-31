@@ -17,11 +17,50 @@
 
 //! Utility functions to make testing DataFusion based crates easier
 
+use crate::DataFusionError;
 use crate::arrow::util::pretty::pretty_format_batches_with_options;
+use crate::descent::{DescentRule, install_descent_rule};
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::error::ArrowError;
+use std::cell::Cell;
 use std::fmt::Display;
 use std::{error::Error, path::PathBuf};
+
+thread_local! {
+    /// How many questions of this thread's walks are granted, and how many
+    /// were asked, while [`refuse_descent_after`] runs.
+    static DESCENT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Run `work` as a statement that is told to stop: the first `granted`
+/// questions of its walks ([`check_descent`]) are granted and every later one
+/// is refused. Returns what `work` does and how many questions it asked.
+///
+/// Installs the process's [`DescentRule`], which refuses no other thread.
+///
+/// [`check_descent`]: crate::descent::check_descent
+pub fn refuse_descent_after<R>(granted: usize, work: impl FnOnce() -> R) -> (R, usize) {
+    install_descent_rule(DescentRule {
+        step: answer_descent,
+        levels: |_| answer_descent(),
+    });
+    DESCENT.set(Some((granted, 0)));
+    let result = work();
+    let asked = DESCENT.take().map_or(0, |(_, asked)| asked);
+    (result, asked)
+}
+
+fn answer_descent() -> crate::Result<()> {
+    let Some((granted, asked)) = DESCENT.get() else {
+        return Ok(());
+    };
+    DESCENT.set(Some((granted, asked + 1)));
+    if asked < granted {
+        Ok(())
+    } else {
+        Err(DataFusionError::Plan("told to stop".into()))
+    }
+}
 
 /// Converts a vector or array into an ArrayRef.
 pub trait IntoArrayRef {

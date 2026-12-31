@@ -2517,7 +2517,7 @@ impl LogicalPlan {
             fn fmt(&self, f: &mut Formatter) -> fmt::Result {
                 let with_schema = false;
                 let mut visitor = IndentVisitor::new(f, with_schema);
-                match self.0.visit_with_subqueries(&mut visitor) {
+                match self.0.visit_to_display(&mut visitor) {
                     Ok(_) => Ok(()),
                     Err(_) => Err(fmt::Error),
                 }
@@ -2563,7 +2563,7 @@ impl LogicalPlan {
             fn fmt(&self, f: &mut Formatter) -> fmt::Result {
                 let with_schema = true;
                 let mut visitor = IndentVisitor::new(f, with_schema);
-                match self.0.visit_with_subqueries(&mut visitor) {
+                match self.0.visit_to_display(&mut visitor) {
                     Ok(_) => Ok(()),
                     Err(_) => Err(fmt::Error),
                 }
@@ -2583,7 +2583,7 @@ impl LogicalPlan {
             fn fmt(&self, f: &mut Formatter) -> fmt::Result {
                 let mut visitor = PgJsonVisitor::new(f);
                 visitor.with_schema(true);
-                match self.0.visit_with_subqueries(&mut visitor) {
+                match self.0.visit_to_display(&mut visitor) {
                     Ok(_) => Ok(()),
                     Err(_) => Err(fmt::Error),
                 }
@@ -2633,14 +2633,14 @@ impl LogicalPlan {
 
                 visitor.pre_visit_plan("LogicalPlan")?;
                 self.0
-                    .visit_with_subqueries(&mut visitor)
+                    .visit_to_display(&mut visitor)
                     .map_err(|_| fmt::Error)?;
                 visitor.post_visit_plan()?;
 
                 visitor.set_with_schema(true);
                 visitor.pre_visit_plan("Detailed LogicalPlan")?;
                 self.0
-                    .visit_with_subqueries(&mut visitor)
+                    .visit_to_display(&mut visitor)
                     .map_err(|_| fmt::Error)?;
                 visitor.post_visit_plan()?;
 
