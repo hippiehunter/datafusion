@@ -62,7 +62,8 @@ use datafusion_expr::logical_plan::builder::{
 };
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
-    enumerate_grouping_sets, expr_as_column_expr, find_aggregate_exprs, find_window_exprs,
+    DistinctExprs, enumerate_grouping_sets, expr_as_column_expr, find_aggregate_exprs,
+    find_window_exprs,
 };
 use datafusion_expr::{
     Aggregate, Expr, ExprSchemable, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -276,9 +277,10 @@ fn with_direct_argument_detail(error: DataFusionError) -> DataFusionError {
 /// analysis keeps one group clause for it (`addTargetToGroupList`). Grouping
 /// set items are kept, since repeating one repeats its grouping sets.
 fn without_repeated_group_items(group_expr: Vec<Expr>) -> Vec<Expr> {
+    let mut plain = DistinctExprs::default();
     let mut kept: Vec<Expr> = Vec::with_capacity(group_expr.len());
     for expr in group_expr {
-        if matches!(expr, Expr::GroupingSet(_)) || !kept.contains(&expr) {
+        if matches!(expr, Expr::GroupingSet(_)) || plain.insert(Cow::Borrowed(&expr)) {
             kept.push(expr);
         }
     }

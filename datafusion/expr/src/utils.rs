@@ -17,8 +17,10 @@
 
 //! Expression utilities
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::expr::{Alias, Sort, WildcardOptions, WindowFunctionParams};
@@ -32,6 +34,7 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion_common::cse::HashNode;
 use datafusion_common::descent::check_descent;
 use datafusion_common::refusal_err;
 use datafusion_common::{
@@ -664,6 +667,50 @@ pub fn find_out_reference_exprs(expr: &Expr) -> Vec<Expr> {
     })
 }
 
+/// Expressions without repetitions, in the order they were first added.
+///
+/// A statement can hold tens of thousands of different ones, so one is
+/// compared only with those of the same outline.
+#[derive(Debug, Default)]
+pub struct DistinctExprs {
+    exprs: Vec<Expr>,
+    /// The positions in `exprs` of the expressions of each outline.
+    outlines: HashMap<u64, Vec<usize>>,
+}
+
+impl DistinctExprs {
+    /// Add `expr` unless an equal one was added before. Whether it was added.
+    pub fn insert(&mut self, expr: Cow<'_, Expr>) -> bool {
+        let alike = self.outlines.entry(outline(&expr)).or_default();
+        let added = alike.iter().all(|&position| self.exprs[position] != *expr);
+        if added {
+            alike.push(self.exprs.len());
+            self.exprs.push(expr.into_owned());
+        }
+        added
+    }
+
+    pub fn into_vec(self) -> Vec<Expr> {
+        self.exprs
+    }
+}
+
+/// A hash that equal expressions share. It takes nothing of a subquery but
+/// that it is one: the plan of a subquery can have far more paths than nodes.
+fn outline(expr: &Expr) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    expr.apply(|node| {
+        if node.subquery().is_some() {
+            std::mem::discriminant(node).hash(&mut hasher);
+        } else {
+            node.hash_node(&mut hasher);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("traversal is infallible");
+    hasher.finish()
+}
+
 /// Search the provided `Expr`'s, and all of their nested `Expr`, for any that
 /// pass the provided test. The returned `Expr`'s are deduplicated and returned
 /// in order of appearance (depth first).
@@ -674,15 +721,11 @@ fn find_exprs_in_exprs<'a, F>(
 where
     F: Fn(&Expr) -> bool,
 {
-    exprs
-        .into_iter()
-        .flat_map(|expr| find_exprs_in_expr(expr, test_fn))
-        .fold(vec![], |mut acc, expr| {
-            if !acc.contains(&expr) {
-                acc.push(expr)
-            }
-            acc
-        })
+    let mut found = DistinctExprs::default();
+    for expr in exprs {
+        collect_exprs_in_expr(expr, test_fn, &mut found);
+    }
+    found.into_vec()
 }
 
 /// Search an `Expr`, and all of its nested `Expr`'s, for any that pass the
@@ -692,12 +735,18 @@ fn find_exprs_in_expr<F>(expr: &Expr, test_fn: &F) -> Vec<Expr>
 where
     F: Fn(&Expr) -> bool,
 {
-    let mut exprs = vec![];
+    let mut found = DistinctExprs::default();
+    collect_exprs_in_expr(expr, test_fn, &mut found);
+    found.into_vec()
+}
+
+fn collect_exprs_in_expr<F>(expr: &Expr, test_fn: &F, found: &mut DistinctExprs)
+where
+    F: Fn(&Expr) -> bool,
+{
     expr.apply(|expr| {
         if test_fn(expr) {
-            if !(exprs.contains(expr)) {
-                exprs.push(expr.clone())
-            }
+            found.insert(Cow::Borrowed(expr));
             // Stop recursing down this expr once we find a match
             return Ok(TreeNodeRecursion::Jump);
         }
@@ -706,7 +755,6 @@ where
     })
     // pre_visit always returns OK, so this will always too
     .expect("no way to return error during recursion");
-    exprs
 }
 
 /// Recursively inspect an [`Expr`] and all its children.
@@ -1679,6 +1727,34 @@ mod tests {
         assert_eq!(sets(rollup(columns(200)))?, 201);
         assert!(sets(rollup(columns(4096))).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn found_expressions_are_listed_once_in_their_order() {
+        let sum = |argument: Expr| crate::test::function_stub::sum(argument);
+        let subquery = |value: i64| {
+            let plan = crate::LogicalPlanBuilder::empty(true)
+                .project(vec![lit(value)])
+                .and_then(crate::LogicalPlanBuilder::build)
+                .unwrap();
+            sum(crate::scalar_subquery(Arc::new(plan)))
+        };
+        let distinct = vec![
+            sum(col("b")),
+            sum(col("a") + lit(1)),
+            // These differ below a subquery, which their outlines leave out.
+            subquery(1),
+            subquery(2),
+            sum(lit(1_i32)),
+            sum(lit(1_i64)),
+        ];
+        let searched: Vec<Expr> = distinct
+            .iter()
+            .chain(distinct.iter().rev())
+            .map(|found| found.clone() + lit(1))
+            .chain([distinct[1].clone() * distinct[0].clone()])
+            .collect();
+        assert_eq!(find_aggregate_exprs(&searched), distinct);
     }
 
     /// The levels of an `AND` tree.
