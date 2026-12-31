@@ -43,6 +43,7 @@ use crate::expr_rewriter::{
 use crate::expr_schema::describe_computed_value;
 use crate::logical_plan::display::{GraphvizVisitor, IndentVisitor};
 use crate::logical_plan::extension::UserDefinedLogicalNode;
+use crate::logical_plan::tree_node::EnteredQueries;
 use crate::logical_plan::{
     DmlStatement, Merge, MergeAction, MergeAssignment, MergeClause, MergeInsertExpr,
     MergeInsertKind, MergeUpdateExpr,
@@ -1039,6 +1040,11 @@ impl LogicalPlan {
     /// logical plan nodes and all its descendant nodes.
     pub fn all_out_ref_exprs(self: &LogicalPlan) -> Vec<Expr> {
         let mut exprs = vec![];
+        self.collect_out_ref_exprs(&mut EnteredQueries::default(), &mut exprs);
+        exprs
+    }
+
+    fn collect_out_ref_exprs(&self, entered: &mut EnteredQueries, exprs: &mut Vec<Expr>) {
         self.apply_expressions(|e| {
             find_out_reference_exprs(e).into_iter().for_each(|e| {
                 if !exprs.contains(&e) {
@@ -1049,15 +1055,11 @@ impl LogicalPlan {
         })
         // closure always returns OK
         .unwrap();
-        self.inputs()
-            .into_iter()
-            .flat_map(|child| child.all_out_ref_exprs())
-            .for_each(|e| {
-                if !exprs.contains(&e) {
-                    exprs.push(e)
-                }
-            });
-        exprs
+        if entered.below(self) == TreeNodeRecursion::Continue {
+            for child in self.inputs() {
+                child.collect_out_ref_exprs(entered, exprs);
+            }
+        }
     }
 
     /// Returns all inputs / children of this `LogicalPlan` node.
@@ -2388,6 +2390,7 @@ impl LogicalPlan {
     /// Walk the logical plan, find any `Placeholder` tokens, and return a set of their names.
     pub fn get_parameter_names(&self) -> Result<HashSet<String>> {
         let mut param_names = HashSet::new();
+        let mut entered = EnteredQueries::default();
         self.apply_with_subqueries(|plan| {
             plan.apply_expressions(|expr| {
                 expr.apply(|expr| {
@@ -2396,7 +2399,8 @@ impl LogicalPlan {
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
-            })
+            })?;
+            Ok(entered.below(plan))
         })
         .map(|_| param_names)
     }
@@ -2422,6 +2426,7 @@ impl LogicalPlan {
         &self,
     ) -> Result<HashMap<String, Option<FieldRef>>, DataFusionError> {
         let mut param_types: HashMap<String, Option<FieldRef>> = HashMap::new();
+        let mut entered = EnteredQueries::default();
 
         self.apply_with_subqueries(|plan| {
             plan.apply_expressions(|expr| {
@@ -2447,7 +2452,8 @@ impl LogicalPlan {
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
-            })
+            })?;
+            Ok(entered.below(plan))
         })
         .map(|_| param_types)
     }

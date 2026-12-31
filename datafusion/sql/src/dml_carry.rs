@@ -88,6 +88,7 @@ use datafusion_expr::expr::{
     AllExpr, AnyExpr, Case, Exists, InSubquery, QuantifiedSource, ScalarFunction,
 };
 use datafusion_expr::logical_plan::row_counter::RowCounter;
+use datafusion_expr::logical_plan::tree_node::EnteredQueries;
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{
     SYSTEM_COLUMN_METADATA_KEY, conjunction, is_system_column, split_conjunction,
@@ -920,6 +921,7 @@ fn expr_has_subquery(expr: &Expr) -> Result<bool> {
 /// outer reference.
 fn plan_has_outer_reference(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
+    let mut entered = EnteredQueries::default();
     plan.apply_with_subqueries(|node| {
         node.apply_expressions(|expr| {
             found = expr_has_outer_reference(expr)?;
@@ -928,6 +930,11 @@ fn plan_has_outer_reference(plan: &LogicalPlan) -> Result<bool> {
             } else {
                 TreeNodeRecursion::Continue
             })
+        })?;
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            entered.below(node)
         })
     })?;
     Ok(found)
@@ -945,6 +952,7 @@ fn collect_read_columns(expr: &Expr, reads: &mut Vec<Column>) -> Result<()> {
             }
             other => {
                 if let Some(subquery) = other.subquery() {
+                    let mut entered = EnteredQueries::default();
                     subquery.subquery.apply_with_subqueries(|node| {
                         node.apply_expressions(|expr| {
                             expr.apply(|expr| {
@@ -955,7 +963,8 @@ fn collect_read_columns(expr: &Expr, reads: &mut Vec<Column>) -> Result<()> {
                                 }
                                 Ok(TreeNodeRecursion::Continue)
                             })
-                        })
+                        })?;
+                        Ok(entered.below(node))
                     })?;
                 }
             }
@@ -1592,6 +1601,7 @@ fn reads_relation(expr: &Expr, names: &dyn Fn(&TableReference) -> bool) -> Resul
             other => match other.subquery() {
                 Some(subquery) => {
                     let mut reads = false;
+                    let mut entered = EnteredQueries::default();
                     subquery.subquery.apply_with_subqueries(|plan| {
                         for expression in plan.expressions() {
                             if expression.exists(|node| {
@@ -1604,7 +1614,7 @@ fn reads_relation(expr: &Expr, names: &dyn Fn(&TableReference) -> bool) -> Resul
                                 return Ok(TreeNodeRecursion::Stop);
                             }
                         }
-                        Ok(TreeNodeRecursion::Continue)
+                        Ok(entered.below(plan))
                     })?;
                     reads
                 }
@@ -1631,6 +1641,7 @@ fn calls_function(expr: &Expr, function: &Arc<ScalarUDF>) -> Result<bool> {
             return Ok(false);
         };
         let mut calls = false;
+        let mut entered = EnteredQueries::default();
         subquery.subquery.apply_with_subqueries(|plan| {
             for expression in plan.expressions() {
                 if expression.exists(|node| Ok(is_call(node)))? {
@@ -1638,7 +1649,7 @@ fn calls_function(expr: &Expr, function: &Arc<ScalarUDF>) -> Result<bool> {
                     return Ok(TreeNodeRecursion::Stop);
                 }
             }
-            Ok(TreeNodeRecursion::Continue)
+            Ok(entered.below(plan))
         })?;
         Ok(calls)
     })

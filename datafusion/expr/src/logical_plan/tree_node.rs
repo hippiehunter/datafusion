@@ -48,6 +48,7 @@ use crate::{
 };
 use datafusion_common::tree_node::TreeNodeRefContainer;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::ExprSchemable;
@@ -435,6 +436,32 @@ fn rewrite_extension_inputs<F: FnMut(LogicalPlan) -> Result<Transformed<LogicalP
                 node: node.with_exprs_and_inputs(exprs, new_inputs)?,
             })
         })
+}
+
+/// The queries that a walk looking for something in a plan has entered.
+///
+/// Each read of a WITH query holds the whole query, as one node that the reads
+/// share. A chain of queries that each read the one before twice has a path to
+/// the first for every choice of reads, so a walk along all paths does not
+/// end; and a walk that borrows the plan does not ask
+/// [`check_descent`] and cannot be stopped. One path to each query finds what
+/// there is.
+#[derive(Debug, Default)]
+pub struct EnteredQueries(HashSet<*const LogicalPlan>);
+
+impl EnteredQueries {
+    /// How a walk that has looked at `node` goes on: below an alias only where
+    /// it has not been below another alias of the same query.
+    pub fn below(&mut self, node: &LogicalPlan) -> TreeNodeRecursion {
+        match node {
+            LogicalPlan::SubqueryAlias(alias)
+                if !self.0.insert(Arc::as_ptr(&alias.input)) =>
+            {
+                TreeNodeRecursion::Jump
+            }
+            _ => TreeNodeRecursion::Continue,
+        }
+    }
 }
 
 /// This macro is used to determine continuation during combined transforming

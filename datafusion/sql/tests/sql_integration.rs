@@ -23,6 +23,9 @@ use std::any::Any;
 use std::hash::Hash;
 #[cfg(test)]
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 use std::vec;
 
 use arrow::datatypes::{TimeUnit::Nanosecond, *};
@@ -8989,6 +8992,31 @@ Projection: person.id, person.age
     TableScan: orders
 "#
     );
+}
+
+/// The last query of the chain has two to the power of 40 paths to the first.
+/// Planning takes one to each query, wherever the chain is read.
+#[test]
+fn a_chain_of_with_queries_is_planned_wherever_it_is_read() {
+    let chain: Vec<String> = (1..=40)
+        .map(|n| format!("d{n} AS (SELECT x.id FROM d{0} x, d{0} y)", n - 1))
+        .collect();
+    let chain = format!("WITH d0 AS (SELECT id FROM person), {}", chain.join(", "));
+    for query in [
+        "SELECT id FROM d40",
+        "SELECT id FROM person WHERE id IN (SELECT id FROM d40)",
+        "SELECT id FROM person WHERE EXISTS (SELECT 1 FROM d40 WHERE d40.id = person.id)",
+        "SELECT (SELECT count(*) FROM d40)",
+        "SELECT p.id FROM person p, LATERAL (SELECT d40.id FROM d40) l",
+    ] {
+        let sql = format!("{chain} {query}");
+        let (done, planned) = mpsc::channel();
+        thread::spawn(move || done.send(logical_plan(&sql).map(drop)));
+        planned
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("{query}: planning does not end"))
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+    }
 }
 
 /// Two to the power of 63 sets are more than memory holds.

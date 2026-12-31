@@ -35,6 +35,7 @@ use datafusion_expr::expr::{Alias, Case, Cast};
 use datafusion_expr::logical_plan::data_modifying_with::{
     DmlCteProducerNode, StatementCompletionNode,
 };
+use datafusion_expr::logical_plan::tree_node::EnteredQueries;
 use datafusion_expr::logical_plan::written_dml::WrittenDml;
 use datafusion_expr::type_coercion::other::get_coerce_type_for_case_expression;
 use datafusion_expr::utils::SYSTEM_COLUMN_METADATA_KEY;
@@ -244,8 +245,9 @@ impl SqlToRel<'_> {
             .collect();
         // A `WITH` block can't use the same name more than once; a nested
         // WITH may shadow a name of an enclosing one.
-        for (idx, cte_name) in cte_names.iter().enumerate() {
-            if cte_names[..idx].contains(cte_name) {
+        let mut named = HashSet::with_capacity(cte_names.len());
+        for cte_name in &cte_names {
+            if !named.insert(cte_name) {
                 return refusal_err!("42712",
                     "WITH query name {cte_name:?} specified more than once"
                 );
@@ -1870,6 +1872,7 @@ fn nullable_as_returned(
 
 fn has_work_table_reference(plan: &LogicalPlan, work_table: &LogicalPlan) -> bool {
     let mut has_reference = false;
+    let mut entered = EnteredQueries::default();
     plan.apply(|node| {
         let reads_work_table = match (node, work_table) {
             (LogicalPlan::TableScan(scan), LogicalPlan::TableScan(work_table)) => {
@@ -1884,7 +1887,7 @@ fn has_work_table_reference(plan: &LogicalPlan, work_table: &LogicalPlan) -> boo
             has_reference = true;
             return Ok(TreeNodeRecursion::Stop);
         }
-        Ok(TreeNodeRecursion::Continue)
+        Ok(entered.below(node))
     })
     // Closure always return Ok
     .unwrap();

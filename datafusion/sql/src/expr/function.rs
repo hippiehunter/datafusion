@@ -28,6 +28,7 @@ use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{refusal_datafusion_err, refusal_err};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::graph_functions::GraphFunction;
+use datafusion_expr::logical_plan::tree_node::EnteredQueries;
 use datafusion_expr::row_pattern::RowPatternFunction;
 use datafusion_expr::{Distinct, DistinctOn, LogicalPlan, Projection};
 
@@ -296,6 +297,7 @@ type WithinGroupExtraction = (Vec<SortExpr>, Vec<Expr>, Vec<Option<String>>);
 /// moves across the aggregate.
 pub fn scalar_subquery_ordering(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<SortExpr>)> {
     let mut used_names = std::collections::HashSet::new();
+    let mut entered = EnteredQueries::default();
     plan.apply(|node| {
         used_names.extend(
             node.schema()
@@ -303,7 +305,7 @@ pub fn scalar_subquery_ordering(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<S
                 .iter()
                 .map(|field| field.name().clone()),
         );
-        Ok(TreeNodeRecursion::Continue)
+        Ok(entered.below(node))
     })?;
     expose_scalar_subquery_ordering(plan, &mut used_names)
 }

@@ -29,6 +29,7 @@ use datafusion_expr::expr::{
     Alias, BinaryExpr, Case, Exists, InSubquery, QuantifiedSource, SUBLINK_METADATA_KEY,
 };
 use datafusion_expr::logical_plan::shared_input::SharedInput;
+use datafusion_expr::logical_plan::tree_node::EnteredQueries;
 use datafusion_expr::{
     Expr, ExprSchemable, GetFieldAccess, LogicalPlan, LogicalPlanBuilder, Operator,
     Subquery, lit,
@@ -192,12 +193,13 @@ fn read_by_subquery(expr: Expr, schema: &DFSchema) -> Result<Expr> {
 /// evaluated.
 fn computes_anew(plan: &LogicalPlan) -> Result<bool> {
     let mut volatile = false;
+    let mut entered = EnteredQueries::default();
     plan.apply_with_subqueries(|node| {
         volatile = node.expressions().iter().any(Expr::is_volatile);
         Ok(if volatile {
             TreeNodeRecursion::Stop
         } else {
-            TreeNodeRecursion::Continue
+            entered.below(node)
         })
     })?;
     Ok(volatile)
