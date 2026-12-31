@@ -26,7 +26,7 @@ use crate::planner::{
 use super::expanded_calls::{over_calls, take_calls};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{refusal_datafusion_err, refusal_err};
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::TreeNode;
 use datafusion_expr::graph_functions::GraphFunction;
 use datafusion_expr::logical_plan::tree_node::EnteredQueries;
 use datafusion_expr::row_pattern::RowPatternFunction;
@@ -2829,6 +2829,7 @@ mod scalar_subquery_aggregate_tests {
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::error::{DataFusionSqlStateError, sqlstate_datafusion_err};
     use datafusion_common::metadata::FieldMetadata;
+    use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::logical_plan::builder::LogicalTableSource;
     use datafusion_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
     use datafusion_expr::{cast, col, lit, placeholder, try_cast};
