@@ -32,6 +32,7 @@ use arrow::datatypes::{DataType, Field};
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion_common::descent::check_descent;
 use datafusion_common::refusal_err;
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionSqlStateError, HashMap,
@@ -120,7 +121,7 @@ fn check_grouping_set_size_limit(size: usize) -> Result<()> {
 }
 
 /// check the number of grouping_set contained in the grouping sets
-fn check_grouping_sets_size_limit(size: usize) -> Result<()> {
+pub fn check_grouping_sets_size_limit(size: usize) -> Result<()> {
     let max_grouping_sets_size = 4096;
     if size > max_grouping_sets_size {
         return refusal_err!("54000",
@@ -129,6 +130,15 @@ fn check_grouping_sets_size_limit(size: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Check that a CUBE of `elements` does not contain too many grouping sets,
+/// two to the power of its elements, before they are written out.
+pub fn check_cube_size_limit(elements: usize) -> Result<()> {
+    let sets = u32::try_from(elements)
+        .ok()
+        .and_then(|elements| 1_usize.checked_shl(elements));
+    check_grouping_sets_size_limit(sets.unwrap_or(usize::MAX))
 }
 
 /// Merge two grouping_set
@@ -213,14 +223,13 @@ pub fn enumerate_grouping_sets(group_expr: Vec<Expr>) -> Result<Vec<Expr>> {
                     grouping_sets.iter().map(|e| e.iter().collect()).collect()
                 }
                 Expr::GroupingSet(GroupingSet::Cube(group_exprs)) => {
-                    let grouping_sets = powerset(group_exprs)?;
-                    check_grouping_sets_size_limit(grouping_sets.len())?;
-                    grouping_sets
+                    check_cube_size_limit(group_exprs.len())?;
+                    powerset(group_exprs)?
                 }
                 Expr::GroupingSet(GroupingSet::Rollup(group_exprs)) => {
                     let size = group_exprs.len();
                     let slice = group_exprs.as_slice();
-                    check_grouping_sets_size_limit(size * (size + 1) / 2 + 1)?;
+                    check_grouping_sets_size_limit(size + 1)?;
                     (0..(size + 1))
                         .map(|i| slice[0..i].iter().collect())
                         .collect()
@@ -237,11 +246,15 @@ pub fn enumerate_grouping_sets(group_expr: Vec<Expr>) -> Result<Vec<Expr>> {
         .map(Ok)
         .reduce(|l, r| cross_join_grouping_sets(&l?, &r?))
         .transpose()?
-        .map(|e| {
-            e.into_iter()
-                .map(|e| e.into_iter().cloned().collect())
-                .collect()
+        .map(|sets| {
+            sets.into_iter()
+                .map(|set| {
+                    check_descent()?;
+                    Ok(set.into_iter().cloned().collect())
+                })
+                .collect::<Result<Vec<Vec<Expr>>>>()
         })
+        .transpose()?
         .unwrap_or_default();
 
     Ok(vec![Expr::GroupingSet(GroupingSet::GroupingSets(
@@ -1643,6 +1656,31 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn grouping_sets_are_counted_before_they_are_written_out() -> Result<()> {
+        let columns = |count: usize| -> Vec<Expr> {
+            (0..count).map(|number| col(format!("c{number}"))).collect()
+        };
+        let sets = |item: Expr| -> Result<usize> {
+            let items = enumerate_grouping_sets(vec![col("a"), item])?;
+            let [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] = items.as_slice()
+            else {
+                panic!("one item of grouping sets");
+            };
+            Ok(sets.len())
+        };
+        // Two to the power of 63 sets are more than memory holds.
+        for elements in [13, 63, 64, 65] {
+            assert!(sets(cube(columns(elements))).is_err(), "{elements}");
+        }
+        assert_eq!(sets(cube(columns(12)))?, 4096);
+        // A ROLLUP has a set for each of its prefixes.
+        assert_eq!(sets(rollup(columns(200)))?, 201);
+        assert!(sets(rollup(columns(4096))).is_err());
+        Ok(())
+    }
+
     /// The levels of an `AND` tree.
     fn and_levels(expr: &Expr) -> usize {
         match expr {

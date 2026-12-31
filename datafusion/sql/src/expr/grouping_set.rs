@@ -18,6 +18,7 @@
 use crate::planner::{PlannerContext, SqlToRel};
 use datafusion_common::refusal_err;
 use datafusion_common::{DFSchema, Result};
+use datafusion_expr::utils::{check_cube_size_limit, check_grouping_sets_size_limit};
 use datafusion_expr::{Expr, GroupingSet};
 use sqlparser::ast::Expr as SQLExpr;
 
@@ -99,6 +100,7 @@ impl SqlToRel<'_> {
         let mut sets = Vec::new();
         for element in elements {
             sets.extend(self.grouping_element_sets(element, schema, planner_context)?);
+            check_grouping_sets_size_limit(sets.len())?;
         }
         Ok(Expr::GroupingSet(GroupingSet::GroupingSets(sets)))
     }
@@ -133,14 +135,17 @@ impl SqlToRel<'_> {
                         schema,
                         planner_context,
                     )?);
+                    check_grouping_sets_size_limit(sets.len())?;
                 }
                 Ok(sets)
             }
             SQLExpr::Rollup(units, _) => {
+                check_grouping_sets_size_limit(units.len() + 1)?;
                 let units = self.plan_grouping_units(units, schema, planner_context)?;
                 Ok(rollup_sets(&units))
             }
             SQLExpr::Cube(units, _) => {
+                check_cube_size_limit(units.len())?;
                 let units = self.plan_grouping_units(units, schema, planner_context)?;
                 Ok(cube_sets(&units))
             }

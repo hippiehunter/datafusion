@@ -8991,6 +8991,17 @@ Projection: person.id, person.age
     );
 }
 
+/// Two to the power of 63 sets are more than memory holds.
+#[test]
+fn a_cube_among_grouping_sets_is_counted_before_it_is_written_out() {
+    let elements = vec!["id"; 63].join(", ");
+    let sql = format!(
+        "SELECT count(*) FROM person GROUP BY GROUPING SETS ((state), CUBE ({elements}))"
+    );
+    let error = logical_plan(&sql).unwrap_err().to_string();
+    assert!(error.contains("exceeds the maximum limit"), "{error}");
+}
+
 #[test]
 fn test_multi_grouping_sets() {
     let sql = "SELECT person.id, person.age
