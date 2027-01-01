@@ -510,16 +510,23 @@ impl EquivalenceGroup {
     /// expression is replaced with the first (canonical) expression in the
     /// equivalence class it matches with (if any).
     pub fn normalize_expr(&self, expr: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
-        expr.transform(|expr| {
-            let cls = self.get_equivalence_class(&expr);
-            let Some(canonical) = cls.and_then(|cls| cls.canonical_expr()) else {
-                return Ok(Transformed::no(expr));
-            };
-            Ok(Transformed::yes(Arc::clone(canonical)))
-        })
-        .data()
-        .unwrap()
-        // The unwrap above is safe because the closure always returns `Ok`.
+        // `TreeNode::transform` can be refused (`datafusion_common::descent`),
+        // and this walk has no error to report.
+        fn normalize(
+            group: &EquivalenceGroup,
+            expr: Arc<dyn PhysicalExpr>,
+        ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+            expr.map_children(|child| normalize(group, child))?
+                .transform_parent(|expr| {
+                    let cls = group.get_equivalence_class(&expr);
+                    let Some(canonical) = cls.and_then(|cls| cls.canonical_expr()) else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    Ok(Transformed::yes(Arc::clone(canonical)))
+                })
+        }
+        normalize(self, expr).data().unwrap()
+        // The unwrap above is safe because `normalize` always returns `Ok`.
     }
 
     /// Normalizes the given sort expression according to this group. The

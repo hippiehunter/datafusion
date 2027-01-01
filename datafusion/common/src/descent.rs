@@ -29,9 +29,12 @@
 //!
 //! Functions that cannot fail ([`apply`] with an infallible closure, `Clone`,
 //! `Drop`, `Display`) do not ask. They take far less stack per level than the
-//! rewrites that do.
+//! rewrites that do. A rewrite without an error to report walks by
+//! [`map_children`] itself, because [`transform`] asks.
 //!
 //! [`apply`]: crate::tree_node::TreeNode::apply
+//! [`map_children`]: crate::tree_node::TreeNode::map_children
+//! [`transform`]: crate::tree_node::TreeNode::transform
 
 use std::sync::OnceLock;
 

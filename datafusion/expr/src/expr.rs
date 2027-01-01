@@ -1961,37 +1961,28 @@ impl Expr {
     /// assert_eq!(expr.unalias_nested().data, col("foo"));
     /// ```
     pub fn unalias_nested(self) -> Transformed<Expr> {
-        self.transform_down_up(
-            |expr| {
-                // f_down: skip subqueries.  Check in f_down to avoid recursing into them
-                let recursion = if expr.subquery().is_some() {
-                    // Subqueries could contain aliases so don't recurse into those
-                    TreeNodeRecursion::Jump
-                } else {
-                    TreeNodeRecursion::Continue
-                };
-                Ok(Transformed::new(expr, false, recursion))
-            },
-            |expr| {
-                // f_up: unalias on up so we can remove nested aliases like
-                // `(x as foo) as bar`
-                if let Expr::Alias(alias) = expr {
-                    match alias
-                        .metadata
-                        .as_ref()
-                        .map(|h| h.is_empty())
-                        .unwrap_or(true)
+        // The walks of `TreeNode` that take a node can be refused
+        // (`datafusion_common::descent`), and this one has no error to report.
+        fn unalias(expr: Expr) -> Result<Transformed<Expr>> {
+            // Subqueries could contain aliases so don't recurse into those
+            if expr.subquery().is_some() {
+                return Ok(Transformed::no(expr));
+            }
+            // Unalias on the way up so we can remove nested aliases like
+            // `(x as foo) as bar`
+            expr.map_children(unalias)?.transform_parent(|expr| {
+                Ok(match expr {
+                    Expr::Alias(alias)
+                        if alias.metadata.as_ref().is_none_or(|h| h.is_empty()) =>
                     {
-                        true => Ok(Transformed::yes(*alias.expr)),
-                        false => Ok(Transformed::no(Expr::Alias(alias))),
+                        Transformed::yes(*alias.expr)
                     }
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            },
-        )
-        // Unreachable code: internal closure doesn't return err
-        .unwrap()
+                    expr => Transformed::no(expr),
+                })
+            })
+        }
+        // Unreachable code: `unalias` doesn't return err
+        unalias(self).unwrap()
     }
 
     /// Return `self IN <list>` if `negated` is false, otherwise
