@@ -26,7 +26,7 @@ use crate::planner::{
 use super::expanded_calls::{over_calls, take_calls};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{refusal_datafusion_err, refusal_err};
-use datafusion_common::tree_node::TreeNode;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::graph_functions::GraphFunction;
 use datafusion_expr::logical_plan::tree_node::EnteredQueries;
 use datafusion_expr::row_pattern::RowPatternFunction;
@@ -43,7 +43,7 @@ use datafusion_expr::{
     AggregateUDF, Expr, ExprSchemable, LogicalPlanBuilder, Operator, ScalarUDF, SortExpr,
     Subquery, WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, expr,
     expr::{
-        BinaryExpr, Case, NullTreatment, ScalarFunction, Unnest, WildcardOptions,
+        Alias, BinaryExpr, Case, NullTreatment, ScalarFunction, Unnest, WildcardOptions,
         WindowFunction,
     },
 };
@@ -95,6 +95,30 @@ pub(crate) fn oracle_vector_keyword_literal(keyword: OracleVectorKeyword) -> Exp
 fn at_call_span(error: DataFusionError, span: Option<datafusion_common::Span>) -> DataFusionError {
     let message = error.to_string();
     error.with_diagnostic(Diagnostic::new_error(message, span))
+}
+
+/// The name of the column a call makes of a function that is called by another
+/// name than its own (`my_alias(arg1, arg2)`). An argument that has a name shows
+/// it alone: with its expression beside it, every level of calls in calls would
+/// repeat what is below it, and the name would double.
+fn name_of_call(name: &str, args: &[Expr]) -> Result<String> {
+    let args = args
+        .iter()
+        .map(|arg| {
+            let named = arg.clone().transform_down(|expr| {
+                Ok(match expr {
+                    Expr::Alias(Alias { relation, name, .. }) => Transformed::new(
+                        Expr::Column(Column::new(relation, name)),
+                        true,
+                        TreeNodeRecursion::Jump,
+                    ),
+                    expr => Transformed::no(expr),
+                })
+            })?;
+            Ok(named.data.to_string())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("{name}({})", args.join(",")))
 }
 
 fn convert_null_treatment(value: sqlparser::ast::NullTreatment) -> NullTreatment {
@@ -1506,19 +1530,8 @@ impl SqlToRel<'_> {
                 if name.eq_ignore_ascii_case(inner.func.name()) {
                     return Ok(Expr::AggregateFunction(inner));
                 } else {
-                    // If the function is called by an alias, a verbose string representation is created
-                    // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
-                    // to ensure the output column name matches the user's query.
-                    let arg_names = inner
-                        .params
-                        .args
-                        .iter()
-                        .map(|arg| arg.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let verbose_alias = format!("{name}({arg_names})");
-
-                    return Ok(Expr::AggregateFunction(inner).alias(verbose_alias));
+                    let called = name_of_call(&name, &inner.params.args)?;
+                    return Ok(Expr::AggregateFunction(inner).alias(called));
                 }
             }
         }
@@ -1922,17 +1935,8 @@ impl SqlToRel<'_> {
         if name.eq_ignore_ascii_case(inner.name()) {
             return Ok(Expr::ScalarFunction(inner));
         }
-        // If the function is called by an alias, a verbose string representation is created
-        // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
-        // to ensure the output column name matches the user's query.
-        let arg_names = inner
-            .args
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let verbose_alias = format!("{name}({arg_names})");
-        Ok(Expr::ScalarFunction(inner).alias(verbose_alias))
+        let called = name_of_call(&name, &inner.args)?;
+        Ok(Expr::ScalarFunction(inner).alias(called))
     }
 
     /// The arguments of a call of `function`, written `object_name`, as the
@@ -2245,19 +2249,8 @@ impl SqlToRel<'_> {
         if name.eq_ignore_ascii_case(inner.fun.name()) {
             Ok(Expr::WindowFunction(Box::new(inner)))
         } else {
-            // If the function is called by an alias, a verbose string representation is created
-            // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
-            // to ensure the output column name matches the user's query.
-            let arg_names = inner
-                .params
-                .args
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let verbose_alias = format!("{name}({arg_names})");
-
-            Ok(Expr::WindowFunction(Box::new(inner)).alias(verbose_alias))
+            let called = name_of_call(&name, &inner.params.args)?;
+            Ok(Expr::WindowFunction(Box::new(inner)).alias(called))
         }
     }
 
@@ -2829,7 +2822,6 @@ mod scalar_subquery_aggregate_tests {
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::error::{DataFusionSqlStateError, sqlstate_datafusion_err};
     use datafusion_common::metadata::FieldMetadata;
-    use datafusion_common::tree_node::TreeNodeRecursion;
     use datafusion_expr::logical_plan::builder::LogicalTableSource;
     use datafusion_expr::{AggregateUDF, LogicalPlan, ScalarUDF, TableSource, WindowUDF};
     use datafusion_expr::{cast, col, lit, placeholder, try_cast};

@@ -1220,6 +1220,39 @@ fn parse_ident_normalization_5() {
     );
 }
 
+/// The name of a call of a function by its alias grows by one call a level,
+/// however deep the calls nest.
+#[test]
+fn nested_calls_by_an_alias_are_named_once() {
+    let step = make_udf("s.step", vec![DataType::Int32], DataType::Int32);
+    let state = MockSessionState::default()
+        .with_scalar_function(Arc::new(step.with_aliases(["step"])));
+    let context = MockContextProvider { state };
+    let name_of = |sql: &str| {
+        let mut statements =
+            DFParser::parse_sql_with_dialect(sql, &PostgreSqlDialect {}).expect(sql);
+        let plan = SqlToRel::new(&context)
+            .statement_to_plan(statements.pop_front().expect(sql))
+            .expect(sql);
+        // The column itself is named after the function.
+        assert_eq!(plan.schema().field(0).name(), "step");
+        let Expr::Alias(column) = plan.expressions().remove(0) else {
+            panic!("`{sql}` names no column");
+        };
+        column.expr.qualified_name().1
+    };
+    assert_eq!(
+        name_of("SELECT step(step(step(age)) + 1) FROM person"),
+        "step(step(step(person.age)) + Int32(1))"
+    );
+    let deep = 12;
+    let nested = format!("{}age{}", "step(".repeat(deep), ")".repeat(deep));
+    assert_eq!(
+        name_of(&format!("SELECT {nested} FROM person")),
+        nested.replace("age", "person.age")
+    );
+}
+
 #[test]
 fn qualified_function_names_use_identifier_values() {
     for (registered, query) in [

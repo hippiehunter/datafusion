@@ -106,6 +106,10 @@ pub(crate) struct MockSessionState {
 
 impl MockSessionState {
     pub fn with_scalar_function(mut self, scalar_function: Arc<ScalarUDF>) -> Self {
+        for alias in scalar_function.aliases() {
+            self.scalar_functions
+                .insert(alias.clone(), Arc::clone(&scalar_function));
+        }
         self.scalar_functions
             .insert(scalar_function.name().to_string(), scalar_function);
         self
